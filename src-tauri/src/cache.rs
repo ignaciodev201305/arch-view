@@ -7,7 +7,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::models::{AppConfig, CachedDiagram, SequenceFlowRecord, SubsystemWiki};
+use crate::models::{
+    AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, SequenceFlowRecord,
+    SubsystemWiki,
+};
 
 pub struct DbState {
     pub conn: Mutex<Connection>,
@@ -179,6 +182,22 @@ pub fn init_db(path: &Path) -> Result<Connection, String> {
             mermaid_code TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (project_path, flow_key)
+        );
+        CREATE TABLE IF NOT EXISTS project_chats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_path TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            trace_json TEXT,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_project_chats_path_id
+            ON project_chats (project_path, id);
+        CREATE TABLE IF NOT EXISTS project_chat_memory (
+            project_path TEXT PRIMARY KEY,
+            summary TEXT NOT NULL,
+            summarized_until_id INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
         );",
     )
     .map_err(|e| format!("no se pudieron crear las tablas: {e}"))?;
@@ -568,6 +587,116 @@ pub fn delete_sequence_flow(
     Ok(())
 }
 
+pub fn list_chat_messages(
+    conn: &Connection,
+    project_path: &str,
+) -> Result<Vec<ChatMessageRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, project_path, role, content, trace_json, created_at \
+             FROM project_chats WHERE project_path = ?1 ORDER BY id ASC",
+        )
+        .map_err(|e| format!("error preparando historial de chat ({project_path}): {e}"))?;
+    let rows = stmt
+        .query_map(params![project_path], |row| {
+            Ok(ChatMessageRecord {
+                id: row.get(0)?,
+                project_path: row.get(1)?,
+                role: row.get(2)?,
+                content: row.get(3)?,
+                trace_json: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })
+        .map_err(|e| format!("error leyendo historial de chat ({project_path}): {e}"))?;
+    let mut messages = Vec::new();
+    for row in rows {
+        messages.push(
+            row.map_err(|e| format!("error leyendo historial de chat ({project_path}): {e}"))?,
+        );
+    }
+    Ok(messages)
+}
+
+pub fn append_chat_message(
+    conn: &Connection,
+    project_path: &str,
+    role: &str,
+    content: &str,
+    trace_json: Option<&str>,
+    created_at: i64,
+) -> Result<ChatMessageRecord, String> {
+    conn.execute(
+        "INSERT INTO project_chats (project_path, role, content, trace_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![project_path, role, content, trace_json, created_at],
+    )
+    .map_err(|e| format!("error guardando mensaje de chat ({project_path}): {e}"))?;
+    let id = conn.last_insert_rowid();
+    Ok(ChatMessageRecord {
+        id,
+        project_path: project_path.to_string(),
+        role: role.to_string(),
+        content: content.to_string(),
+        trace_json: trace_json.map(String::from),
+        created_at,
+    })
+}
+
+pub fn clear_chat_messages(conn: &Connection, project_path: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM project_chats WHERE project_path = ?1",
+        params![project_path],
+    )
+    .map_err(|e| format!("error limpiando historial de chat ({project_path}): {e}"))?;
+    conn.execute(
+        "DELETE FROM project_chat_memory WHERE project_path = ?1",
+        params![project_path],
+    )
+    .map_err(|e| format!("error limpiando memoria de chat ({project_path}): {e}"))?;
+    Ok(())
+}
+
+pub fn get_chat_memory(
+    conn: &Connection,
+    project_path: &str,
+) -> Result<Option<ChatMemoryRecord>, String> {
+    conn.query_row(
+        "SELECT project_path, summary, summarized_until_id, updated_at \
+         FROM project_chat_memory WHERE project_path = ?1",
+        params![project_path],
+        |row| {
+            Ok(ChatMemoryRecord {
+                project_path: row.get(0)?,
+                summary: row.get(1)?,
+                summarized_until_id: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("error leyendo memoria de chat ({project_path}): {e}"))
+}
+
+pub fn set_chat_memory(conn: &Connection, item: &ChatMemoryRecord) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO project_chat_memory (project_path, summary, summarized_until_id, updated_at) \
+         VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(project_path) DO UPDATE SET \
+           summary = excluded.summary, \
+           summarized_until_id = excluded.summarized_until_id, \
+           updated_at = excluded.updated_at",
+        params![
+            item.project_path,
+            item.summary,
+            item.summarized_until_id,
+            item.updated_at,
+        ],
+    )
+    .map_err(|e| format!("error guardando memoria de chat ({}): {e}", item.project_path))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +1040,48 @@ mod tests {
             get_sequence_flow(&conn, "/projects/demo", "login").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn chat_messages_append_list_clear_and_isolate_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        let m1 = append_chat_message(&conn, "/p/a", "user", "hola", None, 100).unwrap();
+        let m2 = append_chat_message(
+            &conn,
+            "/p/a",
+            "assistant",
+            "respuesta",
+            Some("{\"rounds\":1}"),
+            101,
+        )
+        .unwrap();
+        let other = append_chat_message(&conn, "/p/b", "user", "otro", None, 102).unwrap();
+
+        let list_a = list_chat_messages(&conn, "/p/a").unwrap();
+        assert_eq!(list_a, vec![m1, m2]);
+
+        clear_chat_messages(&conn, "/p/a").unwrap();
+        assert!(list_chat_messages(&conn, "/p/a").unwrap().is_empty());
+        assert_eq!(list_chat_messages(&conn, "/p/b").unwrap(), vec![other]);
+    }
+
+    #[test]
+    fn chat_memory_set_get_and_clear_with_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        let mem = ChatMemoryRecord {
+            project_path: "/p/a".to_string(),
+            summary: "- Entrada en src/main.ts".to_string(),
+            summarized_until_id: 4,
+            updated_at: 200,
+        };
+        set_chat_memory(&conn, &mem).unwrap();
+        assert_eq!(get_chat_memory(&conn, "/p/a").unwrap(), Some(mem));
+
+        clear_chat_messages(&conn, "/p/a").unwrap();
+        assert_eq!(get_chat_memory(&conn, "/p/a").unwrap(), None);
     }
 }

@@ -127,3 +127,31 @@ pub struct SubsystemWiki {
     pub mermaid_code: String,
     pub updated_at: i64,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSearchHit {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessageRecord {
+    pub id: i64,
+    pub project_path: String,
+    pub role: String,
+    pub content: String,
+    pub trace_json: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMemoryRecord {
+    pub project_path: String,
+    pub summary: String,
+    pub summarized_until_id: i64,
+    pub updated_at: i64,
+}

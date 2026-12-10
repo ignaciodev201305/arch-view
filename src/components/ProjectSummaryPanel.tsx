@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { BookOpen, Boxes, ChevronDown, ChevronRight, GitCommitHorizontal, GitFork, Layers, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { BookOpen, Boxes, ChevronDown, ChevronRight, GitCommitHorizontal, GitFork, Layers, MessageSquare, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import type { ArchitectureGraph, DiagramNode, SequenceFlowRecord } from "../types";
+import type { ChatMessageRecord } from "../harness";
+import ProjectChatPanel from "./ProjectChatPanel";
 
 interface ProjectSummaryPanelProps {
   projectName: string;
@@ -10,7 +12,19 @@ interface ProjectSummaryPanelProps {
   customInstructions: string;
   cachedWikiGroupIds: string[];
   sequenceFlows: SequenceFlowRecord[];
+  knownPaths: string[];
+  chatMessages: ChatMessageRecord[];
+  chatMemorySummary: string;
+  chatProvider: "mistral" | "openrouter";
+  chatModel: string;
+  chatLoading: boolean;
+  chatError: string | null;
   busy: boolean;
+  onChangeChatModel: (provider: "mistral" | "openrouter", model: string) => void;
+  onSendChat: (question: string) => void;
+  onCancelChat: () => void;
+  onClearChat: () => void;
+  onOpenFile: (path: string, line?: number) => void;
   onSaveAndRegenerate: (instructions: string) => void;
   onOpenSubsystem: (groupId: string) => void;
   onTraceFlow: (query: string) => void;
@@ -27,7 +41,19 @@ export default function ProjectSummaryPanel({
   customInstructions,
   cachedWikiGroupIds,
   sequenceFlows,
+  knownPaths,
+  chatMessages,
+  chatMemorySummary,
+  chatProvider,
+  chatModel,
+  chatLoading,
+  chatError,
   busy,
+  onChangeChatModel,
+  onSendChat,
+  onCancelChat,
+  onClearChat,
+  onOpenFile,
   onSaveAndRegenerate,
   onOpenSubsystem,
   onTraceFlow,
@@ -35,6 +61,7 @@ export default function ProjectSummaryPanel({
   onSelectNode,
   onClose,
 }: ProjectSummaryPanelProps) {
+  const [activeTab, setActiveTab] = useState<"summary" | "ask">("summary");
   const [draftInstructions, setDraftInstructions] = useState(customInstructions);
   const [instructionsOpen, setInstructionsOpen] = useState(false);
   const [flowQuery, setFlowQuery] = useState("");
@@ -93,6 +120,50 @@ export default function ProjectSummaryPanel({
         </button>
       </div>
 
+      <div className="grid grid-cols-2 border-b border-zinc-800 px-3 py-1.5 text-xs">
+        <button
+          type="button"
+          onClick={() => setActiveTab("summary")}
+          className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition-colors ${
+            activeTab === "summary"
+              ? "bg-zinc-800/80 text-zinc-100"
+              : "text-zinc-500 hover:text-zinc-300"
+          }`}
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          Resumen
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("ask")}
+          className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition-colors ${
+            activeTab === "ask"
+              ? "bg-zinc-800/80 text-zinc-100"
+              : "text-zinc-500 hover:text-zinc-300"
+          }`}
+        >
+          <MessageSquare className="h-3.5 w-3.5" />
+          Preguntar
+        </button>
+      </div>
+
+      {activeTab === "ask" ? (
+        <ProjectChatPanel
+          projectName={projectName}
+          messages={chatMessages}
+          memorySummary={chatMemorySummary}
+          chatProvider={chatProvider}
+          chatModel={chatModel}
+          knownPaths={knownPaths}
+          loading={chatLoading}
+          error={chatError}
+          onChangeModel={onChangeChatModel}
+          onSend={onSendChat}
+          onCancel={onCancelChat}
+          onClear={onClearChat}
+          onOpenFile={onOpenFile}
+        />
+      ) : (
       <div className="flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
         {explanation && (
           <div>
@@ -322,6 +393,7 @@ export default function ProjectSummaryPanel({
           )}
         </div>
       </div>
+      )}
     </aside>
   );
 }

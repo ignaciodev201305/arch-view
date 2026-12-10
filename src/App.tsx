@@ -10,6 +10,7 @@ import AuditModal from "./components/AuditModal";
 import SettingsModal from "./components/SettingsModal";
 import QuickSearchModal from "./components/QuickSearchModal";
 import { useDiagram } from "./hooks/use-diagram";
+import { useProjectChat } from "./hooks/use-project-chat";
 
 export default function App() {
   const d = useDiagram();
@@ -24,6 +25,18 @@ export default function App() {
     d.activeSequence?.mermaidCode ?? d.activeSubsystem?.mermaidCode ?? d.mermaidCode;
   const selectedNode =
     activeGraph?.nodes.find((n) => n.id === d.selectedNodeId) ?? null;
+
+  const knownPaths = d.scan ? d.scan.files.map((f) => f.path) : [];
+  const chat = useProjectChat({
+    projectPath: d.selectedProject?.path ?? null,
+    projectName: d.selectedProject?.name ?? "Proyecto",
+    defaultProvider: d.config?.provider === "openrouter" ? "openrouter" : "mistral",
+    defaultModel: d.config?.model || "mistral-large-latest",
+    graph: activeGraph,
+    explanation: d.explanation,
+    customInstructions: d.customInstructions,
+    knownPaths,
+  });
 
   const handleSelectNode = (id: string | null, shouldFocus = false) => {
     d.selectNode(id);
@@ -220,7 +233,19 @@ export default function App() {
             customInstructions={d.customInstructions}
             cachedWikiGroupIds={d.cachedWikiGroupIds}
             sequenceFlows={d.sequenceFlows}
+            knownPaths={knownPaths}
+            chatMessages={chat.messages}
+            chatMemorySummary={chat.memorySummary}
+            chatProvider={chat.chatProvider}
+            chatModel={chat.chatModel}
+            chatLoading={chat.loading}
+            chatError={chat.error}
             busy={d.status !== "idle" && d.status !== "ready" && d.status !== "error"}
+            onChangeChatModel={chat.setChatModelConfig}
+            onSendChat={(q) => void chat.sendMessage(q)}
+            onCancelChat={chat.cancel}
+            onClearChat={() => void chat.clear()}
+            onOpenFile={(path, line) => void d.openInEditor(path, line)}
             onSaveAndRegenerate={(instructions) => void d.saveInstructionsAndRegenerate(instructions)}
             onOpenSubsystem={(groupId) => {
               setRightPanelOpen(true);

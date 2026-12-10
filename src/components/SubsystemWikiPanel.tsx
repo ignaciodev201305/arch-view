@@ -1,0 +1,197 @@
+import { ArrowLeft, BookOpen, Boxes, RefreshCw, X } from "lucide-react";
+import type { ArchitectureGraph } from "../types";
+
+interface SubsystemWikiPanelProps {
+  groupLabel: string;
+  markdown: string;
+  graph: ArchitectureGraph;
+  model: string | null;
+  stale: boolean;
+  busy: boolean;
+  onBackToOverview: () => void;
+  onRegenerate: () => void;
+  onSelectNode: (nodeId: string) => void;
+  onClose: () => void;
+}
+
+/**
+ * Renderiza Markdown básico de la Mini-Wiki sin HTML crudo ni dependencias externas.
+ */
+function renderInline(text: string): React.ReactNode[] {
+  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="rounded bg-zinc-800/90 px-1 py-0.5 font-mono text-[11px] text-indigo-300"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-zinc-100">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+function WikiMarkdown({ markdown }: { markdown: string }) {
+  const lines = markdown.split(/\r?\n/);
+  const blocks: React.ReactNode[] = [];
+  let listItems: string[] = [];
+
+  const flushList = (keyPrefix: number) => {
+    if (listItems.length === 0) return;
+    blocks.push(
+      <ul key={`list-${keyPrefix}`} className="space-y-1 pl-4 text-xs leading-relaxed text-zinc-300 list-disc">
+        {listItems.map((item, i) => (
+          <li key={i}>{renderInline(item)}</li>
+        ))}
+      </ul>,
+    );
+    listItems = [];
+  };
+
+  lines.forEach((rawLine, i) => {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList(i);
+      return;
+    }
+    if (line.startsWith("### ")) {
+      flushList(i);
+      blocks.push(
+        <h4 key={i} className="pt-2 text-xs font-semibold text-zinc-100">
+          {renderInline(line.slice(4))}
+        </h4>,
+      );
+    } else if (line.startsWith("## ") || line.startsWith("# ")) {
+      flushList(i);
+      const title = line.replace(/^#+\s+/, "");
+      blocks.push(
+        <h3
+          key={i}
+          className="pt-2 text-[11px] font-semibold uppercase tracking-wider text-indigo-300"
+        >
+          {renderInline(title)}
+        </h3>,
+      );
+    } else if (/^[-*]\s+/.test(line) || /^\d+\.\s+/.test(line)) {
+      listItems.push(line.replace(/^([-*]|\d+\.)\s+/, ""));
+    } else {
+      flushList(i);
+      blocks.push(
+        <p key={i} className="text-xs leading-relaxed text-zinc-300">
+          {renderInline(line)}
+        </p>,
+      );
+    }
+  });
+  flushList(lines.length);
+
+  return <div className="space-y-2">{blocks}</div>;
+}
+
+export default function SubsystemWikiPanel({
+  groupLabel,
+  markdown,
+  graph,
+  model,
+  stale,
+  busy,
+  onBackToOverview,
+  onRegenerate,
+  onSelectNode,
+  onClose,
+}: SubsystemWikiPanelProps) {
+  return (
+    <aside className="flex h-full w-96 shrink-0 animate-slide-in flex-col border-l border-zinc-800 bg-zinc-950">
+      <div className="flex items-start justify-between gap-3 border-b border-zinc-800 px-4 py-3.5">
+        <div className="min-w-0">
+          <button
+            type="button"
+            onClick={onBackToOverview}
+            className="mb-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 transition-colors hover:text-indigo-300"
+          >
+            <ArrowLeft className="h-3 w-3" />
+            Volver al mapa completo
+          </button>
+          <div className="flex items-center gap-1.5">
+            <BookOpen className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            <h2 className="truncate text-sm font-semibold text-zinc-100">
+              {groupLabel}
+            </h2>
+          </div>
+          <div className="mt-1 flex items-center gap-2">
+            {model && (
+              <span className="truncate font-mono text-[10px] text-zinc-500">
+                {model}
+              </span>
+            )}
+            {stale && (
+              <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                código cambió
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onRegenerate}
+            title="Regenerar wiki de este subsistema"
+            className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200 disabled:opacity-40"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            title="Ocultar panel"
+            className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 space-y-5 overflow-y-auto px-4 py-3.5">
+        <WikiMarkdown markdown={markdown} />
+
+        <div className="border-t border-zinc-800 pt-3">
+          <h3 className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+            <Boxes className="h-3.5 w-3.5" />
+            Componentes del subsistema ({graph.nodes.length})
+          </h3>
+          <ul className="space-y-1">
+            {graph.nodes.map((node) => (
+              <li key={node.id}>
+                <button
+                  type="button"
+                  onClick={() => onSelectNode(node.id)}
+                  className="flex w-full flex-col rounded-md border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:border-indigo-500/40 hover:bg-zinc-900"
+                >
+                  <span className="truncate text-xs font-medium text-zinc-200">
+                    {node.label}
+                  </span>
+                  {node.path && (
+                    <span className="truncate font-mono text-[10px] text-zinc-500">
+                      {node.path}
+                    </span>
+                  )}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </div>
+    </aside>
+  );
+}

@@ -1,0 +1,327 @@
+import { useEffect, useState } from "react";
+import { BookOpen, Boxes, ChevronDown, ChevronRight, GitCommitHorizontal, GitFork, Layers, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import type { ArchitectureGraph, DiagramNode, SequenceFlowRecord } from "../types";
+
+interface ProjectSummaryPanelProps {
+  projectName: string;
+  graph: ArchitectureGraph;
+  explanation: string | null;
+  model: string | null;
+  customInstructions: string;
+  cachedWikiGroupIds: string[];
+  sequenceFlows: SequenceFlowRecord[];
+  busy: boolean;
+  onSaveAndRegenerate: (instructions: string) => void;
+  onOpenSubsystem: (groupId: string) => void;
+  onTraceFlow: (query: string) => void;
+  onOpenSequenceFlow: (flowKey: string) => void;
+  onSelectNode: (id: string) => void;
+  onClose: () => void;
+}
+
+export default function ProjectSummaryPanel({
+  projectName,
+  graph,
+  explanation,
+  model,
+  customInstructions,
+  cachedWikiGroupIds,
+  sequenceFlows,
+  busy,
+  onSaveAndRegenerate,
+  onOpenSubsystem,
+  onTraceFlow,
+  onOpenSequenceFlow,
+  onSelectNode,
+  onClose,
+}: ProjectSummaryPanelProps) {
+  const [draftInstructions, setDraftInstructions] = useState(customInstructions);
+  const [instructionsOpen, setInstructionsOpen] = useState(false);
+  const [flowQuery, setFlowQuery] = useState("");
+  const [filterQuery, setFilterQuery] = useState("");
+
+  useEffect(() => {
+    setDraftInstructions(customInstructions);
+  }, [customInstructions, projectName]);
+
+  const q = filterQuery.trim().toLowerCase();
+  const filteredNodes = q
+    ? graph.nodes.filter(
+        (n) =>
+          n.label.toLowerCase().includes(q) ||
+          (n.path ?? "").toLowerCase().includes(q) ||
+          n.summary.toLowerCase().includes(q),
+      )
+    : graph.nodes;
+
+  const nodesByGroup = new Map<string, DiagramNode[]>();
+  const ungrouped: DiagramNode[] = [];
+
+  for (const node of filteredNodes) {
+    if (node.groupId) {
+      const list = nodesByGroup.get(node.groupId) ?? [];
+      list.push(node);
+      nodesByGroup.set(node.groupId, list);
+    } else {
+      ungrouped.push(node);
+    }
+  }
+
+  return (
+    <aside className="flex h-full w-80 shrink-0 animate-slide-in flex-col border-l border-zinc-800 bg-zinc-950">
+      <div className="flex items-start justify-between gap-3 border-b border-zinc-800 px-4 py-3.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+            <h2 className="truncate text-sm font-semibold text-zinc-100">
+              {projectName}
+            </h2>
+          </div>
+          {model && (
+            <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-500">
+              {model}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          title="Ocultar panel"
+          className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      <div className="flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
+        {explanation && (
+          <div>
+            <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+              Resumen de arquitectura
+            </h3>
+            <p className="text-xs leading-relaxed text-zinc-300">
+              {explanation}
+            </p>
+          </div>
+        )}
+
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-center">
+            <div className="flex items-center justify-center gap-1 text-[10px] uppercase tracking-wider text-zinc-500">
+              <Layers className="h-3 w-3" /> Grupos
+            </div>
+            <p className="mt-0.5 text-sm font-semibold text-zinc-100">
+              {graph.groups.length}
+            </p>
+          </div>
+          <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-center">
+            <div className="flex items-center justify-center gap-1 text-[10px] uppercase tracking-wider text-zinc-500">
+              <Boxes className="h-3 w-3" /> Nodos
+            </div>
+            <p className="mt-0.5 text-sm font-semibold text-zinc-100">
+              {graph.nodes.length}
+            </p>
+          </div>
+          <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-center">
+            <div className="flex items-center justify-center gap-1 text-[10px] uppercase tracking-wider text-zinc-500">
+              <GitFork className="h-3 w-3" /> Flujos
+            </div>
+            <p className="mt-0.5 text-sm font-semibold text-zinc-100">
+              {graph.edges.length}
+            </p>
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-2.5">
+          <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+            <GitCommitHorizontal className="h-3.5 w-3.5 text-emerald-400" />
+            Trazar flujo (Secuencia)
+          </div>
+          <div className="flex gap-1.5">
+            <input
+              value={flowQuery}
+              onChange={(e) => setFlowQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter" && flowQuery.trim() && !busy) {
+                  onTraceFlow(flowQuery.trim());
+                  setFlowQuery("");
+                }
+              }}
+              placeholder="Ej: flujo de login o generar diagrama…"
+              className="w-full rounded-md border border-zinc-800 bg-zinc-950/80 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-emerald-500/50"
+            />
+            <button
+              type="button"
+              disabled={busy || !flowQuery.trim()}
+              onClick={() => {
+                if (!flowQuery.trim()) return;
+                onTraceFlow(flowQuery.trim());
+                setFlowQuery("");
+              }}
+              className="shrink-0 rounded-md bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Trazar
+            </button>
+          </div>
+          {sequenceFlows.length > 0 && (
+            <ul className="mt-2 space-y-1">
+              {sequenceFlows.map((flow) => (
+                <li key={flow.flowKey}>
+                  <button
+                    type="button"
+                    onClick={() => onOpenSequenceFlow(flow.flowKey)}
+                    className="flex w-full items-center gap-1.5 rounded border border-zinc-800/70 bg-zinc-950/60 px-2 py-1 text-left text-[11px] text-zinc-300 transition-colors hover:border-emerald-500/40 hover:text-emerald-300"
+                  >
+                    <GitCommitHorizontal className="h-3 w-3 shrink-0 text-emerald-400" />
+                    <span className="truncate">{flow.query}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/40">
+          <button
+            type="button"
+            onClick={() => setInstructionsOpen((v) => !v)}
+            aria-expanded={instructionsOpen}
+            className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-zinc-400 transition-colors hover:text-zinc-200"
+          >
+            <span className="flex items-center gap-1.5">
+              <SlidersHorizontal className="h-3 w-3 text-indigo-400" />
+              Instrucciones personalizadas
+              {customInstructions.trim().length > 0 && (
+                <span
+                  className="h-1.5 w-1.5 rounded-full bg-indigo-400"
+                  title="Instrucciones activas"
+                />
+              )}
+            </span>
+            {instructionsOpen ? (
+              <ChevronDown className="h-3.5 w-3.5 text-zinc-500" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-zinc-500" />
+            )}
+          </button>
+          {instructionsOpen && (
+            <div className="border-t border-zinc-800/60 px-2.5 pb-2.5 pt-2">
+              <textarea
+                value={draftInstructions}
+                onChange={(e) => setDraftInstructions(e.target.value)}
+                rows={2}
+                maxLength={1000}
+                placeholder="Ej: Enfócate en el flujo de auth, agrupa por capas…"
+                className="w-full resize-none rounded-md border border-zinc-800 bg-zinc-950/80 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500/50"
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onSaveAndRegenerate(draftInstructions)}
+                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md bg-indigo-500/90 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />
+                {busy ? "Generando…" : "Aplicar y regenerar"}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+              Subsistemas y componentes
+            </h3>
+          </div>
+          <div className="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1 focus-within:border-zinc-700">
+            <Search className="h-3 w-3 shrink-0 text-zinc-500" />
+            <input
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              placeholder="Filtrar nodos o archivos…"
+              className="w-full bg-transparent text-xs text-zinc-200 placeholder-zinc-500 outline-none"
+            />
+          </div>
+
+          {graph.groups.map((group) => {
+            const nodes = nodesByGroup.get(group.id) ?? [];
+            if (nodes.length === 0) return null;
+            const hasWiki = cachedWikiGroupIds.includes(group.id);
+            return (
+              <div key={group.id} className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="truncate text-[11px] font-medium text-zinc-400">
+                    {group.label}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onOpenSubsystem(group.id)}
+                    title={hasWiki ? "Abrir Mini-Wiki cacheada" : "Profundizar este subsistema (Mini-Wiki + sub-diagrama)"}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-40 ${
+                      hasWiki
+                        ? "bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                        : "bg-zinc-800/80 text-zinc-400 hover:bg-indigo-500/20 hover:text-indigo-300"
+                    }`}
+                  >
+                    <BookOpen className="h-2.5 w-2.5" />
+                    {hasWiki ? "Wiki" : "Profundizar"}
+                  </button>
+                </div>
+                <ul className="space-y-1">
+                  {nodes.map((node) => (
+                    <li key={node.id}>
+                      <button
+                        type="button"
+                        onClick={() => onSelectNode(node.id)}
+                        className="flex w-full flex-col rounded-md border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:border-indigo-500/40 hover:bg-zinc-900"
+                      >
+                        <span className="truncate text-xs font-medium text-zinc-200">
+                          {node.label}
+                        </span>
+                        {node.path && (
+                          <span className="truncate font-mono text-[10px] text-zinc-500">
+                            {node.path}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })}
+
+          {ungrouped.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[11px] font-medium text-zinc-400">
+                Externos / Generales
+              </p>
+              <ul className="space-y-1">
+                {ungrouped.map((node) => (
+                  <li key={node.id}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectNode(node.id)}
+                      className="flex w-full flex-col rounded-md border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:border-indigo-500/40 hover:bg-zinc-900"
+                    >
+                      <span className="truncate text-xs font-medium text-zinc-200">
+                        {node.label}
+                      </span>
+                      {node.path && (
+                        <span className="truncate font-mono text-[10px] text-zinc-500">
+                          {node.path}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      </div>
+    </aside>
+  );
+}

@@ -1,0 +1,887 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppConfig,
+  ArchitectureGraph,
+  AuditPreview,
+  CachedDiagram,
+  GenerationStage,
+  ProjectScan,
+  ProjectSummary,
+  SequenceDiagram,
+  SequenceFlowRecord,
+  SubsystemWiki,
+} from "../types";
+import {
+  buildAuditPreview,
+  buildExcerpts,
+  buildSourceIndex,
+  compileGraphToMermaid,
+  compileSequenceToMermaid,
+  generateArchitectureGraph,
+  generateSequenceDiagram,
+  generateSubsystemWiki,
+  normalizeFlowKey,
+  redactSecrets,
+  selectCandidatePathsForIndex,
+  selectFilesForContext,
+  selectFilesForFlow,
+} from "../core";
+
+export interface ActiveSubsystem {
+  groupId: string;
+  groupLabel: string;
+  wiki: SubsystemWiki;
+  graph: ArchitectureGraph;
+  mermaidCode: string;
+  stale: boolean;
+}
+
+export interface ActiveSequence {
+  record: SequenceFlowRecord;
+  sequence: SequenceDiagram;
+  mermaidCode: string;
+  stale: boolean;
+}
+
+interface PreparedContext {
+  scan: ProjectScan;
+  excerptPaths: string[];
+  referencePaths: string[];
+  treeText: string;
+  files: Record<string, string>;
+  indexText: string;
+  coreModules: string[];
+  sourceFilesText: string;
+  totalChars: number;
+  readme: string | null;
+  preview: AuditPreview;
+}
+
+export interface UseDiagramResult {
+  config: AppConfig | null;
+  configLoaded: boolean;
+  projects: ProjectSummary[];
+  projectsLoading: boolean;
+  selectedProject: ProjectSummary | null;
+  scan: ProjectScan | null;
+  cached: CachedDiagram | null;
+  stale: boolean;
+  graph: ArchitectureGraph | null;
+  mermaidCode: string | null;
+  explanation: string | null;
+  status: GenerationStage;
+  stageDetail: string;
+  error: string | null;
+  auditPreview: AuditPreview | null;
+  auditOpen: boolean;
+  selectedNodeId: string | null;
+  customInstructions: string;
+  cachedWikiGroupIds: string[];
+  activeSubsystem: ActiveSubsystem | null;
+  sequenceFlows: SequenceFlowRecord[];
+  activeSequence: ActiveSequence | null;
+  loadConfig: () => Promise<void>;
+  saveConfig: (config: AppConfig) => Promise<void>;
+  refreshProjects: () => Promise<void>;
+  selectProject: (project: ProjectSummary) => Promise<void>;
+  openAudit: () => Promise<void>;
+  closeAudit: () => void;
+  confirmGenerate: (overrideInstructions?: string) => Promise<void>;
+  regenerate: (overrideInstructions?: string) => Promise<void>;
+  saveInstructionsAndRegenerate: (instructions: string) => Promise<void>;
+  openSubsystem: (groupId: string, forceRegenerate?: boolean) => Promise<void>;
+  exitSubsystem: () => void;
+  traceFlow: (query: string, forceRegenerate?: boolean) => Promise<void>;
+  openSequenceFlow: (flowKey: string) => Promise<void>;
+  deleteSequenceFlow: (flowKey: string) => Promise<void>;
+  exitSequence: () => void;
+  cancel: () => void;
+  selectNode: (id: string | null) => void;
+  readFiles: (relativePaths: string[]) => Promise<Record<string, string>>;
+  openInEditor: (relativePath: string, line?: number) => Promise<void>;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+function errorMessage(err: unknown): string {
+  if (isAbortError(err)) return "Generación cancelada.";
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+export function useDiagram(): UseDiagramResult {
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [selectedProject, setSelectedProject] = useState<ProjectSummary | null>(null);
+  const [scan, setScan] = useState<ProjectScan | null>(null);
+  const [cached, setCached] = useState<CachedDiagram | null>(null);
+  const [stale, setStale] = useState(false);
+  const [graph, setGraph] = useState<ArchitectureGraph | null>(null);
+  const [mermaidCode, setMermaidCode] = useState<string | null>(null);
+  const [explanation, setExplanation] = useState<string | null>(null);
+  const [status, setStatus] = useState<GenerationStage>("idle");
+  const [stageDetail, setStageDetail] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [auditPreview, setAuditPreview] = useState<AuditPreview | null>(null);
+  const [auditOpen, setAuditOpen] = useState(false);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [customInstructions, setCustomInstructions] = useState("");
+  const [cachedWikiGroupIds, setCachedWikiGroupIds] = useState<string[]>([]);
+  const [activeSubsystem, setActiveSubsystem] = useState<ActiveSubsystem | null>(null);
+  const [sequenceFlows, setSequenceFlows] = useState<SequenceFlowRecord[]>([]);
+  const [activeSequence, setActiveSequence] = useState<ActiveSequence | null>(null);
+  const instructionsRef = useRef("");
+  instructionsRef.current = customInstructions;
+
+  const abortRef = useRef<AbortController | null>(null);
+  const preparedRef = useRef<PreparedContext | null>(null);
+  const scanRef = useRef<ProjectScan | null>(null);
+  const selectSeqRef = useRef(0);
+  const configRef = useRef<AppConfig | null>(null);
+  configRef.current = config;
+
+  const applyCached = useCallback((item: CachedDiagram) => {
+    try {
+      const parsed = JSON.parse(item.graphJson) as ArchitectureGraph;
+      setGraph(parsed);
+      setMermaidCode(compileGraphToMermaid(parsed));
+      setExplanation(item.explanation);
+      setStatus("ready");
+      setError(null);
+    } catch {
+      setGraph(null);
+      setMermaidCode(null);
+      setExplanation(null);
+    }
+  }, []);
+
+  const refreshProjects = useCallback(async (overrideRootDir?: string) => {
+    const rootDir = overrideRootDir ?? configRef.current?.rootDir;
+    if (!rootDir) {
+      setProjects([]);
+      return;
+    }
+    setProjectsLoading(true);
+    try {
+      const list = await invoke<ProjectSummary[]>("list_projects", { rootDir });
+      setProjects(list);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setProjectsLoading(false);
+    }
+  }, []);
+
+  const loadConfig = useCallback(async () => {
+    try {
+      const cfg = await invoke<AppConfig>("config_get");
+      configRef.current = cfg;
+      setConfig(cfg);
+      if (cfg.rootDir) {
+        await refreshProjects(cfg.rootDir);
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setConfigLoaded(true);
+    }
+  }, [refreshProjects]);
+
+  useEffect(() => {
+    void loadConfig();
+  }, [loadConfig]);
+
+  const saveConfig = useCallback(
+    async (next: AppConfig) => {
+      const prevRootDir = configRef.current?.rootDir;
+      const saved = await invoke<AppConfig>("config_set", { config: next });
+      configRef.current = saved;
+      setConfig(saved);
+      if (saved.rootDir !== prevRootDir) {
+        setSelectedProject(null);
+        setScan(null);
+        scanRef.current = null;
+        preparedRef.current = null;
+        setGraph(null);
+        setMermaidCode(null);
+        setExplanation(null);
+        setCached(null);
+        setStale(false);
+        setStatus("idle");
+        await refreshProjects(saved.rootDir);
+      }
+    },
+    [refreshProjects],
+  );
+
+  const selectProject = useCallback(async (project: ProjectSummary) => {
+    const seq = ++selectSeqRef.current;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setSelectedProject(project);
+    setSelectedNodeId(null);
+    setError(null);
+    setAuditPreview(null);
+    setAuditOpen(false);
+    preparedRef.current = null;
+    setGraph(null);
+    setMermaidCode(null);
+    setExplanation(null);
+    setCached(null);
+    setStale(false);
+    setActiveSubsystem(null);
+    setCachedWikiGroupIds([]);
+    setActiveSequence(null);
+    setSequenceFlows([]);
+    setStatus("scanning");
+    setStageDetail("Escaneando proyecto…");
+    try {
+      const [scanResult, cachedItem, savedInstructions, wikiGroups, flows] = await Promise.all([
+        invoke<ProjectScan>("scan_project", { projectPath: project.path }),
+        invoke<CachedDiagram | null>("cache_get", { projectPath: project.path }),
+        invoke<string>("instructions_get", { projectPath: project.path }).catch(() => ""),
+        invoke<string[]>("subsystem_wiki_list", { projectPath: project.path }).catch(() => []),
+        invoke<SequenceFlowRecord[]>("sequence_flow_list", { projectPath: project.path }).catch(() => []),
+      ]);
+      if (selectSeqRef.current !== seq) return;
+      scanRef.current = scanResult;
+      setScan(scanResult);
+      setCached(cachedItem);
+      instructionsRef.current = savedInstructions;
+      setCustomInstructions(savedInstructions);
+      setCachedWikiGroupIds(wikiGroups);
+      setSequenceFlows(flows);
+      const isStale = cachedItem !== null && cachedItem.treeHash !== scanResult.treeHash;
+      setStale(isStale);
+      if (cachedItem) {
+        applyCached(cachedItem);
+        setStatus("ready");
+      } else {
+        setStatus("idle");
+        setStageDetail("");
+      }
+    } catch (err) {
+      if (selectSeqRef.current !== seq) return;
+      setStatus("error");
+      setError(errorMessage(err));
+    }
+  }, [applyCached]);
+
+  const prepare = useCallback(async (): Promise<PreparedContext> => {
+    const project = selectedProject;
+    if (!project) throw new Error("Ningún proyecto seleccionado.");
+    const cfg = configRef.current;
+    if (!cfg?.hasApiKey) throw new Error("Falta la API key de Mistral (ajustes).");
+
+    let scanResult = scanRef.current;
+    if (!scanResult || scanResult.projectPath !== project.path) {
+      setStatus("scanning");
+      setStageDetail("Escaneando proyecto…");
+      scanResult = await invoke<ProjectScan>("scan_project", {
+        projectPath: project.path,
+      });
+      scanRef.current = scanResult;
+      setScan(scanResult);
+    }
+
+    const allPaths = scanResult.files.map((f) => f.path);
+
+    // Pasada 1: leer candidatos y construir un índice inicial para conocer
+    // los inboundCounts (qué módulos son más referenciados).
+    setStatus("indexing");
+    setStageDetail("Leyendo candidatos e indexando (pasada 1)…");
+    const candidatePaths = selectCandidatePathsForIndex(scanResult.files);
+    const candidateFiles = await invoke<Record<string, string>>("read_project_files", {
+      projectPath: project.path,
+      relativePaths: candidatePaths,
+    });
+    const firstIndex = buildSourceIndex(candidateFiles, allPaths);
+
+    // Pasada 2: seleccionar archivos de contexto usando los inboundCounts y
+    // leer solo los que falten respecto a los candidatos ya leídos.
+    const selection = selectFilesForContext(scanResult.files, firstIndex.inboundCounts);
+    const readPaths = [...new Set([...selection.excerptPaths, ...selection.referencePaths])];
+    const missingPaths = readPaths.filter((p) => !(p in candidateFiles));
+    let files = candidateFiles;
+    if (missingPaths.length > 0) {
+      setStageDetail("Leyendo archivos de contexto (pasada 2)…");
+      const extraFiles = await invoke<Record<string, string>>("read_project_files", {
+        projectPath: project.path,
+        relativePaths: missingPaths,
+      });
+      files = { ...candidateFiles, ...extraFiles };
+    }
+
+    setStageDetail("Construyendo índice final y excerpts…");
+    const finalIndex = buildSourceIndex(files, allPaths);
+    const excerpts = buildExcerpts(files, selection.excerptPaths, finalIndex.indexText);
+
+    // Redactar secretos también del README antes de enviarlo.
+    const redactedReadme = scanResult.readme
+      ? redactSecrets(scanResult.readme)
+      : { text: "", redactedCount: 0 };
+    const redactedSecretCount = excerpts.redactedSecretCount + redactedReadme.redactedCount;
+
+    const preview = buildAuditPreview(
+      scanResult,
+      selection.excerptPaths,
+      selection.referencePaths,
+      finalIndex.coreModules,
+      excerpts.totalChars,
+      {
+        redactedSecretCount,
+        payloadTree: selection.treeText,
+        payloadReadme: redactedReadme.text,
+        payloadIndex: finalIndex.indexText,
+        payloadExcerpts: excerpts.sourceFilesText,
+      },
+    );
+
+    const prepared: PreparedContext = {
+      scan: scanResult,
+      excerptPaths: selection.excerptPaths,
+      referencePaths: selection.referencePaths,
+      treeText: selection.treeText,
+      files,
+      indexText: finalIndex.indexText,
+      coreModules: finalIndex.coreModules,
+      sourceFilesText: excerpts.sourceFilesText,
+      totalChars: excerpts.totalChars,
+      readme: scanResult.readme ? redactedReadme.text : null,
+      preview,
+    };
+    preparedRef.current = prepared;
+    setAuditPreview(preview);
+    return prepared;
+  }, [selectedProject]);
+
+  const confirmGenerate = useCallback(async (overrideInstructions?: string) => {
+    const cfg = configRef.current;
+    const project = selectedProject;
+    if (!cfg || !project) return;
+    if (!cfg.hasApiKey) {
+      setError("Falta la API key de Mistral. Configúrala en ajustes.");
+      setStatus("error");
+      return;
+    }
+
+    const activeInstructions =
+      overrideInstructions !== undefined ? overrideInstructions : instructionsRef.current;
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setError(null);
+    setAuditOpen(false);
+
+    try {
+      let prepared = preparedRef.current;
+      if (!prepared || prepared.scan.projectPath !== project.path) {
+        prepared = await prepare();
+      }
+      if (controller.signal.aborted) return;
+
+      setStatus("generating");
+      setStageDetail("Generando arquitectura con Mistral…");
+      // La API key nunca sale de Rust; mistral_chat actúa como proxy.
+      const graphResult = await generateArchitectureGraph({
+        apiKey: "__TAURI_PROXY__",
+        model: cfg.model || "mistral-large-latest",
+        projectName: prepared.scan.projectName,
+        treeText: prepared.treeText,
+        readme: prepared.readme,
+        sourceFilesText: prepared.sourceFilesText,
+        knownPaths: new Set(prepared.scan.files.map((f) => f.path)),
+        customInstructions: activeInstructions,
+        signal: controller.signal,
+        onStage: (stage, detail) => {
+          setStatus(stage);
+          if (detail) setStageDetail(detail);
+        },
+      });
+      if (controller.signal.aborted) return;
+
+      setStatus("compiling");
+      setStageDetail("Compilando diagrama Mermaid…");
+      const mermaid = compileGraphToMermaid(graphResult);
+
+      const item: CachedDiagram = {
+        projectPath: project.path,
+        treeHash: prepared.scan.treeHash,
+        model: cfg.model || "mistral-large-latest",
+        explanation: graphResult.explanation,
+        graphJson: JSON.stringify(graphResult),
+        mermaidCode: mermaid,
+        sourcePathsJson: JSON.stringify(prepared.excerptPaths),
+        updatedAt: Date.now(),
+      };
+      await invoke("cache_put", { item });
+
+      setGraph(graphResult);
+      setMermaidCode(mermaid);
+      setExplanation(graphResult.explanation);
+      setCached(item);
+      setStale(false);
+      setStatus("ready");
+      setStageDetail("");
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.path === project.path
+            ? { ...p, cacheStatus: "fresh", updatedAt: item.updatedAt }
+            : p,
+        ),
+      );
+    } catch (err) {
+      if (isAbortError(err)) {
+        setStatus(cached ? "ready" : "idle");
+        setStageDetail("");
+      } else {
+        setStatus("error");
+        setError(errorMessage(err));
+      }
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+    }
+  }, [cached, prepare, selectedProject]);
+
+  const openAudit = useCallback(async () => {
+    setError(null);
+    try {
+      await prepare();
+      setStatus(cached ? "ready" : "idle");
+      setStageDetail("");
+      setAuditOpen(true);
+    } catch (err) {
+      setStatus("error");
+      setError(errorMessage(err));
+    }
+  }, [cached, prepare]);
+
+  const regenerate = useCallback(async (overrideInstructions?: string) => {
+    preparedRef.current = null;
+    await confirmGenerate(overrideInstructions);
+  }, [confirmGenerate]);
+
+  const saveInstructionsAndRegenerate = useCallback(
+    async (instructions: string) => {
+      const project = selectedProject;
+      if (!project) return;
+      instructionsRef.current = instructions;
+      setCustomInstructions(instructions);
+      await invoke("instructions_set", {
+        projectPath: project.path,
+        instructions,
+      });
+      preparedRef.current = null;
+      await confirmGenerate(instructions);
+    },
+    [confirmGenerate, selectedProject],
+  );
+
+  const openSubsystem = useCallback(
+    async (groupId: string, forceRegenerate = false) => {
+      const project = selectedProject;
+      const cfg = configRef.current;
+      const mainGraph = graph;
+      if (!project || !mainGraph) return;
+
+      const group = mainGraph.groups.find((g) => g.id === groupId);
+      const groupLabel = group?.label ?? groupId;
+      setError(null);
+      setSelectedNodeId(null);
+
+      let scanResult = scanRef.current;
+      if (!scanResult || scanResult.projectPath !== project.path) {
+        scanResult = await invoke<ProjectScan>("scan_project", { projectPath: project.path });
+        scanRef.current = scanResult;
+        setScan(scanResult);
+      }
+
+      if (!forceRegenerate) {
+        const cachedWiki = await invoke<SubsystemWiki | null>("subsystem_wiki_get", {
+          projectPath: project.path,
+          groupId,
+        }).catch(() => null);
+        if (cachedWiki) {
+          try {
+            const subGraph = JSON.parse(cachedWiki.graphJson) as ArchitectureGraph;
+            setActiveSubsystem({
+              groupId,
+              groupLabel,
+              wiki: cachedWiki,
+              graph: subGraph,
+              mermaidCode: compileGraphToMermaid(subGraph),
+              stale: cachedWiki.treeHash !== scanResult.treeHash,
+            });
+            return;
+          } catch {
+            // Si el JSON cacheado está corrupto, regenera.
+          }
+        }
+      }
+
+      if (!cfg?.hasApiKey) {
+        setError("Falta la API key de Mistral. Configúrala en ajustes.");
+        setStatus("error");
+        return;
+      }
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        setStatus("indexing");
+        setStageDetail(`Leyendo archivos de ${groupLabel}…`);
+
+        const groupNodePaths = mainGraph.nodes
+          .filter((n) => n.groupId === groupId && n.path)
+          .map((n) => n.path as string);
+        const groupDirs = new Set(
+          groupNodePaths
+            .map((p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : ""))
+            .filter(Boolean),
+        );
+        const allPaths = scanResult.files.map((f) => f.path);
+        const neighborPaths = allPaths.filter((p) => {
+          for (const dir of groupDirs) {
+            if (p.startsWith(dir + "/")) return true;
+          }
+          return false;
+        });
+        const focusPaths = [...new Set([...groupNodePaths, ...neighborPaths])].slice(0, 16);
+        const filesToRead = focusPaths.length > 0 ? focusPaths : selectCandidatePathsForIndex(scanResult.files).slice(0, 12);
+
+        const files = await invoke<Record<string, string>>("read_project_files", {
+          projectPath: project.path,
+          relativePaths: filesToRead,
+        });
+        if (controller.signal.aborted) return;
+
+        const index = buildSourceIndex(files, allPaths);
+        const excerpts = buildExcerpts(files, filesToRead, index.indexText);
+        const selection = selectFilesForContext(scanResult.files);
+
+        setStatus("generating");
+        setStageDetail(`Generando Mini-Wiki de ${groupLabel}…`);
+
+        const result = await generateSubsystemWiki({
+          apiKey: "__TAURI_PROXY__",
+          model: cfg.model || "mistral-large-latest",
+          projectName: scanResult.projectName,
+          groupLabel,
+          focusPaths: filesToRead,
+          treeText: selection.treeText,
+          sourceFilesText: excerpts.sourceFilesText,
+          knownPaths: new Set(allPaths),
+          signal: controller.signal,
+          onStage: (stage, detail) => {
+            setStatus(stage);
+            if (detail) setStageDetail(detail);
+          },
+        });
+        if (controller.signal.aborted) return;
+
+        const subMermaid = compileGraphToMermaid(result.graph);
+        const item: SubsystemWiki = {
+          projectPath: project.path,
+          groupId,
+          treeHash: scanResult.treeHash,
+          model: cfg.model || "mistral-large-latest",
+          markdown: result.markdown,
+          graphJson: JSON.stringify(result.graph),
+          mermaidCode: subMermaid,
+          updatedAt: Date.now(),
+        };
+        await invoke("subsystem_wiki_put", { item });
+
+        setActiveSubsystem({
+          groupId,
+          groupLabel,
+          wiki: item,
+          graph: result.graph,
+          mermaidCode: subMermaid,
+          stale: false,
+        });
+        setCachedWikiGroupIds((prev) => (prev.includes(groupId) ? prev : [...prev, groupId]));
+        setStatus("ready");
+        setStageDetail("");
+      } catch (err) {
+        if (isAbortError(err)) {
+          setStatus("ready");
+          setStageDetail("");
+        } else {
+          setStatus("error");
+          setError(errorMessage(err));
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+      }
+    },
+    [graph, selectedProject],
+  );
+
+  const exitSubsystem = useCallback(() => {
+    setActiveSubsystem(null);
+    setSelectedNodeId(null);
+  }, []);
+
+  const openSequenceFlow = useCallback(
+    async (flowKey: string) => {
+      const project = selectedProject;
+      if (!project) return;
+      const record = await invoke<SequenceFlowRecord | null>("sequence_flow_get", {
+        projectPath: project.path,
+        flowKey,
+      }).catch(() => null);
+      if (!record) return;
+      try {
+        const sequence = JSON.parse(record.sequenceJson) as SequenceDiagram;
+        const currentHash = scanRef.current?.treeHash ?? record.treeHash;
+        setActiveSubsystem(null);
+        setSelectedNodeId(null);
+        setActiveSequence({
+          record,
+          sequence,
+          mermaidCode: compileSequenceToMermaid(sequence),
+          stale: record.treeHash !== currentHash,
+        });
+      } catch {
+        setError("No se pudo abrir el flujo guardado.");
+      }
+    },
+    [selectedProject],
+  );
+
+  const traceFlow = useCallback(
+    async (query: string, forceRegenerate = false) => {
+      const project = selectedProject;
+      const cfg = configRef.current;
+      if (!project) return;
+      const trimmedQuery = query.trim();
+      if (!trimmedQuery) return;
+
+      const flowKey = normalizeFlowKey(trimmedQuery);
+      setError(null);
+      setSelectedNodeId(null);
+
+      let scanResult = scanRef.current;
+      if (!scanResult || scanResult.projectPath !== project.path) {
+        scanResult = await invoke<ProjectScan>("scan_project", { projectPath: project.path });
+        scanRef.current = scanResult;
+        setScan(scanResult);
+      }
+
+      if (!forceRegenerate) {
+        const existing = await invoke<SequenceFlowRecord | null>("sequence_flow_get", {
+          projectPath: project.path,
+          flowKey,
+        }).catch(() => null);
+        if (existing) {
+          try {
+            const sequence = JSON.parse(existing.sequenceJson) as SequenceDiagram;
+            setActiveSubsystem(null);
+            setActiveSequence({
+              record: existing,
+              sequence,
+              mermaidCode: compileSequenceToMermaid(sequence),
+              stale: existing.treeHash !== scanResult.treeHash,
+            });
+            return;
+          } catch {
+            // Si el JSON cacheado está corrupto, regenera.
+          }
+        }
+      }
+
+      if (!cfg?.hasApiKey) {
+        setError("Falta la API key de Mistral. Configúrala en ajustes.");
+        setStatus("error");
+        return;
+      }
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        setStatus("indexing");
+        setStageDetail("Buscando archivos relevantes para el flujo…");
+
+        const focusPaths = selectFilesForFlow(trimmedQuery, scanResult.files, graph);
+        const allPaths = scanResult.files.map((f) => f.path);
+        const filesToRead =
+          focusPaths.length > 0
+            ? focusPaths
+            : selectCandidatePathsForIndex(scanResult.files).slice(0, 12);
+
+        const files = await invoke<Record<string, string>>("read_project_files", {
+          projectPath: project.path,
+          relativePaths: filesToRead,
+        });
+        if (controller.signal.aborted) return;
+
+        const index = buildSourceIndex(files, allPaths);
+        const excerpts = buildExcerpts(files, filesToRead, index.indexText);
+        const selection = selectFilesForContext(scanResult.files);
+        const graphSummary = graph
+          ? `${graph.explanation}\nNodos: ${graph.nodes.map((n) => `${n.label}${n.path ? ` (${n.path})` : ""}`).join(", ")}`
+          : "";
+
+        setStatus("generating");
+        setStageDetail("Trazando diagrama de secuencia con Mistral…");
+        const sequence = await generateSequenceDiagram({
+          apiKey: "__TAURI_PROXY__",
+          model: cfg.model || "mistral-large-latest",
+          projectName: scanResult.projectName,
+          query: trimmedQuery,
+          graphSummary,
+          treeText: selection.treeText,
+          sourceFilesText: excerpts.sourceFilesText,
+          knownPaths: new Set(allPaths),
+          signal: controller.signal,
+          onStage: (stage, detail) => {
+            setStatus(stage);
+            if (detail) setStageDetail(detail);
+          },
+        });
+        if (controller.signal.aborted) return;
+
+        const seqMermaid = compileSequenceToMermaid(sequence);
+        const record: SequenceFlowRecord = {
+          projectPath: project.path,
+          flowKey,
+          query: trimmedQuery,
+          treeHash: scanResult.treeHash,
+          model: cfg.model || "mistral-large-latest",
+          sequenceJson: JSON.stringify(sequence),
+          mermaidCode: seqMermaid,
+          updatedAt: Date.now(),
+        };
+        await invoke("sequence_flow_put", { item: record });
+
+        setActiveSubsystem(null);
+        setActiveSequence({
+          record,
+          sequence,
+          mermaidCode: seqMermaid,
+          stale: false,
+        });
+        setSequenceFlows((prev) => [
+          record,
+          ...prev.filter((f) => f.flowKey !== record.flowKey),
+        ]);
+        setStatus("ready");
+        setStageDetail("");
+      } catch (err) {
+        if (isAbortError(err)) {
+          setStatus("ready");
+          setStageDetail("");
+        } else {
+          setStatus("error");
+          setError(errorMessage(err));
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+      }
+    },
+    [graph, selectedProject],
+  );
+
+  const deleteSequenceFlow = useCallback(
+    async (flowKey: string) => {
+      const project = selectedProject;
+      if (!project) return;
+      await invoke("sequence_flow_delete", { projectPath: project.path, flowKey });
+      setSequenceFlows((prev) => prev.filter((f) => f.flowKey !== flowKey));
+      setActiveSequence((prev) => (prev?.record.flowKey === flowKey ? null : prev));
+    },
+    [selectedProject],
+  );
+
+  const exitSequence = useCallback(() => {
+    setActiveSequence(null);
+  }, []);
+
+  const cancel = useCallback(() => {
+    abortRef.current?.abort();
+  }, []);
+
+  const selectNode = useCallback((id: string | null) => {
+    setSelectedNodeId(id);
+  }, []);
+
+  const readFiles = useCallback(
+    async (relativePaths: string[]) => {
+      const project = selectedProject;
+      if (!project) return {};
+      return invoke<Record<string, string>>("read_project_files", {
+        projectPath: project.path,
+        relativePaths,
+      });
+    },
+    [selectedProject],
+  );
+
+  const openInEditor = useCallback(
+    async (relativePath: string, line?: number) => {
+      const project = selectedProject;
+      if (!project) return;
+      await invoke("open_in_editor", {
+        projectPath: project.path,
+        relativePath,
+        line,
+      });
+    },
+    [selectedProject],
+  );
+
+  return {
+    config,
+    configLoaded,
+    projects,
+    projectsLoading,
+    selectedProject,
+    scan,
+    cached,
+    stale,
+    graph,
+    mermaidCode,
+    explanation,
+    status,
+    stageDetail,
+    error,
+    auditPreview,
+    auditOpen,
+    selectedNodeId,
+    customInstructions,
+    cachedWikiGroupIds,
+    activeSubsystem,
+    sequenceFlows,
+    activeSequence,
+    loadConfig,
+    saveConfig,
+    refreshProjects,
+    selectProject,
+    openAudit,
+    closeAudit: () => setAuditOpen(false),
+    confirmGenerate,
+    regenerate,
+    saveInstructionsAndRegenerate,
+    openSubsystem,
+    exitSubsystem,
+    traceFlow,
+    openSequenceFlow,
+    deleteSequenceFlow,
+    exitSequence,
+    cancel,
+    selectNode,
+    readFiles,
+    openInEditor,
+  };
+}

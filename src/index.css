@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  body {
+    @apply bg-zinc-950 text-zinc-100 antialiased;
+    font-family:
+      ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-zinc-800;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-zinc-700;
+  }
+}
+
+/* Mermaid SVG sizing inside the pan/zoom canvas */
+.diagram-svg {
+  max-width: none;
+  height: auto;
+  user-select: none;
+}
+.diagram-svg g[id^="flowchart-"] {
+  cursor: pointer;
+}
+.diagram-svg g.node-selected :is(rect, circle, ellipse, polygon, path) {
+  stroke: #6366f1 !important;
+  stroke-width: 2.5px !important;
+}
+
+/* Flow highlight when a node is selected (applied directly on the rendered SVG) */
+.diagram-svg g.node {
+  transition: opacity 0.15s ease;
+}
+.diagram-svg g.node-dimmed {
+  opacity: 0.25;
+}
+.diagram-svg g.node-connected :is(rect, circle, ellipse, polygon, path) {
+  stroke: #818cf8 !important;
+}
+.diagram-svg path.flowchart-link {
+  transition:
+    opacity 0.15s ease,
+    stroke 0.15s ease,
+    stroke-width 0.15s ease;
+}
+.diagram-svg path.flowchart-link.edge-highlighted {
+  stroke: #818cf8 !important;
+  stroke-width: 2.5px !important;
+}
+.diagram-svg path.flowchart-link.edge-dimmed {
+  opacity: 0.18;
+}
+.diagram-svg .edgeLabels .edgeLabel {
+  transition: opacity 0.15s ease;
+}
+.diagram-svg .edgeLabels .edgeLabel.edge-dimmed {
+  opacity: 0.18;
+}
+
+/* Code drawer slide-in */
+@keyframes slide-in {
+  from {
+    transform: translateX(2rem);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+.animate-slide-in {
+  animation: slide-in 0.18s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-slide-in {
+    animation: none;
+  }
+}
+
+/* Shiki preview */
+.code-preview pre {
+  background: transparent !important;
+}

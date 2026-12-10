@@ -1,0 +1,513 @@
+import type { ProjectScan, AuditPreview } from '../types';
+
+/**
+ * Patrones de entrypoints por lenguaje
+ */
+const ENTRYPOINT_PATTERNS: Record<string, RegExp[]> = {
+  tsjs: [
+    /export\s+default\s+(?:function\s+)?(\w+)/,
+    /export\s+(?:async\s+)?function\s+(\w+)/,
+    /export\s+const\s+(\w+)\s*=/,
+    /function\s+(main|run|start|init|bootstrap|createApp|createServer)\s*\(/,
+    /const\s+(main|run|start|init|bootstrap|createApp|createServer)\s*=/,
+    /class\s+(\w+)\s+extends/,
+    /class\s+(\w+)\s+implements/,
+  ],
+  python: [
+    /def\s+(main|run|start|init|create_app|create_server)\s*\(/,
+    /async\s+def\s+(main|run|start|init|create_app|create_server)\s*\(/,
+    /class\s+(\w+)\s*\(/,
+    /if\s+__name__\s*==\s*['"]__main__['"]/,
+  ],
+  rust: [
+    /fn\s+main\s*\(/,
+    /fn\s+(run|start|init|new)\s*\(/,
+    /pub\s+fn\s+(\w+)\s*\(/,
+    /impl\s+(\w+)\s*{/,
+    /struct\s+(\w+)/,
+  ],
+  go: [
+    /func\s+main\s*\(/,
+    /func\s+(Run|Start|Init|New)\s*\(/,
+    /func\s+(\w+)\s*\(/,
+    /type\s+(\w+)\s+struct\s*{/,
+  ],
+  java: [
+    /public\s+static\s+void\s+main\s*\(/,
+    /public\s+class\s+(\w+)/,
+    /interface\s+(\w+)/,
+  ],
+  csharp: [
+    /public\s+static\s+void\s+Main\s*\(/,
+    /public\s+class\s+(\w+)/,
+    /interface\s+(\w+)/,
+  ],
+};
+
+/**
+ * Obtiene el lenguaje por extensión
+ */
+function getLanguage(filePath: string): string {
+  const ext = filePath.split('.').pop()?.toLowerCase();
+  switch (ext) {
+    case 'ts':
+    case 'tsx':
+    case 'js':
+    case 'jsx':
+    case 'mjs':
+    case 'cjs':
+      return 'tsjs';
+    case 'py':
+      return 'python';
+    case 'rs':
+      return 'rust';
+    case 'go':
+      return 'go';
+    case 'java':
+      return 'java';
+    case 'cs':
+      return 'csharp';
+    default:
+      return 'unknown';
+  }
+}
+
+/**
+ * Encuentra líneas de entrypoints en el contenido
+ */
+function findEntrypointLines(content: string, language: string): number[] {
+  const patterns = ENTRYPOINT_PATTERNS[language] || [];
+  const lines = content.split('\n');
+  const entryLines: number[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    for (const pattern of patterns) {
+      if (pattern.test(line)) {
+        entryLines.push(i);
+        break;
+      }
+    }
+  }
+
+  return entryLines;
+}
+
+/**
+ * Extrae símbolos importados del contenido real del archivo (no de rutas resueltas).
+ * Soporta: import { foo, bar } from ..., import foo from ..., import * as foo from ...,
+ * const { a } = require(...), from x import y, use crate::x::y
+ */
+function extractImportedSymbols(content: string): string[] {
+  const symbols = new Set<string>();
+  const lines = content.split('\n');
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+
+    // import { foo, bar } from '...'
+    const namedImportMatch = trimmed.match(/^import\s+{([^}]+)}\s+from\s+['"]/);
+    if (namedImportMatch) {
+      namedImportMatch[1].split(',').forEach(s => symbols.add(s.trim()));
+      continue;
+    }
+
+    // import foo from '...' (default)
+    const defaultImportMatch = trimmed.match(/^import\s+(\w+)\s+from\s+['"]/);
+    if (defaultImportMatch) {
+      symbols.add(defaultImportMatch[1]);
+      continue;
+    }
+
+    // import * as foo from '...'
+    const namespaceImportMatch = trimmed.match(/^import\s+\*\s+as\s+(\w+)\s+from\s+['"]/);
+    if (namespaceImportMatch) {
+      symbols.add(namespaceImportMatch[1]);
+      continue;
+    }
+
+    // const foo = require('...') / const { foo, bar } = require('...')
+    const requireMatch = trimmed.match(/^(?:const|let|var)\s+(?:{([^}]+)}|(\w+))\s*=\s*require\s*\(/);
+    if (requireMatch) {
+      if (requireMatch[1]) {
+        requireMatch[1].split(',').forEach(s => symbols.add(s.trim()));
+      } else if (requireMatch[2]) {
+        symbols.add(requireMatch[2]);
+      }
+      continue;
+    }
+
+    // from x import y, z
+    const fromImportMatch = trimmed.match(/^from\s+\S+\s+import\s+([\w,\s*]+)/);
+    if (fromImportMatch) {
+      fromImportMatch[1].split(',').forEach(s => {
+        const trimmed = s.trim();
+        if (trimmed && trimmed !== '*') symbols.add(trimmed);
+      });
+      continue;
+    }
+
+    // use crate::path::name; use self::name; use super::name;
+    const useMatch = trimmed.match(/^use\s+(?:crate|self|super)::[\w:]*::(\w+)\s*;/);
+    if (useMatch) {
+      symbols.add(useMatch[1]);
+      continue;
+    }
+
+    // use crate::name; (single segment)
+    const useSimpleMatch = trimmed.match(/^use\s+(?:crate|self|super)::(\w+)\s*;/);
+    if (useSimpleMatch) {
+      symbols.add(useSimpleMatch[1]);
+      continue;
+    }
+  }
+
+  return Array.from(symbols);
+}
+
+/**
+ * Encuentra las primeras ~25 líneas de imports del archivo
+ */
+function findInitialImportLines(content: string): number[] {
+  const lines = content.split('\n');
+  const importLines: number[] = [];
+  let consecutiveNonImport = 0;
+
+  for (let i = 0; i < lines.length && importLines.length < 25; i++) {
+    const trimmed = lines[i].trim();
+    const isImport = (
+      trimmed.startsWith('import ') ||
+      trimmed.startsWith('from ') && trimmed.includes(' import ') ||
+      trimmed.match(/^(?:const|let|var)\s+(?:{[\w\s,]+}|\w+)\s*=\s*require\s*\(/) ||
+      trimmed.startsWith('use ') && (trimmed.includes('::') || trimmed.match(/^use\s+\w+\s*;/)) ||
+      trimmed.startsWith('#include') ||
+      trimmed.startsWith('using ') ||
+      trimmed.match(/^import\s+\w+/)
+    );
+
+    if (isImport) {
+      importLines.push(i);
+      consecutiveNonImport = 0;
+    } else if (trimmed === '' || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('#')) {
+      // Allow blank lines and comments in import block
+      importLines.push(i);
+    } else {
+      consecutiveNonImport++;
+      if (consecutiveNonImport > 2) break; // Stop after 2 non-import lines
+    }
+  }
+
+  return importLines;
+}
+
+/**
+ * Encuentra líneas que llaman a funciones/módulos importados
+ * Ahora extrae los símbolos directamente del contenido del archivo
+ */
+function findCallSiteLines(content: string): number[] {
+  const lines = content.split('\n');
+  const callLines: number[] = [];
+
+  // Extraer nombres de funciones/módulos importados directamente del contenido
+  const importedNames = extractImportedSymbols(content);
+
+  // Buscar llamadas a estos nombres
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    for (const name of importedNames) {
+      if (!name) continue;
+      // Llamada simple: name(... o name. o await name
+      // Escapar nombre para regex
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const callPattern = new RegExp(`\\b${escaped}\\s*\\(|\\b${escaped}\\.|await\\s+${escaped}\\b`);
+      if (callPattern.test(line)) {
+        callLines.push(i);
+        break;
+      }
+    }
+  }
+
+  return callLines;
+}
+
+/**
+ * Extrae una ventana de líneas alrededor de las líneas objetivo
+ */
+function extractWindow(
+  lines: string[],
+  targetLines: number[],
+  windowSize: number,
+  maxLines: number
+): { start: number; end: number; content: string }[] {
+  if (targetLines.length === 0) return [];
+
+  const sorted = [...new Set(targetLines)].sort((a, b) => a - b);
+  const windows: { start: number; end: number; content: string }[] = [];
+
+  for (const target of sorted) {
+    const start = Math.max(0, target - windowSize);
+    const end = Math.min(lines.length - 1, target + windowSize);
+
+    // Fusionar con ventana anterior si se solapan
+    if (windows.length > 0 && start <= windows[windows.length - 1].end + 1) {
+      windows[windows.length - 1].end = Math.max(windows[windows.length - 1].end, end);
+    } else {
+      windows.push({ start, end, content: '' });
+    }
+  }
+
+  // Generar contenido y limitar total
+  let totalLines = 0;
+  const result: { start: number; end: number; content: string }[] = [];
+
+  for (const w of windows) {
+    const windowLines = lines.slice(w.start, w.end + 1);
+    const content = windowLines.join('\n');
+    if (totalLines + windowLines.length > maxLines) {
+      // Recortar última ventana
+      const remaining = maxLines - totalLines;
+      if (remaining > 0) {
+        result.push({
+          start: w.start,
+          end: w.start + remaining - 1,
+          content: lines.slice(w.start, w.start + remaining).join('\n'),
+        });
+      }
+      break;
+    }
+    result.push({ start: w.start, end: w.end, content });
+    totalLines += windowLines.length;
+  }
+
+  return result;
+}
+
+/**
+ * Redacta secretos en el texto.
+ * Reemplaza por [REDACTED_SECRET] patrones reales:
+ * - Bloques PEM (-----BEGIN ... PRIVATE KEY-----...-----END ...-----)
+ * - Prefijos de tokens (sk-..., ghp_..., gho_..., AKIA[0-9A-Z]{16}, xox[baprs]-..., Bearer <token_largo>)
+ * - Asignaciones de secretos (api_key, apikey, secret, password, passwd, token, private_key seguidos de = o : con string literal ≥ 12 chars)
+ */
+export function redactSecrets(text: string): { text: string; redactedCount: number } {
+  let redactedCount = 0;
+  let result = text;
+
+  // 1. Bloques PEM / PGP (claves privadas)
+  const pemRegex =
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----/g;
+  result = result.replace(pemRegex, () => {
+    redactedCount++;
+    return '[REDACTED_SECRET]';
+  });
+
+  // 2. Prefijos de tokens conocidos
+  // sk-... (OpenAI, Anthropic, etc.)
+  const skTokenRegex = /\bsk-[a-zA-Z0-9-_]{20,}\b/g;
+  result = result.replace(skTokenRegex, () => {
+    redactedCount++;
+    return '[REDACTED_SECRET]';
+  });
+
+  // GitHub classic & fine-grained PATs
+  const ghTokenRegex = /\b(?:gh[poausr]_[a-zA-Z0-9]{36,}|github_pat_[a-zA-Z0-9_]{20,})\b/g;
+  result = result.replace(ghTokenRegex, () => {
+    redactedCount++;
+    return '[REDACTED_SECRET]';
+  });
+
+  // AKIA[0-9A-Z]{16} (AWS Access Key ID)
+  const awsKeyIdRegex = /\bAKIA[0-9A-Z]{16}\b/g;
+  result = result.replace(awsKeyIdRegex, () => {
+    redactedCount++;
+    return '[REDACTED_SECRET]';
+  });
+
+  // xox[baprs]-... (Slack tokens)
+  const slackTokenRegex = /\bxox[baprs]-[a-zA-Z0-9-]{10,}\b/g;
+  result = result.replace(slackTokenRegex, () => {
+    redactedCount++;
+    return '[REDACTED_SECRET]';
+  });
+
+  // JWT tokens (eyJ... . eyJ... . sig)
+  const jwtRegex = /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+  result = result.replace(jwtRegex, () => {
+    redactedCount++;
+    return '[REDACTED_SECRET]';
+  });
+
+  // Bearer <token_largo> (Authorization headers)
+  const bearerRegex = /\bBearer\s+[a-zA-Z0-9\-._~+/]+=*\b/g;
+  result = result.replace(bearerRegex, () => {
+    redactedCount++;
+    return 'Bearer [REDACTED_SECRET]';
+  });
+
+  // 3. Asignaciones de secretos (incluye claves JSON entrecomilladas y nombres compuestos como db_password, aws_secret_access_key, refresh_token)
+  const secretKeyCore =
+    '(?:[a-zA-Z0-9_-]*[_-])?(?:api[_-]?key|apikey|secret(?:[_-]?access[_-]?key)?|password|passwd|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|token)';
+
+  // key = "value", "key": "value", 'key': 'value' (valor >= 12 chars)
+  const assignmentRegex = new RegExp(
+    `(["']?)(${secretKeyCore})\\1\\s*[:=]\\s*["']([^"']{12,})["']`,
+    'gi'
+  );
+  result = result.replace(assignmentRegex, (_match, quote, key) => {
+    redactedCount++;
+    return `${quote}${key}${quote}: "[REDACTED_SECRET]"`;
+  });
+
+  // Asignaciones sin comillas: DATABASE_PASSWORD=hunter2secret123 (valor >= 12 chars)
+  const bareAssignmentRegex = new RegExp(
+    `\\b(${secretKeyCore})\\s*[:=]\\s*([a-zA-Z0-9\\-._~+/]{12,})\\b`,
+    'gi'
+  );
+  result = result.replace(bareAssignmentRegex, (_match, key) => {
+    redactedCount++;
+    return `${key}: [REDACTED_SECRET]`;
+  });
+
+  return { text: result, redactedCount };
+}
+
+/**
+ * Construye excerpts inteligentes para los archivos seleccionados
+ */
+export function buildExcerpts(
+  files: Record<string, string>,
+  excerptPaths: string[],
+  indexText: string
+): { sourceFilesText: string; totalChars: number; includedPaths: string[]; redactedSecretCount: number } {
+  const MAX_TOTAL_CHARS = 48000;
+  const WINDOW_SIZE = 20; // líneas antes/después
+  const MAX_LINES_PER_FILE = 200;
+
+  const indexChars = indexText.length;
+
+  const parts: string[] = [];
+  let totalChars = indexChars;
+  const includedPaths: string[] = [];
+  let totalRedactedCount = 0;
+
+  // Agregar indexText primero (con redacción de secretos)
+  if (indexText) {
+    const { text: redactedIndex, redactedCount } = redactSecrets(indexText);
+    totalRedactedCount += redactedCount;
+    parts.push('=== SOURCE INDEX ===');
+    parts.push(redactedIndex);
+    parts.push('');
+    totalChars = redactedIndex.length;
+  }
+
+  // Calcular presupuesto restante y repartir equitativamente
+  let remainingBudget = MAX_TOTAL_CHARS - totalChars;
+
+  for (let fileIdx = 0; fileIdx < excerptPaths.length; fileIdx++) {
+    const path = excerptPaths[fileIdx];
+    const content = files[path];
+    if (!content) continue;
+
+    const lines = content.split('\n');
+    const language = getLanguage(path);
+
+    // Encontrar líneas de interés
+    const entryLines = findEntrypointLines(content, language);
+    const callLines = findCallSiteLines(content);
+    const importLines = findInitialImportLines(content);
+
+    // Combinar todas las líneas de interés (entrypoints, call sites, imports iniciales)
+    const targetLines = [...new Set([...entryLines, ...callLines, ...importLines])];
+    const windows = extractWindow(lines, targetLines, WINDOW_SIZE, MAX_LINES_PER_FILE);
+
+    // Presupuesto dinámico por archivo: min(10000, remainingBudget / remainingFiles)
+    const filesLeft = excerptPaths.length - fileIdx;
+    const perFileBudget = Math.min(10000, Math.floor(remainingBudget / filesLeft));
+
+    let fileContent = '';
+    if (windows.length === 0) {
+      // Fallback: primeras líneas del archivo
+      const fallbackLines = lines.slice(0, Math.min(50, lines.length));
+      fileContent = fallbackLines.join('\n');
+    } else {
+      fileContent = windows.map((w, i) => {
+        const marker = i === 0
+          ? `[excerpt begins at line ${w.start + 1}; gaps omitted]`
+          : `[excerpt continues at line ${w.start + 1}; gaps omitted]`;
+        return `${marker}\n${w.content}`;
+      }).join('\n\n');
+    }
+
+    // Redactar secretos en el contenido del archivo
+    const { text: redactedContent, redactedCount } = redactSecrets(fileContent);
+    totalRedactedCount += redactedCount;
+
+    const fileHeader = `=== FILE: ${path} ===`;
+    const estimatedFileSize = fileHeader.length + redactedContent.length + path.length + 50;
+
+    if (estimatedFileSize > perFileBudget && fileIdx > 0) {
+      // Si no cabe en el presupuesto equitativo, intentar truncar el contenido
+      const availableForContent = perFileBudget - fileHeader.length - 50;
+      if (availableForContent > 500) {
+        const truncated = redactedContent.slice(0, availableForContent);
+        parts.push(fileHeader);
+        parts.push(truncated + '\n[... truncated due to budget]');
+        parts.push('');
+        totalChars += fileHeader.length + truncated.length + 50;
+        includedPaths.push(path);
+        remainingBudget = MAX_TOTAL_CHARS - totalChars;
+        continue;
+      } else {
+        // No hay espacio suficiente, saltar este archivo
+        remainingBudget = MAX_TOTAL_CHARS - totalChars;
+        continue;
+      }
+    }
+
+    parts.push(fileHeader);
+    parts.push(redactedContent);
+    parts.push('');
+    totalChars += estimatedFileSize;
+    includedPaths.push(path);
+    remainingBudget = MAX_TOTAL_CHARS - totalChars;
+  }
+
+  const sourceFilesText = parts.join('\n');
+  return { sourceFilesText, totalChars, includedPaths, redactedSecretCount: totalRedactedCount };
+}
+
+/**
+ * Construye vista previa de auditoría con todos los campos del nuevo AuditPreview
+ */
+export function buildAuditPreview(
+  scan: ProjectScan,
+  excerptPaths: string[],
+  referencePaths: string[],
+  coreModules: string[],
+  estimatedChars: number,
+  extra?: {
+    redactedSecretCount?: number;
+    payloadTree?: string;
+    payloadReadme?: string;
+    payloadIndex?: string;
+    payloadExcerpts?: string;
+  }
+): AuditPreview {
+  const estimatedTokens = Math.ceil(estimatedChars / 4); // aproximación grosera
+
+  return {
+    projectName: scan.projectName,
+    treeHash: scan.treeHash,
+    excerptFiles: excerptPaths,
+    referenceFiles: referencePaths,
+    excludedSensitiveCount: scan.excludedSensitiveCount,
+    redactedSecretCount: extra?.redactedSecretCount ?? 0,
+    estimatedChars,
+    estimatedTokens,
+    coreModules,
+    payloadTree: extra?.payloadTree ?? '',
+    payloadReadme: extra?.payloadReadme ?? '',
+    payloadIndex: extra?.payloadIndex ?? '',
+    payloadExcerpts: extra?.payloadExcerpts ?? '',
+  };
+}

@@ -392,7 +392,7 @@ export default function DiagramCanvas({
         {...bind}
         onClickCapture={handleClickCapture}
         onClick={handleClick}
-        className="relative h-full w-full flex-1 cursor-grab overflow-hidden active:cursor-grabbing"
+        className="relative h-full w-full flex-1 cursor-grab touch-none overflow-hidden active:cursor-grabbing"
         style={{
           backgroundImage:
             "radial-gradient(circle, #27272a 1px, transparent 1px)",

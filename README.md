@@ -10,6 +10,7 @@ Aplicación de escritorio **local y privada** para generar diagramas de arquitec
 - **Panel lateral interactivo**: resumen del proyecto, instrucciones personalizadas por proyecto, vista previa de código con Shiki y apertura directa del archivo en tu editor (`code`, `cursor`, etc.).
 - **Drill-down / Mini-Wiki por subsistema**: sub-diagrama más documentación Markdown cacheada en SQLite.
 - **Modo Diagrama de Secuencia ("Trazar flujo")**: recorre paso a paso el flujo de un proceso concreto.
+- **Chat con agente local (`src/harness/`)**: pestaña **Preguntar** en el panel derecho con herramientas locales de solo lectura (`search_code`, `read_file`, `get_references`), selector rápido de proveedor/modelo (**Mistral AI** / **OpenRouter**) en el propio chat, ventana de 3 turnos con memoria compacta persistida en SQLite, citas clicables al editor y drawer **Traza** con métricas locales (herramientas, latencia, archivos leídos, secretos redactados y tokens).
 - **Auditoría previa de privacidad**: `AuditModal` con pestañas del payload exacto y redacción automática de secretos (`redactSecrets`). Caché SQLite con invalidación automática por `tree_hash`.
 - **Buscador rápido `Ctrl+K`** con zoom automático al nodo, exportación a PNG y copia del código `.mmd`.
 
@@ -35,8 +36,8 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libappindicator3-dev librsvg
 npm install
 npm run tauri dev    # desarrollo
 npm run tauri build  # compilar binario/instalador
-npm test             # 82 tests Vitest
-cd src-tauri && cargo test  # 16 tests Rust
+npm test             # 95 tests Vitest
+cd src-tauri && cargo test  # 19 tests Rust
 ```
 
 ## Estructura del proyecto
@@ -46,19 +47,20 @@ src/
 ├── App.tsx                  # Componente raíz
 ├── components/              # UI: Sidebar, DiagramCanvas, AuditModal,
 │                            #   SettingsModal, QuickSearchModal, CodeDrawer,
-│                            #   ProjectSummaryPanel, SubsystemWikiPanel,
-│                            #   SequenceFlowPanel
+│                            #   ProjectSummaryPanel, ProjectChatPanel,
+│                            #   SubsystemWikiPanel, SequenceFlowPanel
 ├── core/                    # Lógica: source-index, graph-schema (Zod),
 │                            #   mermaid-compiler, mistral-client,
 │                            #   sequence-diagram, scoring, etc.
-├── hooks/                   # use-diagram, use-viewport
+├── harness/                 # Mini-agente local: runner, tools, types y memoria compacta
+├── hooks/                   # use-diagram, use-project-chat, use-viewport
 └── types.ts
 
 src-tauri/src/
 ├── lib.rs                   # Comandos Tauri y punto de entrada del backend
 ├── main.rs
-├── scanner.rs               # Escaneo respetando .gitignore
-├── cache.rs                 # Caché SQLite con invalidación por tree_hash
+├── scanner.rs               # Escaneo y búsqueda de código respetando .gitignore
+├── cache.rs                 # Caché SQLite, historial de chat y memoria compacta
 ├── files.rs                 # Acceso a archivos y apertura en editor externo
 └── models.rs                # Modelos de datos Rust
 ```

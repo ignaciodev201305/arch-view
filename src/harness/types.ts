@@ -1,0 +1,113 @@
+import type { ArchitectureGraph } from '../types';
+
+export type HarnessRole = 'user' | 'assistant';
+
+export interface CodeSearchHit {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface ToolCallTrace {
+  name: string;
+  args: Record<string, unknown>;
+  durationMs: number;
+  ok: boolean;
+  summary: string;
+}
+
+export interface TurnTrace {
+  model: string;
+  rounds: number;
+  durationMs: number;
+  toolCalls: ToolCallTrace[];
+  filesRead: string[];
+  redactedCount: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  usedFallback: boolean;
+}
+
+export interface ChatMessageRecord {
+  id: number;
+  projectPath: string;
+  role: HarnessRole;
+  content: string;
+  traceJson: string | null;
+  createdAt: number;
+}
+
+export interface ChatMemoryRecord {
+  projectPath: string;
+  summary: string;
+  summarizedUntilId: number;
+  updatedAt: number;
+}
+
+export interface HarnessHistoryItem {
+  role: HarnessRole;
+  content: string;
+}
+
+export interface HarnessContext {
+  projectPath: string;
+  projectName: string;
+  knownPaths: string[];
+  graph: ArchitectureGraph | null;
+  explanation?: string;
+  customInstructions?: string;
+  conversationSummary?: string;
+  referencesByFile?: Record<string, string[]>;
+}
+
+export interface HarnessToolExecutors {
+  searchCode: (query: string, maxResults?: number) => Promise<CodeSearchHit[]>;
+  readFile: (path: string) => Promise<string | null>;
+}
+
+export interface LlmToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface LlmChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_calls?: LlmToolCall[];
+  tool_call_id?: string;
+  name?: string;
+}
+
+export interface LlmChatResponse {
+  status: number;
+  body: string;
+}
+
+export type HarnessChatTransport = (
+  payload: Record<string, unknown>,
+  signal?: AbortSignal
+) => Promise<LlmChatResponse>;
+
+export interface RunHarnessOptions {
+  question: string;
+  model: string;
+  provider?: 'mistral' | 'openrouter';
+  history: HarnessHistoryItem[];
+  context: HarnessContext;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  maxRounds?: number;
+  maxToolCallsPerRound?: number;
+  executors?: HarnessToolExecutors;
+  transport?: HarnessChatTransport;
+}
+
+export interface HarnessResult {
+  answer: string;
+  trace: TurnTrace;
+}

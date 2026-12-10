@@ -11,7 +11,8 @@ use tauri::State;
 
 use cache::DbState;
 use models::{
-    AppConfig, CachedDiagram, ProjectScan, ProjectSummary, SequenceFlowRecord, SubsystemWiki,
+    AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, CodeSearchHit, ProjectScan,
+    ProjectSummary, SequenceFlowRecord, SubsystemWiki,
 };
 
 fn lock_conn<'a>(
@@ -38,15 +39,20 @@ fn config_set(state: State<'_, DbState>, config: AppConfig) -> Result<AppConfig,
 #[tauri::command]
 async fn mistral_chat(
     body: serde_json::Value,
+    provider: Option<String>,
     state: State<'_, DbState>,
 ) -> Result<serde_json::Value, String> {
-    let provider = {
-        let conn = state.conn.lock().map_err(|e| format!("db lock: {e}"))?;
-        cache::get_config(&conn, &state.secret_path)?.provider
+    let provider = match provider.as_deref() {
+        Some("mistral") => "mistral".to_string(),
+        Some("openrouter") => "openrouter".to_string(),
+        _ => {
+            let conn = state.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+            cache::get_config(&conn, &state.secret_path)?.provider
+        }
     };
     let secret_path = cache::secret_path_for_provider(&state.secret_path, &provider);
     let key = cache::read_api_key(&secret_path)?
-        .ok_or_else(|| "Falta la API key. Configúrala en Ajustes.".to_string())?;
+        .ok_or_else(|| format!("Falta la API key de {provider}. Configúrala en Ajustes."))?;
     let trimmed = key.trim().to_string();
     if trimmed.is_empty() {
         return Err("Falta la API key. Configúrala en Ajustes.".to_string());
@@ -188,6 +194,15 @@ fn read_project_files(
 }
 
 #[tauri::command]
+fn search_project_code(
+    project_path: String,
+    query: String,
+    max_results: Option<usize>,
+) -> Result<Vec<CodeSearchHit>, String> {
+    scanner::search_project_code(Path::new(&project_path), &query, max_results.unwrap_or(20))
+}
+
+#[tauri::command]
 fn open_in_editor(
     state: State<'_, DbState>,
     project_path: String,
@@ -295,6 +310,56 @@ fn instructions_set(
     cache::set_instructions(&conn, &project_path, &instructions)
 }
 
+#[tauri::command]
+fn chat_list(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<Vec<ChatMessageRecord>, String> {
+    let conn = lock_conn(&state)?;
+    cache::list_chat_messages(&conn, &project_path)
+}
+
+#[tauri::command]
+fn chat_append(
+    project_path: String,
+    role: String,
+    content: String,
+    trace_json: Option<String>,
+    created_at: i64,
+    state: State<'_, DbState>,
+) -> Result<ChatMessageRecord, String> {
+    let conn = lock_conn(&state)?;
+    cache::append_chat_message(
+        &conn,
+        &project_path,
+        &role,
+        &content,
+        trace_json.as_deref(),
+        created_at,
+    )
+}
+
+#[tauri::command]
+fn chat_clear(project_path: String, state: State<'_, DbState>) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
+    cache::clear_chat_messages(&conn, &project_path)
+}
+
+#[tauri::command]
+fn chat_memory_get(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<Option<ChatMemoryRecord>, String> {
+    let conn = lock_conn(&state)?;
+    cache::get_chat_memory(&conn, &project_path)
+}
+
+#[tauri::command]
+fn chat_memory_set(item: ChatMemoryRecord, state: State<'_, DbState>) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
+    cache::set_chat_memory(&conn, &item)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db_path =
@@ -317,6 +382,7 @@ pub fn run() {
             list_projects,
             scan_project,
             read_project_files,
+            search_project_code,
             open_in_editor,
             cache_get,
             cache_put,
@@ -328,7 +394,12 @@ pub fn run() {
             sequence_flow_list,
             sequence_flow_get,
             sequence_flow_put,
-            sequence_flow_delete
+            sequence_flow_delete,
+            chat_list,
+            chat_append,
+            chat_clear,
+            chat_memory_get,
+            chat_memory_set
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

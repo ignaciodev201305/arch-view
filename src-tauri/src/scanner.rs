@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::cache::get_diagram;
-use crate::models::{CacheStatus, FileEntry, ProjectScan, ProjectSummary};
+use crate::models::{CacheStatus, CodeSearchHit, FileEntry, ProjectScan, ProjectSummary};
 
 const README_MAX_BYTES: u64 = 750 * 1024;
 
@@ -384,6 +384,123 @@ pub fn list_projects_in_root(
     Ok(summaries)
 }
 
+const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
+const SEARCH_MAX_LINE_CHARS: usize = 240;
+
+/// Busca texto (case-insensitive) en archivos de texto del proyecto respetando .gitignore y rutas sensibles.
+pub fn search_project_code(
+    project_path: &Path,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<CodeSearchHit>, String> {
+    if !project_path.is_dir() {
+        return Err(format!("no es un directorio: {}", project_path.display()));
+    }
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = max_results.clamp(1, 30);
+    let canonical_root = project_path
+        .canonicalize()
+        .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
+
+    let root_for_filter = project_path.to_path_buf();
+    let mut binding = WalkBuilder::new(project_path);
+    let builder = binding
+        .hidden(false)
+        .git_ignore(true)
+        .require_git(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(true)
+        .parents(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if !is_dir {
+                return true;
+            }
+            match to_posix_rel(&root_for_filter, entry.path()) {
+                Some(rel) => !is_ignored_segment(&rel),
+                None => true,
+            }
+        });
+
+    let mut hits: Vec<CodeSearchHit> = Vec::new();
+    for result in builder.build() {
+        if hits.len() >= limit {
+            break;
+        }
+        let entry = match result {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(rel) = to_posix_rel(project_path, entry.path()) else {
+            continue;
+        };
+        if is_ignored_segment(&rel) || is_sensitive_path(&rel) {
+            continue;
+        }
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            continue;
+        }
+        if file_type.is_symlink() {
+            let Ok(target) = entry.path().canonicalize() else {
+                continue;
+            };
+            if !target.starts_with(&canonical_root) {
+                continue;
+            }
+            if let Some(target_rel) = to_posix_rel(&canonical_root, &target) {
+                if is_sensitive_path(&target_rel) {
+                    continue;
+                }
+            }
+        }
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > SEARCH_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                let trimmed = line.trim();
+                let snippet: String = trimmed.chars().take(SEARCH_MAX_LINE_CHARS).collect();
+                hits.push(CodeSearchHit {
+                    path: rel.clone(),
+                    line: idx + 1,
+                    text: snippet,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +643,20 @@ mod tests {
         let a = summaries.iter().find(|s| s.name == "proj-a").unwrap();
         assert_eq!(a.cache_status, CacheStatus::Stale);
         assert_eq!(a.updated_at, Some(42));
+    }
+
+    #[test]
+    fn search_project_code_finds_matches_and_skips_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/auth.ts"), "export function loginUser() {\n  return true;\n}\n");
+        write(&proj.join(".env"), "LOGIN_SECRET=loginUser\n");
+        write(&proj.join("src/bin.dat"), "loginUser\0binary");
+
+        let hits = search_project_code(&proj, "LOGINUSER", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "src/auth.ts");
+        assert_eq!(hits[0].line, 1);
+        assert!(hits[0].text.contains("loginUser"));
     }
 }

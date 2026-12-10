@@ -188,17 +188,62 @@ export function useViewport(): UseViewportResult {
     zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 1 / 1.2);
   }, [zoomAt]);
 
-  // Listener nativo de rueda con passive: false para permitir preventDefault.
+  // Bloquea el zoom nativo del WebView (pinch del touchpad / Ctrl+rueda / gesture*)
+  // y redirige el gesto al zoom % del lienzo.
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
+
     const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const factor = Math.exp(-e.deltaY * 0.0015);
-      zoomAt(e.clientX, e.clientY, factor);
+      const insideCanvas = container.contains(e.target as Node | null);
+      if (e.ctrlKey || e.metaKey) {
+        // Evita el zoom global de la app en WebKitGTK / Chromium.
+        e.preventDefault();
+        if (insideCanvas) {
+          const factor = Math.exp(-e.deltaY * 0.01);
+          zoomAt(e.clientX, e.clientY, factor);
+        }
+        return;
+      }
+      if (insideCanvas) {
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * 0.0015);
+        zoomAt(e.clientX, e.clientY, factor);
+      }
     };
-    container.addEventListener("wheel", onWheel, { passive: false });
-    return () => container.removeEventListener("wheel", onWheel);
+
+    // Eventos gesture* de WebKit (trackpad pinch nativo en WebKitGTK / macOS).
+    let lastGestureScale = 1;
+    const onGestureStart = (e: Event) => {
+      e.preventDefault();
+      lastGestureScale = 1;
+    };
+    const onGestureChange = (e: Event) => {
+      e.preventDefault();
+      const ge = e as Event & { scale?: number; clientX?: number; clientY?: number };
+      if (typeof ge.scale !== "number" || ge.scale <= 0) return;
+      const factor = ge.scale / lastGestureScale;
+      lastGestureScale = ge.scale;
+      const rect = container.getBoundingClientRect();
+      const cx = typeof ge.clientX === "number" ? ge.clientX : rect.left + rect.width / 2;
+      const cy = typeof ge.clientY === "number" ? ge.clientY : rect.top + rect.height / 2;
+      zoomAt(cx, cy, factor);
+    };
+    const onGestureEnd = (e: Event) => {
+      e.preventDefault();
+      lastGestureScale = 1;
+    };
+
+    window.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("gesturestart", onGestureStart, { passive: false });
+    window.addEventListener("gesturechange", onGestureChange, { passive: false });
+    window.addEventListener("gestureend", onGestureEnd, { passive: false });
+    return () => {
+      window.removeEventListener("wheel", onWheel);
+      window.removeEventListener("gesturestart", onGestureStart);
+      window.removeEventListener("gesturechange", onGestureChange);
+      window.removeEventListener("gestureend", onGestureEnd);
+    };
   }, [zoomAt]);
 
   // Atajos de teclado: +/- zoom, 0 mapa completo.

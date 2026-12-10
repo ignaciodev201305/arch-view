@@ -1,0 +1,530 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use ignore::WalkBuilder;
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+use crate::cache::get_diagram;
+use crate::models::{CacheStatus, FileEntry, ProjectScan, ProjectSummary};
+
+const README_MAX_BYTES: u64 = 750 * 1024;
+
+const IGNORED_SEGMENTS: [&str; 11] = [
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".next",
+    ".cache",
+    "vendor",
+];
+
+fn segments(rel_path: &str) -> Vec<String> {
+    rel_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn to_posix_rel(project_path: &Path, entry_path: &Path) -> Option<String> {
+    let rel = entry_path.strip_prefix(project_path).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+pub fn is_sensitive_path(rel_path: &str) -> bool {
+    let segs = segments(rel_path);
+    for seg in &segs {
+        let lower = seg.to_lowercase();
+        if lower == ".env" || lower.starts_with(".env.") {
+            return true;
+        }
+    }
+    let Some(base) = segs.last() else {
+        return false;
+    };
+    let lower = base.to_lowercase();
+    if lower == ".npmrc"
+        || lower == ".pypirc"
+        || lower == ".netrc"
+        || lower == "kubeconfig"
+        || lower.contains("secret")
+        || lower.contains("credential")
+        || lower.contains("password")
+        || (lower.contains("private") && lower.contains("key"))
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.starts_with("id_ecdsa")
+    {
+        return true;
+    }
+    for ext in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"] {
+        if lower.ends_with(ext) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_ignored_segment(rel_path: &str) -> bool {
+    segments(rel_path)
+        .iter()
+        .any(|seg| IGNORED_SEGMENTS.contains(&seg.as_str()))
+}
+
+fn is_gitignore_file(rel_path: &str) -> bool {
+    segments(rel_path)
+        .last()
+        .map(|s| s == ".gitignore" || s == ".ignore")
+        .unwrap_or(false)
+}
+
+fn mtime_secs(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn compute_tree_hash(entries: &[(String, u64, i64)]) -> String {
+    let mut hasher = Sha256::new();
+    for (rel, size, mtime) in entries {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(size.to_string().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(mtime.to_string().as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn readme_priority(rel: &str) -> Option<usize> {
+    if rel.contains('/') {
+        return None;
+    }
+    let lower = rel.to_lowercase();
+    if !lower.starts_with("readme") {
+        return None;
+    }
+    const PRIORITY: [&str; 8] = [
+        "readme.md",
+        "readme.txt",
+        "readme.rst",
+        "readme",
+        "readme.markdown",
+        "readme.org",
+        "readme.adoc",
+        "readme.text",
+    ];
+    PRIORITY
+        .iter()
+        .position(|c| *c == lower)
+        .or(Some(PRIORITY.len()))
+}
+
+pub fn compute_tree_hash_and_scan(project_path: &Path) -> Result<ProjectScan, String> {
+    if !project_path.is_dir() {
+        return Err(format!("no es un directorio: {}", project_path.display()));
+    }
+    let canonical_root = project_path
+        .canonicalize()
+        .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
+
+    let root_for_filter = project_path.to_path_buf();
+    let mut binding = WalkBuilder::new(project_path);
+    let builder = binding
+        .hidden(false)
+        .git_ignore(true)
+        .require_git(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(true)
+        .parents(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if !is_dir {
+                return true;
+            }
+            match to_posix_rel(&root_for_filter, entry.path()) {
+                Some(rel) => !is_ignored_segment(&rel),
+                None => true,
+            }
+        });
+
+    let mut included: Vec<(String, u64, i64)> = Vec::new();
+    let mut excluded_sensitive_count: usize = 0;
+    let mut total_files_scanned: usize = 0;
+    let mut seen_files: HashSet<String> = HashSet::new();
+
+    for result in builder.build() {
+        let entry = match result {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(rel) = to_posix_rel(project_path, entry.path()) else {
+            continue;
+        };
+        if is_ignored_segment(&rel) {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Some(t) => t,
+            None => continue,
+        };
+        if file_type.is_dir() {
+            continue;
+        }
+        // Symlinks (and any entry) must stay inside the canonical root.
+        let canonical = match entry.path().canonicalize() {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if canonical == canonical_root || !canonical.starts_with(&canonical_root) {
+            continue;
+        }
+        if is_gitignore_file(&rel) {
+            continue;
+        }
+        total_files_scanned += 1;
+        let canon_rel_sensitive = canonical
+            .strip_prefix(&canonical_root)
+            .ok()
+            .map(|p| is_sensitive_path(&p.to_string_lossy().replace('\\', "/")))
+            .unwrap_or(false);
+        if is_sensitive_path(&rel) || canon_rel_sensitive {
+            excluded_sensitive_count += 1;
+            continue;
+        }
+        if !seen_files.insert(rel.clone()) {
+            continue;
+        }
+        let metadata = match std::fs::metadata(&canonical) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        included.push((rel, metadata.len(), mtime_secs(&canonical)));
+    }
+
+    included.sort_by(|a, b| a.0.cmp(&b.0));
+    let tree_hash = compute_tree_hash(&included);
+    let files: Vec<FileEntry> = included
+        .iter()
+        .map(|(path, size, _)| FileEntry {
+            path: path.clone(),
+            size: *size,
+            is_dir: false,
+        })
+        .collect();
+
+    let (readme, readme_path) = find_readme(project_path, &canonical_root, &files);
+
+    let project_name = project_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| project_path.to_string_lossy().into_owned());
+
+    Ok(ProjectScan {
+        project_path: project_path.to_string_lossy().into_owned(),
+        project_name,
+        tree_hash,
+        files,
+        readme,
+        readme_path,
+        excluded_sensitive_count,
+        total_files_scanned,
+    })
+}
+
+fn find_readme(
+    project_path: &Path,
+    canonical_root: &Path,
+    files: &[FileEntry],
+) -> (Option<String>, Option<String>) {
+    let mut candidates: Vec<&FileEntry> = files
+        .iter()
+        .filter(|f| readme_priority(&f.path).is_some())
+        .collect();
+    candidates.sort_by_key(|f| readme_priority(&f.path).unwrap_or(usize::MAX));
+    let Some(candidate) = candidates.first() else {
+        return (None, None);
+    };
+    if candidate.size > README_MAX_BYTES {
+        return (None, None);
+    }
+    let full: PathBuf = project_path.join(&candidate.path);
+    let canonical = match full.canonicalize() {
+        Ok(c) if c.starts_with(canonical_root) => c,
+        _ => return (None, None),
+    };
+    match std::fs::read(&canonical) {
+        Ok(bytes) if (bytes.len() as u64) <= README_MAX_BYTES => match String::from_utf8(bytes) {
+            Ok(text) => (Some(text), Some(candidate.path.clone())),
+            Err(_) => (None, None),
+        },
+        _ => (None, None),
+    }
+}
+
+const PROJECT_MARKERS: [&str; 13] = [
+    ".git",
+    "package.json",
+    "cargo.toml",
+    "pyproject.toml",
+    "requirements.txt",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "composer.json",
+    "gemfile",
+    "cmakelists.txt",
+    "makefile",
+    "readme.md",
+];
+
+fn is_single_project_dir(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let lower = entry.file_name().to_string_lossy().to_lowercase();
+        if PROJECT_MARKERS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn list_projects_in_root(
+    root_dir: &Path,
+    conn: &Connection,
+) -> Result<Vec<ProjectSummary>, String> {
+    if !root_dir.is_dir() {
+        return Err(format!("no es un directorio: {}", root_dir.display()));
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if is_single_project_dir(root_dir) {
+        dirs.push(root_dir.to_path_buf());
+    } else {
+        let read_dir = std::fs::read_dir(root_dir)
+            .map_err(|e| format!("no se pudo leer {}: {e}", root_dir.display()))?;
+        for entry in read_dir {
+            let entry =
+                entry.map_err(|e| format!("error leyendo {}: {e}", root_dir.display()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = entry
+                .file_type()
+                .map(|t| t.is_dir())
+                .unwrap_or_else(|_| path.is_dir());
+            if is_dir {
+                dirs.push(path);
+            }
+        }
+        dirs.sort();
+    }
+
+    let mut summaries = Vec::with_capacity(dirs.len());
+    for path in dirs {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path_str = path.to_string_lossy().into_owned();
+        let cached = get_diagram(conn, &path_str)?;
+        let (cache_status, updated_at) = match cached {
+            None => (CacheStatus::None, None),
+            Some(cached) => {
+                let current = compute_tree_hash_and_scan(&path)?;
+                let status = if current.tree_hash == cached.tree_hash {
+                    CacheStatus::Fresh
+                } else {
+                    CacheStatus::Stale
+                };
+                (status, Some(cached.updated_at))
+            }
+        };
+        summaries.push(ProjectSummary {
+            name,
+            path: path_str,
+            cache_status,
+            updated_at,
+        });
+    }
+    Ok(summaries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::{init_db, put_diagram};
+    use crate::models::CachedDiagram;
+    use std::fs;
+
+    fn write(path: &Path, content: impl AsRef<[u8]>) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn list_projects_detects_single_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let single = dir.path().join("mi-app");
+        write(&single.join("package.json"), r#"{"name":"mi-app"}"#);
+        write(&single.join("src/index.ts"), "export const x = 1;\n");
+        write(&single.join("docs/guide.md"), "# Doc\n");
+
+        let conn = init_db(Path::new(":memory:")).unwrap();
+        let projects = list_projects_in_root(&single, &conn).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "mi-app");
+        assert_eq!(projects[0].path, single.to_string_lossy());
+    }
+
+    fn paths(scan: &ProjectScan) -> HashSet<String> {
+        scan.files.iter().map(|f| f.path.clone()).collect()
+    }
+
+    #[test]
+    fn sensitive_and_ignored_predicates() {
+        assert!(is_sensitive_path(".env"));
+        assert!(is_sensitive_path("config/.env.local"));
+        assert!(is_sensitive_path("certs/server.pem"));
+        assert!(is_sensitive_path("app_secret.txt"));
+        assert!(is_sensitive_path("id_rsa"));
+        assert!(is_sensitive_path("private_key.key"));
+        assert!(!is_sensitive_path("src/main.rs"));
+        assert!(!is_sensitive_path("src/env_utils.rs"));
+
+        assert!(is_ignored_segment("node_modules/pkg/index.js"));
+        assert!(is_ignored_segment(".git/config"));
+        assert!(is_ignored_segment("target/debug/app"));
+        assert!(!is_ignored_segment("src/main.rs"));
+    }
+
+    #[test]
+    fn scan_respects_gitignore_and_excludes_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join(".gitignore"), "ignored.txt\n");
+        write(&proj.join("ignored.txt"), "ignorame\n");
+        write(&proj.join(".env"), "API_KEY=secreto\n");
+        write(&proj.join("certs/server.pem"), "-----BEGIN-----\n");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        write(&proj.join("README.md"), "# Demo\n");
+        write(&proj.join("node_modules/pkg/index.js"), "x\n");
+
+        let scan = compute_tree_hash_and_scan(&proj).unwrap();
+        let found = paths(&scan);
+        assert!(found.contains("src/main.rs"), "{found:?}");
+        assert!(found.contains("README.md"), "{found:?}");
+        assert!(!found.contains("ignored.txt"), "{found:?}");
+        assert!(!found.contains(".env"), "{found:?}");
+        assert!(!found.contains("certs/server.pem"), "{found:?}");
+        assert!(
+            !found.iter().any(|p| p.starts_with("node_modules")),
+            "{found:?}"
+        );
+        assert_eq!(scan.excluded_sensitive_count, 2);
+        assert_eq!(scan.total_files_scanned, scan.files.len() + 2);
+        assert_eq!(scan.readme_path.as_deref(), Some("README.md"));
+        assert_eq!(scan.readme.as_deref(), Some("# Demo\n"));
+        assert_eq!(scan.project_name, "demo");
+        assert!(scan.files.iter().all(|f| !f.is_dir));
+    }
+
+    #[test]
+    fn tree_hash_changes_when_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+
+        let before = compute_tree_hash_and_scan(&proj).unwrap();
+        write(
+            &proj.join("src/main.rs"),
+            "fn main() { println!(\"hola\"); }\n",
+        );
+        let after = compute_tree_hash_and_scan(&proj).unwrap();
+
+        assert_ne!(before.tree_hash, after.tree_hash);
+        assert_eq!(before.tree_hash.len(), 64);
+    }
+
+    #[test]
+    fn list_projects_reports_fresh_stale_and_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        write(&proj_a.join("src/main.rs"), "fn main() {}\n");
+        write(&proj_b.join("src/lib.rs"), "pub fn x() {}\n");
+        write(&root.join(".oculta/src/main.rs"), "fn main() {}\n");
+
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+        let scan_a = compute_tree_hash_and_scan(&proj_a).unwrap();
+        put_diagram(
+            &conn,
+            &CachedDiagram {
+                project_path: proj_a.to_string_lossy().into_owned(),
+                tree_hash: scan_a.tree_hash.clone(),
+                model: "mistral-large-latest".to_string(),
+                explanation: "demo".to_string(),
+                graph_json: "{}".to_string(),
+                mermaid_code: "flowchart TD".to_string(),
+                source_paths_json: "[]".to_string(),
+                updated_at: 42,
+            },
+        )
+        .unwrap();
+
+        let summaries = list_projects_in_root(&root, &conn).unwrap();
+        assert_eq!(summaries.len(), 2, "{summaries:?}");
+        let a = summaries.iter().find(|s| s.name == "proj-a").unwrap();
+        assert_eq!(a.cache_status, CacheStatus::Fresh);
+        assert_eq!(a.updated_at, Some(42));
+        let b = summaries.iter().find(|s| s.name == "proj-b").unwrap();
+        assert_eq!(b.cache_status, CacheStatus::None);
+        assert_eq!(b.updated_at, None);
+
+        write(
+            &proj_a.join("src/main.rs"),
+            "fn main() { println!(\"cambio\"); }\n",
+        );
+        let summaries = list_projects_in_root(&root, &conn).unwrap();
+        let a = summaries.iter().find(|s| s.name == "proj-a").unwrap();
+        assert_eq!(a.cache_status, CacheStatus::Stale);
+        assert_eq!(a.updated_at, Some(42));
+    }
+}

@@ -1,0 +1,620 @@
+import type { ArchitectureGraph, GenerationStage } from '../types';
+import { ArchitectureGraphSchema } from './graph-schema';
+
+const MISTRAL_API_URL = 'https://api.mistral.ai/v1/chat/completions';
+
+/**
+ * Construye el JSON Schema para response_format
+ */
+function buildJsonSchema(): object {
+  return {
+    name: 'architecture_graph',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        explanation: { type: 'string' },
+        groups: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              label: { type: 'string' },
+            },
+            required: ['id', 'label'],
+            additionalProperties: false,
+          },
+        },
+        nodes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              label: { type: 'string' },
+              groupId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              shape: { type: 'string', enum: ['box', 'database', 'queue', 'document', 'circle', 'hexagon'] },
+              path: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+              summary: { type: 'string' },
+            },
+            required: ['id', 'label', 'groupId', 'shape', 'path', 'summary'],
+            additionalProperties: false,
+          },
+        },
+        edges: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              from: { type: 'string' },
+              to: { type: 'string' },
+              label: { type: 'string' },
+              style: { type: 'string', enum: ['solid', 'dashed'] },
+              evidencePath: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+            },
+            required: ['from', 'to', 'label', 'style', 'evidencePath'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['explanation', 'groups', 'nodes', 'edges'],
+      additionalProperties: false,
+    },
+  };
+}
+
+/**
+ * Construye el prompt del sistema
+ */
+function buildSystemPrompt(): string {
+  return `Eres un arquitecto de software experto. Tu tarea es analizar el código fuente de un proyecto y generar un grafo arquitectónico en JSON estricto.
+
+REGLAS CRÍTICAS:
+1. SOLO usa rutas de archivo EXACTAS del árbol proporcionado (<file_tree>). NO inventes rutas.
+2. Cada nodo DEBE tener un "summary" de 1-2 frases explicando QUÉ HACE ese componente.
+3. Los "groups" son subsistemas lógicos (máx 10). Los "nodes" son componentes/procesos (máx 34).
+4. Los "edges" representan flujos de datos/control (máx 48). Usa "style": "solid" para llamadas directas, "dashed" para async/eventos.
+5. "evidencePath" debe ser un archivo real donde ocurre la conexión.
+6. IDs: solo minúsculas, números, underscore. Empiezan con letra. Ej: "api_gateway", "user_service".
+7. Shapes: "box" (servicio/componente), "database" (BD), "queue" (cola/mensajería), "document" (archivo/config), "circle" (actor externo), "hexagon" (pipeline/motor).
+8. El "explanation" (60-120 palabras) resume la arquitectura general.
+
+FORMATO DE SALIDA: JSON válido conforme al schema proporcionado.`;
+}
+
+/**
+ * Construye el prompt del usuario
+ */
+export function buildUserPrompt(params: {
+  projectName: string;
+  treeText: string;
+  readme: string | null;
+  sourceFilesText: string;
+  customInstructions?: string;
+}): string {
+  const { projectName, treeText, readme, sourceFilesText, customInstructions } = params;
+
+  let prompt = `Proyecto: ${projectName}\n\n`;
+  prompt += `=== ÁRBOL DE ARCHIVOS ===\n${treeText}\n\n`;
+
+  if (readme) {
+    const trimmedReadme = readme.length > 8500 ? readme.slice(0, 8500) + '\n... (truncated)' : readme;
+    prompt += `=== README ===\n${trimmedReadme}\n\n`;
+  }
+
+  prompt += `=== ARCHIVOS FUENTE (EXCERPTS + SOURCE INDEX) ===\n${sourceFilesText}\n\n`;
+
+  const trimmedCustomInstructions = customInstructions?.trim();
+  if (trimmedCustomInstructions) {
+    const truncatedCustomInstructions =
+      trimmedCustomInstructions.length > 1000
+        ? trimmedCustomInstructions.slice(0, 1000)
+        : trimmedCustomInstructions;
+    prompt += `=== INSTRUCCIONES PERSONALIZADAS DEL USUARIO ===\n${truncatedCustomInstructions}\n\n`;
+    prompt += `Nota: respeta siempre las reglas del schema y usa solo rutas reales del árbol proporcionado.\n\n`;
+  }
+
+  prompt += `Genera el grafo arquitectónico JSON ahora.`;
+
+  return prompt;
+}
+
+/**
+ * Extrae el objeto JSON principal aunque el modelo incluya texto extra,
+ * bloques markdown con prosa alrededor o comas colgantes.
+ */
+function stripJsonFences(text: string): string {
+  const trimmed = text.trim();
+  // 1. Bloque ```json ... ``` en cualquier parte del texto
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  let candidate = fenced ? fenced[1].trim() : trimmed;
+
+  // 2. Si aún hay prosa antes/después, recorta del primer '{' al último '}'
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidate = candidate.slice(firstBrace, lastBrace + 1);
+  }
+
+  // 3. Limpia comas colgantes antes de '}' o ']'
+  return candidate.replace(/,\s*([}\]])/g, '$1');
+}
+
+/**
+ * Llama a la API de Mistral (usa json_schema y cae a json_object si el modelo rechaza strict schema)
+ */
+export async function callMistralApi(
+  apiKey: string,
+  model: string,
+  systemPrompt: string,
+  userPrompt: string,
+  jsonSchema: object,
+  signal?: AbortSignal
+): Promise<string> {
+  const buildBody = (responseFormat: object) => ({
+    model,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    response_format: responseFormat,
+    temperature: 0.1,
+    max_tokens: 16384,
+  });
+
+  const doRequest = async (
+    responseFormat: object
+  ): Promise<{ ok: boolean; status: number; data?: { choices?: Array<{ message?: { content?: unknown } }> }; errorText?: string }> => {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    const payload = buildBody(responseFormat);
+    if (apiKey === '__TAURI_PROXY__') {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+        invoke<{ status: number; body: string }>('mistral_chat', { body: payload })
+          .then((v) => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(v);
+          })
+          .catch((err) => {
+            signal?.removeEventListener('abort', onAbort);
+            reject(err);
+          });
+      });
+      const ok = res.status >= 200 && res.status < 300;
+      return ok
+        ? { ok: true, status: res.status, data: JSON.parse(res.body) }
+        : { ok: false, status: res.status, errorText: res.body };
+    }
+    const response = await fetch(MISTRAL_API_URL, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${apiKey.trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (response.ok) {
+      return { ok: true, status: response.status, data: await response.json() };
+    }
+    return { ok: false, status: response.status, errorText: await response.text() };
+  };
+
+  let res = await doRequest({
+    type: 'json_schema',
+    json_schema: jsonSchema,
+  });
+
+  // Fallback a json_object si el modelo/endpoint rechaza json_schema estricto
+  if (res.status === 400 || res.status === 422) {
+    res = await doRequest({ type: 'json_object' });
+  }
+
+  if (!res.ok) {
+    throw new Error(`Mistral API error (${res.status}): ${res.errorText ?? ''}`);
+  }
+
+  const content = res.data?.choices?.[0]?.message?.content;
+  if (typeof content === 'string') {
+    return stripJsonFences(content);
+  }
+  if (Array.isArray(content)) {
+    const joined = content
+      .map((part: { text?: string }) => (typeof part?.text === 'string' ? part.text : ''))
+      .join('');
+    return stripJsonFences(joined);
+  }
+  return '';
+}
+
+/**
+ * Genera el grafo arquitectónico con reintentos y auto-reparación
+ */
+export async function generateArchitectureGraph(params: {
+  apiKey: string;
+  model: string;
+  projectName: string;
+  treeText: string;
+  readme: string | null;
+  sourceFilesText: string;
+  customInstructions?: string;
+  knownPaths: Set<string>;
+  onStage?: (stage: GenerationStage, detail?: string) => void;
+  signal?: AbortSignal;
+}): Promise<ArchitectureGraph> {
+  const { apiKey, model, projectName, treeText, readme, sourceFilesText, customInstructions, knownPaths, onStage, signal } = params;
+
+  const systemPrompt = buildSystemPrompt();
+  const userPrompt = buildUserPrompt({ projectName, treeText, readme, sourceFilesText, customInstructions });
+  const jsonSchema = buildJsonSchema();
+
+  let lastGraph: unknown = null;
+  let lastErrors: string[] = [];
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    onStage?.('generating', `Attempt ${attempt}/3`);
+
+    try {
+      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal);
+
+      onStage?.('validating');
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(responseText);
+      } catch {
+        const preview = responseText.slice(0, 120).replace(/\s+/g, ' ');
+        throw new Error(`Invalid JSON response from model (len=${responseText.length}): ${preview}`);
+      }
+
+      // Validar y limpiar
+      const result = validateAndCleanGraphWithFeedback(parsed, knownPaths, lastErrors);
+
+      if (result.ok) {
+        onStage?.('compiling');
+        return result.graph;
+      }
+
+      // Error estructural - preparar para reintento
+      lastGraph = parsed;
+      lastErrors = result.errors;
+      onStage?.('repairing', `Validation errors: ${result.errors.join('; ')}`);
+
+      // Construir prompt de reparación
+      const repairPrompt = `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastGraph, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map(e => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido.`;
+
+      // Reintentar con feedback
+      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal);
+
+      try {
+        parsed = JSON.parse(repairResponse);
+      } catch {
+        throw new Error('Invalid JSON in repair response');
+      }
+
+      const retryResult = validateAndCleanGraphWithFeedback(parsed, knownPaths, lastErrors);
+      if (retryResult.ok) {
+        onStage?.('compiling');
+        return retryResult.graph;
+      }
+
+      lastErrors = retryResult.errors;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw error;
+      }
+      lastErrors = [`Attempt ${attempt} failed: ${error instanceof Error ? error.message : String(error)}`];
+      onStage?.('repairing', lastErrors[0]);
+    }
+  }
+
+  throw new Error(`Failed to generate valid architecture graph after 3 attempts. Last errors: ${lastErrors.join('; ')}`);
+}
+
+/**
+ * Construye el JSON Schema para la mini-wiki de un subsistema ({ markdown, graph })
+ */
+export function buildSubsystemWikiJsonSchema(): object {
+  const graphSchema = (buildJsonSchema() as { schema: object }).schema;
+  return {
+    name: 'subsystem_wiki',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        markdown: { type: 'string' },
+        graph: graphSchema,
+      },
+      required: ['markdown', 'graph'],
+      additionalProperties: false,
+    },
+  };
+}
+
+/**
+ * Construye el prompt del sistema para la mini-wiki de subsistema
+ */
+export function buildSubsystemWikiSystemPrompt(): string {
+  return `Eres un arquitecto de software experto. Tu tarea es documentar UN subsistema concreto de un proyecto (drill-down) y devolver un JSON estricto con dos campos: "markdown" y "graph".
+
+REGLAS CRÍTICAS:
+1. "markdown": documentación técnica en español, clara y estructurada, con estas secciones (encabezados Markdown):
+   - ## Propósito
+   - ## Flujo interno paso a paso
+   - ## Archivos clave
+   - ## Contratos/Dependencias
+   Describe solo lo que se desprende del árbol y los archivos fuente proporcionados; no inventes comportamiento.
+2. "graph": sub-diagrama ArchitectureGraph enfocado ÚNICAMENTE en ese subsistema (máx. ~16 nodos, 1-3 groups). Su "explanation" (40-100 palabras) resume ese subsistema, no todo el proyecto.
+3. SOLO usa rutas de archivo EXACTAS del árbol proporcionado (<file_tree>). NO inventes rutas. Prioriza las rutas focales del subsistema.
+4. Cada nodo DEBE tener un "summary" de 1-2 frases explicando QUÉ HACE ese componente.
+5. Los "edges" representan flujos de datos/control internos o hacia dependencias directas. Usa "style": "solid" para llamadas directas, "dashed" para async/eventos. "evidencePath" debe ser un archivo real donde ocurre la conexión.
+6. IDs: solo minúsculas, números, underscore. Empiezan con letra. Ej: "api_gateway", "user_service".
+7. Shapes: "box" (servicio/componente), "database" (BD), "queue" (cola/mensajería), "document" (archivo/config), "circle" (actor externo), "hexagon" (pipeline/motor).
+
+FORMATO DE SALIDA: JSON válido conforme al schema proporcionado, con exactamente los campos "markdown" y "graph".`;
+}
+
+/**
+ * Construye el prompt del usuario para la mini-wiki de subsistema
+ */
+export function buildSubsystemWikiUserPrompt(params: {
+  projectName: string;
+  groupLabel: string;
+  focusPaths: string[];
+  treeText: string;
+  sourceFilesText: string;
+}): string {
+  const { projectName, groupLabel, focusPaths, treeText, sourceFilesText } = params;
+
+  let prompt = `Proyecto: ${projectName}\n\n`;
+  prompt += `Subsistema (drill-down): ${groupLabel}\n\n`;
+  prompt += `=== RUTAS FOCALES DEL SUBSISTEMA ===\n`;
+  prompt +=
+    focusPaths.length > 0
+      ? `${focusPaths.map((path) => `- ${path}`).join('\n')}\n\n`
+      : `Sin rutas focales explícitas; infiere el subsistema desde el árbol y los archivos fuente.\n\n`;
+  prompt += `=== ÁRBOL DE ARCHIVOS ===\n${treeText}\n\n`;
+  prompt += `=== ARCHIVOS FUENTE (EXCERPTS + SOURCE INDEX) ===\n${sourceFilesText}\n\n`;
+  prompt += `Genera ahora el JSON { markdown, graph }: markdown en español con las secciones Propósito, Flujo interno paso a paso, Archivos clave y Contratos/Dependencias, y un graph enfocado en este subsistema (máx. ~16 nodos, solo rutas reales del árbol).`;
+
+  return prompt;
+}
+
+/**
+ * Parsea y valida la respuesta { markdown, graph } de la mini-wiki.
+ * El graph pasa por el mismo validateAndCleanGraphWithFeedback (limpieza de rutas) que el grafo principal.
+ */
+function parseSubsystemWiki(
+  raw: unknown,
+  knownPaths: Set<string>
+): { ok: true; markdown: string; graph: ArchitectureGraph } | { ok: false; errors: string[] } {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { ok: false, errors: ['respuesta: se esperaba un objeto JSON con markdown y graph'] };
+  }
+
+  const record = raw as Record<string, unknown>;
+  const errors: string[] = [];
+
+  let markdown = '';
+  if (typeof record.markdown === 'string' && record.markdown.trim().length > 0) {
+    markdown = record.markdown.trim();
+  } else {
+    errors.push('markdown: se requiere una cadena no vacía en español');
+  }
+
+  const graphResult = validateAndCleanGraphWithFeedback(record.graph, knownPaths, []);
+  if (!graphResult.ok) {
+    errors.push(...graphResult.errors.map((e) => `graph.${e}`));
+  }
+
+  if (errors.length > 0 || !graphResult.ok) {
+    return { ok: false, errors };
+  }
+
+  return { ok: true, markdown, graph: graphResult.graph };
+}
+
+/**
+ * Genera la mini-wiki de un subsistema ({ markdown, graph }) con reintentos y auto-reparación
+ */
+export async function generateSubsystemWiki(params: {
+  apiKey: string;
+  model: string;
+  projectName: string;
+  groupLabel: string;
+  focusPaths: string[];
+  treeText: string;
+  sourceFilesText: string;
+  knownPaths: Set<string>;
+  onStage?: (stage: GenerationStage, detail?: string) => void;
+  signal?: AbortSignal;
+}): Promise<{ markdown: string; graph: ArchitectureGraph }> {
+  const { apiKey, model, projectName, groupLabel, focusPaths, treeText, sourceFilesText, knownPaths, onStage, signal } =
+    params;
+
+  const systemPrompt = buildSubsystemWikiSystemPrompt();
+  const userPrompt = buildSubsystemWikiUserPrompt({
+    projectName,
+    groupLabel,
+    focusPaths,
+    treeText,
+    sourceFilesText,
+  });
+  const jsonSchema = buildSubsystemWikiJsonSchema();
+
+  let lastResponse: unknown = null;
+  let lastErrors: string[] = [];
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    onStage?.('generating', `Attempt ${attempt}/3`);
+
+    try {
+      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal);
+
+      onStage?.('validating');
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(responseText);
+      } catch {
+        const preview = responseText.slice(0, 120).replace(/\s+/g, ' ');
+        throw new Error(`Invalid JSON response from model (len=${responseText.length}): ${preview}`);
+      }
+
+      const result = parseSubsystemWiki(parsed, knownPaths);
+
+      if (result.ok) {
+        onStage?.('compiling');
+        return { markdown: result.markdown, graph: result.graph };
+      }
+
+      lastResponse = parsed;
+      lastErrors = result.errors;
+      onStage?.('repairing', `Validation errors: ${result.errors.join('; ')}`);
+
+      const repairPrompt = `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastResponse, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido { markdown, graph }.`;
+
+      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal);
+
+      try {
+        parsed = JSON.parse(repairResponse);
+      } catch {
+        throw new Error('Invalid JSON in repair response');
+      }
+
+      const retryResult = parseSubsystemWiki(parsed, knownPaths);
+      if (retryResult.ok) {
+        onStage?.('compiling');
+        return { markdown: retryResult.markdown, graph: retryResult.graph };
+      }
+
+      lastErrors = retryResult.errors;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw error;
+      }
+      lastErrors = [`Attempt ${attempt} failed: ${error instanceof Error ? error.message : String(error)}`];
+      onStage?.('repairing', lastErrors[0]);
+    }
+  }
+
+  throw new Error(
+    `Failed to generate valid subsystem wiki after 3 attempts. Last errors: ${lastErrors.join('; ')}`
+  );
+}
+
+/**
+ * Valida con feedback de errores previos
+ */
+function validateAndCleanGraphWithFeedback(
+  raw: unknown,
+  knownPaths: Set<string>,
+  _previousErrors: string[]
+): { ok: true; graph: ArchitectureGraph; strippedPaths: string[] } | { ok: false; errors: string[] } {
+  // Validación estructural con Zod
+  const parseResult = ArchitectureGraphSchema.safeParse(raw);
+  if (!parseResult.success) {
+    const errors = parseResult.error.issues.map(i => `${i.path.join('.')}: ${i.message}`);
+    return { ok: false, errors };
+  }
+
+  const graph = parseResult.data;
+  const errors: string[] = [];
+  const strippedPaths: string[] = [];
+
+  // Verificar IDs únicos en grupos
+  const groupIds = new Set<string>();
+  for (const group of graph.groups) {
+    if (groupIds.has(group.id)) {
+      errors.push(`Duplicate group id: ${group.id}`);
+    }
+    groupIds.add(group.id);
+  }
+
+  // Verificar IDs únicos en nodos
+  const nodeIds = new Set<string>();
+  for (const node of graph.nodes) {
+    if (nodeIds.has(node.id)) {
+      errors.push(`Duplicate node id: ${node.id}`);
+    }
+    nodeIds.add(node.id);
+  }
+
+  // Verificar groupId válido en nodos
+  for (const node of graph.nodes) {
+    if (node.groupId && !groupIds.has(node.groupId)) {
+      errors.push(`Node ${node.id} references non-existent groupId: ${node.groupId}`);
+    }
+  }
+
+  // Verificar from/to válidos en edges
+  for (const edge of graph.edges) {
+    if (!nodeIds.has(edge.from)) {
+      errors.push(`Edge references non-existent from node: ${edge.from}`);
+    }
+    if (!nodeIds.has(edge.to)) {
+      errors.push(`Edge references non-existent to node: ${edge.to}`);
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  // Limpiar paths inexistentes
+  const cleanedNodes: typeof graph.nodes = [];
+  for (const node of graph.nodes) {
+    let cleanedPath = node.path;
+    if (cleanedPath) {
+      const normalized = normalizePath(cleanedPath);
+      if (!knownPaths.has(normalized)) {
+        strippedPaths.push(`node.${node.id}.path: ${cleanedPath}`);
+        cleanedPath = null;
+      } else {
+        cleanedPath = normalized;
+      }
+    }
+    cleanedNodes.push({ ...node, path: cleanedPath });
+  }
+
+  const cleanedEdges: typeof graph.edges = [];
+  for (const edge of graph.edges) {
+    let cleanedEvidence = edge.evidencePath;
+    if (cleanedEvidence) {
+      const normalized = normalizePath(cleanedEvidence);
+      if (!knownPaths.has(normalized)) {
+        strippedPaths.push(`edge.${edge.from}->${edge.to}.evidencePath: ${cleanedEvidence}`);
+        cleanedEvidence = null;
+      } else {
+        cleanedEvidence = normalized;
+      }
+    }
+    cleanedEdges.push({ ...edge, evidencePath: cleanedEvidence });
+  }
+
+  return {
+    ok: true,
+    graph: {
+      ...graph,
+      nodes: cleanedNodes,
+      edges: cleanedEdges,
+    },
+    strippedPaths,
+  };
+}
+
+/**
+ * Normaliza una ruta: quita ./ inicial y / final
+ */
+function normalizePath(path: string): string {
+  return path.replace(/^\.\//, '').replace(/\/$/, '');
+}

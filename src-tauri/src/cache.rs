@@ -1,0 +1,915 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::models::{AppConfig, CachedDiagram, SequenceFlowRecord, SubsystemWiki};
+
+pub struct DbState {
+    pub conn: Mutex<Connection>,
+    pub secret_path: PathBuf,
+}
+
+pub fn default_db_path() -> Result<PathBuf, String> {
+    let base = dirs::data_local_dir()
+        .ok_or_else(|| "no se pudo resolver el directorio de datos local".to_string())?;
+    Ok(base.join("diagram-projects").join("cache.db"))
+}
+
+pub fn default_secret_path() -> Result<PathBuf, String> {
+    let base = dirs::data_local_dir()
+        .ok_or_else(|| "no se pudo resolver el directorio de datos local".to_string())?;
+    Ok(base.join("diagram-projects").join(".mistral_key"))
+}
+
+pub fn read_api_key(secret_path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(secret_path) {
+        Ok(content) => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "no se pudo leer la API key ({}): {e}",
+            secret_path.display()
+        )),
+    }
+}
+
+pub fn write_api_key(secret_path: &Path, key: &str) -> Result<(), String> {
+    if let Some(parent) = secret_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+        }
+    }
+    let trimmed = key.trim();
+    #[cfg(unix)]
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(secret_path)
+            .map_err(|e| {
+                format!(
+                    "no se pudo escribir la API key ({}): {e}",
+                    secret_path.display()
+                )
+            })?;
+        file.write_all(trimmed.as_bytes()).map_err(|e| {
+            format!(
+                "no se pudo escribir la API key ({}): {e}",
+                secret_path.display()
+            )
+        })?;
+        std::fs::set_permissions(secret_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |e| {
+                format!(
+                    "no se pudieron fijar permisos 0600 en {}: {e}",
+                    secret_path.display()
+                )
+            },
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(secret_path, trimmed).map_err(|e| {
+            format!(
+                "no se pudo escribir la API key ({}): {e}",
+                secret_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub fn mask_api_key(key: Option<&str>) -> (bool, Option<String>) {
+    let Some(key) = key else {
+        return (false, None);
+    };
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return (false, None);
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let start = chars.len().saturating_sub(4);
+    (true, Some(chars[start..].iter().collect()))
+}
+
+pub fn migrate_api_key(conn: &Connection, secret_path: &Path) -> Result<(), String> {
+    let Some(legacy) = get_raw(conn, "mistral_api_key")? else {
+        return Ok(());
+    };
+    if !legacy.trim().is_empty() && read_api_key(secret_path)?.is_none() {
+        write_api_key(secret_path, &legacy)?;
+    }
+    conn.execute_batch("PRAGMA secure_delete = ON;")
+        .map_err(|e| format!("no se pudo activar secure_delete en SQLite: {e}"))?;
+    conn.execute("DELETE FROM app_config WHERE key = 'mistral_api_key'", [])
+        .map_err(|e| format!("no se pudo eliminar la API key legacy de SQLite: {e}"))?;
+    conn.execute_batch("VACUUM;")
+        .map_err(|e| format!("no se pudo compactar SQLite tras migrar la API key: {e}"))?;
+    Ok(())
+}
+
+pub fn init_db(path: &Path) -> Result<Connection, String> {
+    if path != Path::new(":memory:") {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+            }
+        }
+    }
+    let conn = Connection::open(path)
+        .map_err(|e| format!("no se pudo abrir la base de datos {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    if path != Path::new(":memory:") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS app_config (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS diagrams_cache (
+            project_path TEXT PRIMARY KEY,
+            tree_hash TEXT NOT NULL,
+            model TEXT NOT NULL,
+            explanation TEXT NOT NULL,
+            graph_json TEXT NOT NULL,
+            mermaid_code TEXT NOT NULL,
+            source_paths_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS project_instructions (
+            project_path TEXT PRIMARY KEY,
+            instructions TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS subsystem_wikis (
+            project_path TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            tree_hash TEXT NOT NULL,
+            model TEXT NOT NULL,
+            markdown TEXT NOT NULL,
+            graph_json TEXT NOT NULL,
+            mermaid_code TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (project_path, group_id)
+        );
+        CREATE TABLE IF NOT EXISTS sequence_flows (
+            project_path TEXT NOT NULL,
+            flow_key TEXT NOT NULL,
+            query TEXT NOT NULL,
+            tree_hash TEXT NOT NULL,
+            model TEXT NOT NULL,
+            sequence_json TEXT NOT NULL,
+            mermaid_code TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (project_path, flow_key)
+        );",
+    )
+    .map_err(|e| format!("no se pudieron crear las tablas: {e}"))?;
+    if path != Path::new(":memory:") {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let secret_path = parent.join(".mistral_key");
+                migrate_api_key(&conn, &secret_path)?;
+            }
+        }
+    }
+    Ok(conn)
+}
+
+fn get_raw(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value FROM app_config WHERE key = ?1",
+        params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| format!("error leyendo configuración ({key}): {e}"))
+}
+
+pub fn secret_path_for_provider(base_secret_path: &Path, provider: &str) -> PathBuf {
+    if provider == "openrouter" {
+        if let Some(parent) = base_secret_path.parent() {
+            return parent.join(".openrouter_key");
+        }
+        return PathBuf::from(".openrouter_key");
+    }
+    base_secret_path.to_path_buf()
+}
+
+pub fn get_config(conn: &Connection, secret_path: &Path) -> Result<AppConfig, String> {
+    let mut config = AppConfig::default();
+    if let Some(v) = get_raw(conn, "root_dir")? {
+        config.root_dir = v;
+    }
+    if let Some(v) = get_raw(conn, "provider")? {
+        if v == "mistral" || v == "openrouter" {
+            config.provider = v;
+        }
+    }
+    if let Some(v) = get_raw(conn, "model")? {
+        config.model = v;
+    }
+    if let Some(v) = get_raw(conn, "editor_cmd")? {
+        config.editor_cmd = v;
+    }
+    let active_secret_path = secret_path_for_provider(secret_path, &config.provider);
+    let api_key = read_api_key(&active_secret_path)?;
+    let (has_api_key, api_key_last4) = mask_api_key(api_key.as_deref());
+    config.has_api_key = has_api_key;
+    config.api_key_last4 = api_key_last4;
+    config.mistral_api_key = None;
+    Ok(config)
+}
+
+pub fn set_config(
+    conn: &Connection,
+    secret_path: &Path,
+    config: &AppConfig,
+) -> Result<AppConfig, String> {
+    let provider = if config.provider == "openrouter" {
+        "openrouter".to_string()
+    } else {
+        "mistral".to_string()
+    };
+    let entries: [(&str, &String); 4] = [
+        ("root_dir", &config.root_dir),
+        ("provider", &provider),
+        ("model", &config.model),
+        ("editor_cmd", &config.editor_cmd),
+    ];
+    for (key, value) in entries {
+        conn.execute(
+            "INSERT INTO app_config (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| format!("error guardando configuración ({key}): {e}"))?;
+    }
+    if let Some(new_key) = &config.mistral_api_key {
+        if !new_key.trim().is_empty() {
+            let active_secret_path = secret_path_for_provider(secret_path, &provider);
+            write_api_key(&active_secret_path, new_key)?;
+        }
+    }
+    get_config(conn, secret_path)
+}
+
+pub fn get_diagram(conn: &Connection, project_path: &str) -> Result<Option<CachedDiagram>, String> {
+    conn.query_row(
+        "SELECT project_path, tree_hash, model, explanation, graph_json, \
+         mermaid_code, source_paths_json, updated_at \
+         FROM diagrams_cache WHERE project_path = ?1",
+        params![project_path],
+        |row| {
+            Ok(CachedDiagram {
+                project_path: row.get(0)?,
+                tree_hash: row.get(1)?,
+                model: row.get(2)?,
+                explanation: row.get(3)?,
+                graph_json: row.get(4)?,
+                mermaid_code: row.get(5)?,
+                source_paths_json: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("error leyendo diagrama cacheado ({project_path}): {e}"))
+}
+
+pub fn get_instructions(conn: &Connection, project_path: &str) -> Result<String, String> {
+    conn.query_row(
+        "SELECT instructions FROM project_instructions WHERE project_path = ?1",
+        params![project_path],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map(|opt| opt.unwrap_or_default())
+    .map_err(|e| format!("error leyendo instrucciones del proyecto ({project_path}): {e}"))
+}
+
+pub fn set_instructions(
+    conn: &Connection,
+    project_path: &str,
+    instructions: &str,
+) -> Result<(), String> {
+    if instructions.trim().is_empty() {
+        conn.execute(
+            "DELETE FROM project_instructions WHERE project_path = ?1",
+            params![project_path],
+        )
+        .map_err(|e| {
+            format!("error limpiando instrucciones del proyecto ({project_path}): {e}")
+        })?;
+    } else {
+        conn.execute(
+            "INSERT INTO project_instructions (project_path, instructions) VALUES (?1, ?2) \
+             ON CONFLICT(project_path) DO UPDATE SET instructions = excluded.instructions",
+            params![project_path, instructions],
+        )
+        .map_err(|e| {
+            format!("error guardando instrucciones del proyecto ({project_path}): {e}")
+        })?;
+    }
+    Ok(())
+}
+
+pub fn put_diagram(conn: &Connection, item: &CachedDiagram) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO diagrams_cache \
+         (project_path, tree_hash, model, explanation, graph_json, mermaid_code, \
+          source_paths_json, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(project_path) DO UPDATE SET \
+           tree_hash = excluded.tree_hash, model = excluded.model, \
+           explanation = excluded.explanation, graph_json = excluded.graph_json, \
+           mermaid_code = excluded.mermaid_code, \
+           source_paths_json = excluded.source_paths_json, \
+           updated_at = excluded.updated_at",
+        params![
+            item.project_path,
+            item.tree_hash,
+            item.model,
+            item.explanation,
+            item.graph_json,
+            item.mermaid_code,
+            item.source_paths_json,
+            item.updated_at,
+        ],
+    )
+    .map_err(|e| {
+        format!(
+            "error guardando diagrama cacheado ({}): {e}",
+            item.project_path
+        )
+    })?;
+    Ok(())
+}
+
+pub fn get_subsystem_wiki(
+    conn: &Connection,
+    project_path: &str,
+    group_id: &str,
+) -> Result<Option<SubsystemWiki>, String> {
+    conn.query_row(
+        "SELECT project_path, group_id, tree_hash, model, markdown, graph_json, \
+         mermaid_code, updated_at \
+         FROM subsystem_wikis WHERE project_path = ?1 AND group_id = ?2",
+        params![project_path, group_id],
+        |row| {
+            Ok(SubsystemWiki {
+                project_path: row.get(0)?,
+                group_id: row.get(1)?,
+                tree_hash: row.get(2)?,
+                model: row.get(3)?,
+                markdown: row.get(4)?,
+                graph_json: row.get(5)?,
+                mermaid_code: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| {
+        format!(
+            "error leyendo wiki de subsistema ({project_path}, {group_id}): {e}"
+        )
+    })
+}
+
+pub fn put_subsystem_wiki(conn: &Connection, item: &SubsystemWiki) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO subsystem_wikis \
+         (project_path, group_id, tree_hash, model, markdown, graph_json, \
+          mermaid_code, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(project_path, group_id) DO UPDATE SET \
+           tree_hash = excluded.tree_hash, model = excluded.model, \
+           markdown = excluded.markdown, graph_json = excluded.graph_json, \
+           mermaid_code = excluded.mermaid_code, \
+           updated_at = excluded.updated_at",
+        params![
+            item.project_path,
+            item.group_id,
+            item.tree_hash,
+            item.model,
+            item.markdown,
+            item.graph_json,
+            item.mermaid_code,
+            item.updated_at,
+        ],
+    )
+    .map_err(|e| {
+        format!(
+            "error guardando wiki de subsistema ({}, {}): {e}",
+            item.project_path, item.group_id
+        )
+    })?;
+    Ok(())
+}
+
+pub fn list_subsystem_wikis(
+    conn: &Connection,
+    project_path: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT group_id FROM subsystem_wikis \
+             WHERE project_path = ?1 ORDER BY group_id ASC",
+        )
+        .map_err(|e| {
+            format!("error preparando listado de wikis ({project_path}): {e}")
+        })?;
+    let rows = stmt
+        .query_map(params![project_path], |row| row.get::<_, String>(0))
+        .map_err(|e| {
+            format!("error leyendo wikis de subsistema ({project_path}): {e}")
+        })?;
+    let mut group_ids = Vec::new();
+    for row in rows {
+        group_ids.push(
+            row.map_err(|e| {
+                format!("error leyendo wikis de subsistema ({project_path}): {e}")
+            })?,
+        );
+    }
+    Ok(group_ids)
+}
+
+pub fn list_sequence_flows(
+    conn: &Connection,
+    project_path: &str,
+) -> Result<Vec<SequenceFlowRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_path, flow_key, query, tree_hash, model, sequence_json, \
+             mermaid_code, updated_at \
+             FROM sequence_flows WHERE project_path = ?1 \
+             ORDER BY updated_at DESC, flow_key ASC",
+        )
+        .map_err(|e| format!("error preparando listado de flujos ({project_path}): {e}"))?;
+    let rows = stmt
+        .query_map(params![project_path], |row| {
+            Ok(SequenceFlowRecord {
+                project_path: row.get(0)?,
+                flow_key: row.get(1)?,
+                query: row.get(2)?,
+                tree_hash: row.get(3)?,
+                model: row.get(4)?,
+                sequence_json: row.get(5)?,
+                mermaid_code: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })
+        .map_err(|e| format!("error leyendo flujos de secuencia ({project_path}): {e}"))?;
+    let mut flows = Vec::new();
+    for row in rows {
+        flows.push(
+            row.map_err(|e| {
+                format!("error leyendo flujos de secuencia ({project_path}): {e}")
+            })?,
+        );
+    }
+    Ok(flows)
+}
+
+pub fn get_sequence_flow(
+    conn: &Connection,
+    project_path: &str,
+    flow_key: &str,
+) -> Result<Option<SequenceFlowRecord>, String> {
+    conn.query_row(
+        "SELECT project_path, flow_key, query, tree_hash, model, sequence_json, \
+         mermaid_code, updated_at \
+         FROM sequence_flows WHERE project_path = ?1 AND flow_key = ?2",
+        params![project_path, flow_key],
+        |row| {
+            Ok(SequenceFlowRecord {
+                project_path: row.get(0)?,
+                flow_key: row.get(1)?,
+                query: row.get(2)?,
+                tree_hash: row.get(3)?,
+                model: row.get(4)?,
+                sequence_json: row.get(5)?,
+                mermaid_code: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| {
+        format!(
+            "error leyendo flujo de secuencia ({project_path}, {flow_key}): {e}"
+        )
+    })
+}
+
+pub fn put_sequence_flow(conn: &Connection, item: &SequenceFlowRecord) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO sequence_flows \
+         (project_path, flow_key, query, tree_hash, model, sequence_json, \
+          mermaid_code, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(project_path, flow_key) DO UPDATE SET \
+           query = excluded.query, tree_hash = excluded.tree_hash, \
+           model = excluded.model, sequence_json = excluded.sequence_json, \
+           mermaid_code = excluded.mermaid_code, updated_at = excluded.updated_at",
+        params![
+            item.project_path,
+            item.flow_key,
+            item.query,
+            item.tree_hash,
+            item.model,
+            item.sequence_json,
+            item.mermaid_code,
+            item.updated_at,
+        ],
+    )
+    .map_err(|e| {
+        format!(
+            "error guardando flujo de secuencia ({}, {}): {e}",
+            item.project_path, item.flow_key
+        )
+    })?;
+    Ok(())
+}
+
+pub fn delete_sequence_flow(
+    conn: &Connection,
+    project_path: &str,
+    flow_key: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM sequence_flows WHERE project_path = ?1 AND flow_key = ?2",
+        params![project_path, flow_key],
+    )
+    .map_err(|e| {
+        format!(
+            "error eliminando flujo de secuencia ({project_path}, {flow_key}): {e}"
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CachedDiagram, SequenceFlowRecord, SubsystemWiki};
+
+    fn sample_diagram(project_path: &str, tree_hash: &str) -> CachedDiagram {
+        CachedDiagram {
+            project_path: project_path.to_string(),
+            tree_hash: tree_hash.to_string(),
+            model: "mistral-large-latest".to_string(),
+            explanation: "explicación".to_string(),
+            graph_json: "{}".to_string(),
+            mermaid_code: "flowchart TD".to_string(),
+            source_paths_json: "[]".to_string(),
+            updated_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn config_defaults_then_set_and_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("nested/cache.db")).unwrap();
+        let secret_path = dir.path().join("nested/.mistral_key");
+
+        let initial = get_config(&conn, &secret_path).unwrap();
+        assert_eq!(initial, AppConfig::default());
+        assert_eq!(initial.model, "mistral-large-latest");
+        assert_eq!(initial.editor_cmd, "code");
+        assert!(!initial.has_api_key);
+        assert_eq!(initial.api_key_last4, None);
+        assert_eq!(initial.mistral_api_key, None);
+
+        let custom = AppConfig {
+            root_dir: "/home/user/projects".to_string(),
+            provider: "openrouter".to_string(),
+            model: "codestral-latest".to_string(),
+            editor_cmd: "cursor".to_string(),
+            has_api_key: false,
+            api_key_last4: None,
+            mistral_api_key: Some("test-secret-key-1234".to_string()),
+        };
+        let saved = set_config(&conn, &secret_path, &custom).unwrap();
+        assert_eq!(saved.root_dir, "/home/user/projects");
+        assert_eq!(saved.provider, "openrouter");
+        assert_eq!(saved.model, "codestral-latest");
+        assert_eq!(saved.editor_cmd, "cursor");
+        assert!(saved.has_api_key);
+        assert_eq!(saved.api_key_last4.as_deref(), Some("1234"));
+        assert_eq!(saved.mistral_api_key, None);
+        assert_eq!(
+            read_api_key(&secret_path_for_provider(&secret_path, "openrouter"))
+                .unwrap()
+                .as_deref(),
+            Some("test-secret-key-1234")
+        );
+        assert_eq!(read_api_key(&secret_path).unwrap(), None);
+        assert_eq!(
+            get_raw(&conn, "mistral_api_key").unwrap(),
+            None,
+            "la clave nunca debe guardarse en SQLite"
+        );
+        assert_eq!(get_config(&conn, &secret_path).unwrap(), saved);
+    }
+
+    #[test]
+    fn migrate_api_key_moves_legacy_key_out_of_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cache.db");
+        let secret_path = dir.path().join(".mistral_key");
+        let conn = init_db(&db_path).unwrap();
+
+        conn.execute(
+            "INSERT INTO app_config (key, value) VALUES ('mistral_api_key', ?1)",
+            params!["super-secret-key-9876"],
+        )
+        .unwrap();
+
+        migrate_api_key(&conn, &secret_path).unwrap();
+
+        assert_eq!(get_raw(&conn, "mistral_api_key").unwrap(), None);
+        assert_eq!(
+            read_api_key(&secret_path).unwrap().as_deref(),
+            Some("super-secret-key-9876")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::metadata(&secret_path).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o600, "permisos inesperados: {mode:o}");
+        }
+
+        let config = get_config(&conn, &secret_path).unwrap();
+        assert!(config.has_api_key);
+        assert_eq!(config.api_key_last4.as_deref(), Some("9876"));
+        assert_eq!(config.mistral_api_key, None);
+    }
+
+    #[test]
+    fn set_config_without_new_key_preserves_existing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+        let secret_path = dir.path().join(".mistral_key");
+
+        let with_key = AppConfig {
+            mistral_api_key: Some("keep-me-secret-7777".to_string()),
+            ..AppConfig::default()
+        };
+        let saved = set_config(&conn, &secret_path, &with_key).unwrap();
+        assert!(saved.has_api_key);
+        assert_eq!(saved.mistral_api_key, None);
+
+        for replacement in [None, Some(String::new()), Some("   ".to_string())] {
+            let update = AppConfig {
+                root_dir: "/otra/ruta".to_string(),
+                mistral_api_key: replacement,
+                ..AppConfig::default()
+            };
+            let saved = set_config(&conn, &secret_path, &update).unwrap();
+            assert_eq!(saved.root_dir, "/otra/ruta");
+            assert!(saved.has_api_key);
+            assert_eq!(saved.api_key_last4.as_deref(), Some("7777"));
+            assert_eq!(saved.mistral_api_key, None);
+            assert_eq!(
+                read_api_key(&secret_path).unwrap().as_deref(),
+                Some("keep-me-secret-7777")
+            );
+        }
+    }
+
+    #[test]
+    fn mask_api_key_handles_missing_empty_and_short_keys() {
+        assert_eq!(mask_api_key(None), (false, None));
+        assert_eq!(mask_api_key(Some("")), (false, None));
+        assert_eq!(mask_api_key(Some("   ")), (false, None));
+        assert_eq!(
+            mask_api_key(Some("abcdef1234")),
+            (true, Some("1234".to_string()))
+        );
+        assert_eq!(mask_api_key(Some("ab")), (true, Some("ab".to_string())));
+    }
+
+    #[test]
+    fn cache_put_get_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        assert!(get_diagram(&conn, "/no/existe").unwrap().is_none());
+
+        let item = sample_diagram("/projects/demo", "abc123");
+        put_diagram(&conn, &item).unwrap();
+        assert_eq!(
+            get_diagram(&conn, "/projects/demo").unwrap(),
+            Some(item.clone())
+        );
+
+        let updated = sample_diagram("/projects/demo", "def456");
+        put_diagram(&conn, &updated).unwrap();
+        assert_eq!(get_diagram(&conn, "/projects/demo").unwrap(), Some(updated));
+    }
+
+    #[test]
+    fn instructions_get_empty_set_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        assert_eq!(get_instructions(&conn, "/projects/demo").unwrap(), "");
+
+        set_instructions(&conn, "/projects/demo", "Ignora tests, enfócate en src/")
+            .unwrap();
+        assert_eq!(
+            get_instructions(&conn, "/projects/demo").unwrap(),
+            "Ignora tests, enfócate en src/"
+        );
+
+        set_instructions(&conn, "/projects/demo", "").unwrap();
+        assert_eq!(get_instructions(&conn, "/projects/demo").unwrap(), "");
+    }
+
+    fn sample_subsystem_wiki(project_path: &str, group_id: &str) -> SubsystemWiki {
+        SubsystemWiki {
+            project_path: project_path.to_string(),
+            group_id: group_id.to_string(),
+            tree_hash: "abc123".to_string(),
+            model: "mistral-large-latest".to_string(),
+            markdown: "# Wiki".to_string(),
+            graph_json: "{}".to_string(),
+            mermaid_code: "flowchart TD".to_string(),
+            updated_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn subsystem_wiki_put_get_list_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        // Missing: sin filas para ese proyecto/grupo.
+        assert_eq!(
+            get_subsystem_wiki(&conn, "/projects/demo", "api").unwrap(),
+            None
+        );
+        assert_eq!(
+            list_subsystem_wikis(&conn, "/projects/demo").unwrap(),
+            Vec::<String>::new()
+        );
+
+        let api = sample_subsystem_wiki("/projects/demo", "api");
+        put_subsystem_wiki(&conn, &api).unwrap();
+        assert_eq!(
+            get_subsystem_wiki(&conn, "/projects/demo", "api").unwrap(),
+            Some(api.clone())
+        );
+
+        // Otro grupo del mismo proyecto y otro proyecto no se mezclan.
+        let services = sample_subsystem_wiki("/projects/demo", "services");
+        put_subsystem_wiki(&conn, &services).unwrap();
+        let other_project = sample_subsystem_wiki("/projects/other", "api");
+        put_subsystem_wiki(&conn, &other_project).unwrap();
+
+        assert_eq!(
+            list_subsystem_wikis(&conn, "/projects/demo").unwrap(),
+            vec!["api".to_string(), "services".to_string()]
+        );
+        assert_eq!(
+            list_subsystem_wikis(&conn, "/projects/other").unwrap(),
+            vec!["api".to_string()]
+        );
+        assert_eq!(
+            get_subsystem_wiki(&conn, "/projects/demo", "data").unwrap(),
+            None
+        );
+
+        // Upsert: mismo (project_path, group_id) reemplaza sin duplicar.
+        let mut updated = api.clone();
+        updated.markdown = "# Wiki actualizada".to_string();
+        updated.tree_hash = "def456".to_string();
+        updated.updated_at = 1_700_000_100;
+        put_subsystem_wiki(&conn, &updated).unwrap();
+        assert_eq!(
+            get_subsystem_wiki(&conn, "/projects/demo", "api").unwrap(),
+            Some(updated)
+        );
+        assert_eq!(
+            list_subsystem_wikis(&conn, "/projects/demo").unwrap(),
+            vec!["api".to_string(), "services".to_string()]
+        );
+    }
+
+    fn sample_sequence_flow(
+        project_path: &str,
+        flow_key: &str,
+        updated_at: i64,
+    ) -> SequenceFlowRecord {
+        SequenceFlowRecord {
+            project_path: project_path.to_string(),
+            flow_key: flow_key.to_string(),
+            query: "flujo de login".to_string(),
+            tree_hash: "abc123".to_string(),
+            model: "mistral-large-latest".to_string(),
+            sequence_json: "{}".to_string(),
+            mermaid_code: "sequenceDiagram".to_string(),
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn sequence_flow_put_get_list_delete_and_project_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        // Missing: sin filas para ese proyecto/clave.
+        assert_eq!(
+            get_sequence_flow(&conn, "/projects/demo", "login").unwrap(),
+            None
+        );
+        assert_eq!(
+            list_sequence_flows(&conn, "/projects/demo").unwrap(),
+            Vec::<SequenceFlowRecord>::new()
+        );
+
+        let login = sample_sequence_flow("/projects/demo", "login", 1_700_000_000);
+        put_sequence_flow(&conn, &login).unwrap();
+        assert_eq!(
+            get_sequence_flow(&conn, "/projects/demo", "login").unwrap(),
+            Some(login.clone())
+        );
+
+        // Otro flujo del mismo proyecto (más reciente) y otro proyecto no se mezclan.
+        let logout = sample_sequence_flow("/projects/demo", "logout", 1_700_000_200);
+        put_sequence_flow(&conn, &logout).unwrap();
+        let other_project = sample_sequence_flow("/projects/other", "login", 1_700_000_300);
+        put_sequence_flow(&conn, &other_project).unwrap();
+
+        // List ordenado por updated_at DESC y aislado por proyecto.
+        assert_eq!(
+            list_sequence_flows(&conn, "/projects/demo").unwrap(),
+            vec![logout.clone(), login.clone()]
+        );
+        assert_eq!(
+            list_sequence_flows(&conn, "/projects/other").unwrap(),
+            vec![other_project.clone()]
+        );
+        assert_eq!(
+            get_sequence_flow(&conn, "/projects/demo", "logout").unwrap(),
+            Some(logout)
+        );
+
+        // Upsert: mismo (project_path, flow_key) reemplaza sin duplicar.
+        let mut updated = login.clone();
+        updated.query = "flujo de login actualizado".to_string();
+        updated.tree_hash = "def456".to_string();
+        updated.updated_at = 1_700_000_100;
+        put_sequence_flow(&conn, &updated).unwrap();
+        assert_eq!(
+            get_sequence_flow(&conn, "/projects/demo", "login").unwrap(),
+            Some(updated)
+        );
+        assert_eq!(
+            list_sequence_flows(&conn, "/projects/demo").unwrap().len(),
+            2
+        );
+
+        // Delete: elimina solo la fila exacta, sin tocar otros proyectos.
+        delete_sequence_flow(&conn, "/projects/demo", "login").unwrap();
+        assert_eq!(
+            get_sequence_flow(&conn, "/projects/demo", "login").unwrap(),
+            None
+        );
+        assert_eq!(
+            list_sequence_flows(&conn, "/projects/demo").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            get_sequence_flow(&conn, "/projects/other", "login").unwrap(),
+            Some(other_project)
+        );
+
+        // Delete de clave inexistente es no-op.
+        delete_sequence_flow(&conn, "/projects/demo", "login").unwrap();
+        assert_eq!(
+            get_sequence_flow(&conn, "/projects/demo", "login").unwrap(),
+            None
+        );
+    }
+}

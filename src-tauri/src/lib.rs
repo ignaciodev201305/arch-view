@@ -1,0 +1,335 @@
+pub mod cache;
+pub mod files;
+pub mod models;
+pub mod scanner;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use tauri::State;
+
+use cache::DbState;
+use models::{
+    AppConfig, CachedDiagram, ProjectScan, ProjectSummary, SequenceFlowRecord, SubsystemWiki,
+};
+
+fn lock_conn<'a>(
+    state: &'a State<'a, DbState>,
+) -> Result<std::sync::MutexGuard<'a, rusqlite::Connection>, String> {
+    state
+        .conn
+        .lock()
+        .map_err(|_| "estado de base de datos envenenado".to_string())
+}
+
+#[tauri::command]
+fn config_get(state: State<'_, DbState>) -> Result<AppConfig, String> {
+    let conn = lock_conn(&state)?;
+    cache::get_config(&conn, &state.secret_path)
+}
+
+#[tauri::command]
+fn config_set(state: State<'_, DbState>, config: AppConfig) -> Result<AppConfig, String> {
+    let conn = lock_conn(&state)?;
+    cache::set_config(&conn, &state.secret_path, &config)
+}
+
+#[tauri::command]
+async fn mistral_chat(
+    body: serde_json::Value,
+    state: State<'_, DbState>,
+) -> Result<serde_json::Value, String> {
+    let provider = {
+        let conn = state.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        cache::get_config(&conn, &state.secret_path)?.provider
+    };
+    let secret_path = cache::secret_path_for_provider(&state.secret_path, &provider);
+    let key = cache::read_api_key(&secret_path)?
+        .ok_or_else(|| "Falta la API key. Configúrala en Ajustes.".to_string())?;
+    let trimmed = key.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Falta la API key. Configúrala en Ajustes.".to_string());
+    }
+
+    let endpoint = if provider == "openrouter" {
+        "https://openrouter.ai/api/v1/chat/completions"
+    } else {
+        "https://api.mistral.ai/v1/chat/completions"
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let auth = format!("Bearer {trimmed}");
+        let mut req = ureq::post(endpoint)
+            .set("Authorization", &auth)
+            .set("Content-Type", "application/json");
+        if provider == "openrouter" {
+            req = req
+                .set("HTTP-Referer", "https://diagram-projects.local")
+                .set("X-Title", "Diagram Projects");
+        }
+        match req.send_json(body) {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp
+                    .into_string()
+                    .map_err(|e| format!("Error leyendo respuesta de la API: {e}"))?;
+                Ok(serde_json::json!({ "status": status, "body": text }))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                Ok(serde_json::json!({ "status": code, "body": text }))
+            }
+            Err(e) => Err(format!("Error de red con la API: {e}")),
+        }
+    })
+    .await
+    .map_err(|e| format!("Error interno al llamar a la API: {e}"))?
+}
+
+#[tauri::command]
+async fn list_provider_models(
+    provider: String,
+    state: State<'_, DbState>,
+) -> Result<Vec<String>, String> {
+    let secret_path = cache::secret_path_for_provider(&state.secret_path, &provider);
+    let key = cache::read_api_key(&secret_path)?.unwrap_or_default();
+    let trimmed_key = key.trim().to_string();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if provider == "openrouter" {
+            let mut req = ureq::get("https://openrouter.ai/api/v1/models")
+                .set("HTTP-Referer", "https://diagram-projects.local")
+                .set("X-Title", "Diagram Projects");
+            if !trimmed_key.is_empty() {
+                req = req.set("Authorization", &format!("Bearer {trimmed_key}"));
+            }
+            let resp = req
+                .call()
+                .map_err(|e| format!("No se pudieron cargar modelos de OpenRouter: {e}"))?;
+            let json: serde_json::Value = resp
+                .into_json()
+                .map_err(|e| format!("Respuesta inválida de OpenRouter: {e}"))?;
+            let mut ids: Vec<String> = json
+                .get("data")
+                .and_then(|d| d.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|m| {
+                            let out = m
+                                .get("architecture")
+                                .and_then(|a| a.get("output_modalities"))
+                                .and_then(|o| o.as_array());
+                            match out {
+                                Some(mods) => mods.iter().any(|v| v.as_str() == Some("text")),
+                                None => true,
+                            }
+                        })
+                        .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ids.sort();
+            ids.dedup();
+            return Ok(ids);
+        }
+
+        if trimmed_key.is_empty() {
+            return Ok(vec![
+                "mistral-large-latest".to_string(),
+                "codestral-latest".to_string(),
+                "mistral-small-latest".to_string(),
+            ]);
+        }
+        let resp = ureq::get("https://api.mistral.ai/v1/models")
+            .set("Authorization", &format!("Bearer {trimmed_key}"))
+            .call()
+            .map_err(|e| format!("No se pudieron cargar modelos de Mistral: {e}"))?;
+        let json: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| format!("Respuesta inválida de Mistral: {e}"))?;
+        let mut ids: Vec<String> = json
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    })
+    .await
+    .map_err(|e| format!("Error interno cargando modelos: {e}"))?
+}
+
+#[tauri::command]
+fn list_projects(
+    state: State<'_, DbState>,
+    root_dir: String,
+) -> Result<Vec<ProjectSummary>, String> {
+    let conn = lock_conn(&state)?;
+    scanner::list_projects_in_root(Path::new(&root_dir), &conn)
+}
+
+#[tauri::command]
+fn scan_project(project_path: String) -> Result<ProjectScan, String> {
+    scanner::compute_tree_hash_and_scan(Path::new(&project_path))
+}
+
+#[tauri::command]
+fn read_project_files(
+    project_path: String,
+    relative_paths: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    files::read_project_files_impl(Path::new(&project_path), &relative_paths)
+}
+
+#[tauri::command]
+fn open_in_editor(
+    state: State<'_, DbState>,
+    project_path: String,
+    relative_path: String,
+    line: Option<u32>,
+) -> Result<(), String> {
+    let editor_cmd = {
+        let conn = lock_conn(&state)?;
+        cache::get_config(&conn, &state.secret_path)?.editor_cmd
+    };
+    files::open_in_editor_impl(Path::new(&project_path), &relative_path, line, &editor_cmd)
+}
+
+#[tauri::command]
+fn cache_get(
+    state: State<'_, DbState>,
+    project_path: String,
+) -> Result<Option<CachedDiagram>, String> {
+    let conn = lock_conn(&state)?;
+    cache::get_diagram(&conn, &project_path)
+}
+
+#[tauri::command]
+fn cache_put(state: State<'_, DbState>, item: CachedDiagram) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
+    cache::put_diagram(&conn, &item)
+}
+
+#[tauri::command]
+fn subsystem_wiki_get(
+    project_path: String,
+    group_id: String,
+    state: State<'_, DbState>,
+) -> Result<Option<SubsystemWiki>, String> {
+    let conn = lock_conn(&state)?;
+    cache::get_subsystem_wiki(&conn, &project_path, &group_id)
+}
+
+#[tauri::command]
+fn subsystem_wiki_put(item: SubsystemWiki, state: State<'_, DbState>) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
+    cache::put_subsystem_wiki(&conn, &item)
+}
+
+#[tauri::command]
+fn subsystem_wiki_list(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<Vec<String>, String> {
+    let conn = lock_conn(&state)?;
+    cache::list_subsystem_wikis(&conn, &project_path)
+}
+
+#[tauri::command]
+fn sequence_flow_list(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<Vec<SequenceFlowRecord>, String> {
+    let conn = lock_conn(&state)?;
+    cache::list_sequence_flows(&conn, &project_path)
+}
+
+#[tauri::command]
+fn sequence_flow_get(
+    project_path: String,
+    flow_key: String,
+    state: State<'_, DbState>,
+) -> Result<Option<SequenceFlowRecord>, String> {
+    let conn = lock_conn(&state)?;
+    cache::get_sequence_flow(&conn, &project_path, &flow_key)
+}
+
+#[tauri::command]
+fn sequence_flow_put(item: SequenceFlowRecord, state: State<'_, DbState>) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
+    cache::put_sequence_flow(&conn, &item)
+}
+
+#[tauri::command]
+fn sequence_flow_delete(
+    project_path: String,
+    flow_key: String,
+    state: State<'_, DbState>,
+) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
+    cache::delete_sequence_flow(&conn, &project_path, &flow_key)
+}
+
+#[tauri::command]
+fn instructions_get(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<String, String> {
+    let conn = lock_conn(&state)?;
+    cache::get_instructions(&conn, &project_path)
+}
+
+#[tauri::command]
+fn instructions_set(
+    project_path: String,
+    instructions: String,
+    state: State<'_, DbState>,
+) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
+    cache::set_instructions(&conn, &project_path, &instructions)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let db_path =
+        cache::default_db_path().expect("no se pudo resolver la ruta de la base de datos");
+    let secret_path =
+        cache::default_secret_path().expect("no se pudo resolver la ruta de la API key");
+    let conn = cache::init_db(&db_path).expect("no se pudo inicializar la base de datos");
+    cache::migrate_api_key(&conn, &secret_path).expect("no se pudo migrar la API key de Mistral");
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(DbState {
+            conn: Mutex::new(conn),
+            secret_path,
+        })
+        .invoke_handler(tauri::generate_handler![
+            config_get,
+            config_set,
+            mistral_chat,
+            list_provider_models,
+            list_projects,
+            scan_project,
+            read_project_files,
+            open_in_editor,
+            cache_get,
+            cache_put,
+            instructions_get,
+            instructions_set,
+            subsystem_wiki_get,
+            subsystem_wiki_put,
+            subsystem_wiki_list,
+            sequence_flow_list,
+            sequence_flow_get,
+            sequence_flow_put,
+            sequence_flow_delete
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

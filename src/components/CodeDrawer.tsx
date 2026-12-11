@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowLeft, ArrowUpFromLine, ExternalLink, FileCode2, X } from "lucide-react";
 import type { ArchitectureGraph, DiagramNode, DiagramEdge } from "../types";
+import CopyAgentContextButton from "./CopyAgentContextButton";
+import { formatNodeContextForAgent } from "../core/agent-context";
 
 interface CodeDrawerProps {
   node: DiagramNode;
@@ -198,14 +200,20 @@ export default function CodeDrawer({
             </p>
           )}
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title="Cerrar"
-          className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <CopyAgentContextButton
+            getText={() => formatNodeContextForAgent({ node, graph })}
+            title="Copiar contexto del componente para agente"
+          />
+          <button
+            type="button"
+            onClick={onClose}
+            title="Cerrar"
+            className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-3">

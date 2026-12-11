@@ -3,6 +3,8 @@ import { BookOpen, Boxes, ChevronDown, ChevronRight, GitCommitHorizontal, GitFor
 import type { ArchitectureGraph, DiagramNode, SequenceFlowRecord } from "../types";
 import type { ChatMessageRecord } from "../harness";
 import ProjectChatPanel from "./ProjectChatPanel";
+import CopyAgentContextButton from "./CopyAgentContextButton";
+import { formatProjectContextForAgent } from "../core/agent-context";
 
 interface ProjectSummaryPanelProps {
   projectName: string;
@@ -110,14 +112,22 @@ export default function ProjectSummaryPanel({
             </p>
           )}
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          title="Ocultar panel"
-          className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <CopyAgentContextButton
+            getText={() =>
+              formatProjectContextForAgent({ projectName, graph, explanation })
+            }
+            title="Copiar contexto del proyecto para agente"
+          />
+          <button
+            type="button"
+            onClick={onClose}
+            title="Ocultar panel"
+            className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-2 border-b border-zinc-800 px-3 py-1.5 text-xs">

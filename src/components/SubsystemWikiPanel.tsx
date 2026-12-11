@@ -1,5 +1,7 @@
 import { ArrowLeft, BookOpen, Boxes, RefreshCw, X } from "lucide-react";
 import type { ArchitectureGraph } from "../types";
+import CopyAgentContextButton from "./CopyAgentContextButton";
+import { formatSubsystemContextForAgent } from "../core/agent-context";
 
 interface SubsystemWikiPanelProps {
   groupLabel: string;
@@ -142,6 +144,12 @@ export default function SubsystemWikiPanel({
           </div>
         </div>
         <div className="flex items-center gap-1">
+          <CopyAgentContextButton
+            getText={() =>
+              formatSubsystemContextForAgent({ groupLabel, markdown, graph })
+            }
+            title="Copiar contexto del subsistema para agente"
+          />
           <button
             type="button"
             disabled={busy}

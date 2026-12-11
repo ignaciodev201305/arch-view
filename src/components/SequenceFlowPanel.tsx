@@ -1,5 +1,7 @@
 import { ArrowLeft, ExternalLink, FileCode2, GitCommitHorizontal, RefreshCw, Trash2, Users, X } from "lucide-react";
 import type { SequenceDiagram } from "../types";
+import CopyAgentContextButton from "./CopyAgentContextButton";
+import { formatSequenceContextForAgent } from "../core/agent-context";
 
 interface SequenceFlowPanelProps {
   sequence: SequenceDiagram;
@@ -66,6 +68,10 @@ export default function SequenceFlowPanel({
           </div>
         </div>
         <div className="flex items-center gap-1">
+          <CopyAgentContextButton
+            getText={() => formatSequenceContextForAgent({ sequence, query })}
+            title="Copiar flujo de secuencia para agente"
+          />
           <button
             type="button"
             disabled={busy}

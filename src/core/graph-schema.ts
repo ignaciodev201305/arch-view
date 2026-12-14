@@ -28,9 +28,9 @@ const DiagramEdgeSchema = z.object({
 
 const ArchitectureGraphSchema = z.object({
   explanation: z.string().min(10, 'explanation must be >= 10 chars').max(2000, 'explanation must be <= 2000 chars'),
-  groups: z.array(DiagramGroupSchema).max(10, 'max 10 groups'),
-  nodes: z.array(DiagramNodeSchema).max(34, 'max 34 nodes'),
-  edges: z.array(DiagramEdgeSchema).max(48, 'max 48 edges'),
+  groups: z.array(DiagramGroupSchema).max(15, 'max 15 groups'),
+  nodes: z.array(DiagramNodeSchema).max(60, 'max 60 nodes'),
+  edges: z.array(DiagramEdgeSchema).max(100, 'max 100 edges'),
 });
 
 /**

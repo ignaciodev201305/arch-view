@@ -144,6 +144,20 @@ fn diagram(conn: &Connection, path: &str) -> Result<crate::models::CachedDiagram
     let project = project(conn, path)?;
     cache::get_diagram(conn, &project)?.ok_or_else(|| format!("no hay diagrama para {project}"))
 }
+
+/// Returns a warning when the cached project cannot be verified or has changed.
+pub fn cache_freshness_warning(conn: &Connection, path: &str) -> Option<String> {
+    let cached = diagram(conn, path).ok()?;
+    match crate::scanner::compute_tree_hash_and_scan(Path::new(&cached.project_path)) {
+        Ok(scan) if scan.tree_hash != cached.tree_hash => {
+            Some("⚠️ Caché desactualizada: el código cambió desde la última generación.".into())
+        }
+        Ok(_) => None,
+        Err(err) => Some(format!(
+            "⚠️ No se pudo comprobar si la caché está actualizada: {err}"
+        )),
+    }
+}
 fn parse_graph(json: &str) -> Result<Graph, String> {
     serde_json::from_str(json).map_err(|e| format!("grafo JSON inválido: {e}"))
 }
@@ -403,7 +417,9 @@ mod tests {
             &conn,
             &CachedDiagram {
                 project_path: path.into(),
-                tree_hash: "h".into(),
+                tree_hash: crate::scanner::compute_tree_hash_and_scan(&project_dir)
+                    .unwrap()
+                    .tree_hash,
                 model: "test-model".into(),
                 explanation: "overview".into(),
                 graph_json: graph.into(),
@@ -468,5 +484,16 @@ mod tests {
             "sequenceDiagram"
         );
         assert!(get_component_context(&conn, sub, "missing").is_err());
+
+        assert!(cache_freshness_warning(&conn, sub).is_none());
+        std::fs::write(project_dir.join("src/new.rs"), "fn new() {}\n").unwrap();
+        assert!(cache_freshness_warning(&conn, sub)
+            .unwrap()
+            .contains("Caché desactualizada"));
+        std::fs::remove_dir_all(&project_dir).unwrap();
+        assert!(cache_freshness_warning(&conn, path)
+            .unwrap()
+            .contains("No se pudo comprobar"));
+        assert!(get_architecture_map(&conn, path, "markdown").is_ok());
     }
 }

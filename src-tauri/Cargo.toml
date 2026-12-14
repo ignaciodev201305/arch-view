@@ -4,6 +4,11 @@ version = "0.1.0"
 description = "Local private architecture diagram app using Mermaid and Mistral AI"
 authors = ["local"]
 edition = "2021"
+default-run = "diagram-projects"
+
+[[bin]]
+name = "arch-view-cli"
+path = "src/bin/arch_view_cli.rs"
 
 [lib]
 name = "diagram_projects_lib"

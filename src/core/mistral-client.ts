@@ -73,12 +73,13 @@ function buildSystemPrompt(): string {
 REGLAS CRÍTICAS:
 1. SOLO usa rutas de archivo EXACTAS del árbol proporcionado (<file_tree>). NO inventes rutas.
 2. Cada nodo DEBE tener un "summary" de 1-2 frases explicando QUÉ HACE ese componente.
-3. Los "groups" son subsistemas lógicos (máx 10). Los "nodes" son componentes/procesos (máx 34).
-4. Los "edges" representan flujos de datos/control (máx 48). Usa "style": "solid" para llamadas directas, "dashed" para async/eventos.
+3. Los "groups" son subsistemas lógicos (máx 15). Los "nodes" son componentes/procesos (máx 60).
+4. Los "edges" representan flujos de datos/control (máx 100). Usa "style": "solid" para llamadas directas, "dashed" para async/eventos.
 5. "evidencePath" debe ser un archivo real donde ocurre la conexión.
 6. IDs: solo minúsculas, números, underscore. Empiezan con letra. Ej: "api_gateway", "user_service".
 7. Shapes: "box" (servicio/componente), "database" (BD), "queue" (cola/mensajería), "document" (archivo/config), "circle" (actor externo), "hexagon" (pipeline/motor).
 8. El "explanation" (60-120 palabras) resume la arquitectura general.
+9. Prioriza la lógica de negocio y arquitectura interna (controllers/routes, services, repositories/models, integraciones externas). NO crees nodos para herramientas de build, wrappers o lockfiles (Maven/mvnw, Gradle, npm/lockfiles).
 
 FORMATO DE SALIDA: JSON válido conforme al schema proporcionado.`;
 }

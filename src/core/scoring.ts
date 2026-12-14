@@ -10,9 +10,10 @@ const NOISE_PATTERNS = [
   /(^|\/)mocks?\//,
   /(^|\/)fixtures?\//,
   /(^|\/)e2e\//,
-  // Directorios de docs/ejemplos
+  // Directorios de docs/ejemplos (solo raíz o plural para no excluir paquetes Java com/example/)
   /(^|\/)docs?\//,
-  /(^|\/)examples?\//,
+  /(^|\/)examples\//,
+  /^example\//,
   // Directorios de salida/build
   /(^|\/)dist\//,
   /(^|\/)build\//,
@@ -28,6 +29,11 @@ const NOISE_PATTERNS = [
   /(^|\/)\.vercel\//,
   /(^|\/)\.output\//,
   /(^|\/)coverage\//,
+  /(^|\/)(target|\.mvn|bin|obj)\//i,
+  /(^|\/)gradle\/wrapper\//i,
+  /(^|\/)(mvnw(?:\.cmd)?|gradlew(?:\.bat)?)$/i,
+  /\.designer\.cs$/i,
+  /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|cargo\.lock|go\.sum|gemfile\.lock|deno\.lock)$/i,
   // Archivos de test por nombre
   /\.(test|spec)\.(ts|tsx|js|jsx|py|rs|go|java|cs)$/,
   // Archivos de declaración de tipos
@@ -117,6 +123,16 @@ const ARCH_KEYWORDS = [
   'token',
   'jwt',
   'oauth',
+  'component',
+  'page',
+  'hook',
+  'action',
+  'filter',
+  'mapper',
+  'dto',
+  'dao',
+  'hub',
+  'advice',
 ];
 
 /**
@@ -141,8 +157,8 @@ function isSensitive(path: string): boolean {
 function scoreFile(entry: FileEntry): number {
   if (entry.isDir) return 0;
   const path = entry.path.replace(/\\/g, '/');
-  const basename = path.split('/').pop() || '';
-  const name = basename.replace(/\.(ts|tsx|js|jsx|py|rs|go|java|cs)$/, '').toLowerCase();
+  const basename = path.split('/').pop()?.toLowerCase() || '';
+  const name = basename.replace(/\.(ts|tsx|js|jsx|py|rs|go|java|kt|cs)$/, '');
   const dirParts = path.split('/').slice(0, -1);
   const parentDir = dirParts[dirParts.length - 1]?.toLowerCase() || '';
 
@@ -156,7 +172,10 @@ function scoreFile(entry: FileEntry): number {
     } else if (name.startsWith(keyword) || name.endsWith(keyword) || name.includes(keyword)) {
       score += weight * 5;
     }
-    if (parentDir === keyword) {
+    const plural = keyword.endsWith('ity') || keyword.endsWith('ory')
+      ? `${keyword.slice(0, -1)}ies`
+      : `${keyword}s`;
+    if (parentDir === keyword || parentDir === plural) {
       score += weight * 3;
     }
   }
@@ -171,14 +190,27 @@ function scoreFile(entry: FileEntry): number {
     score += 50;
   }
 
-  // Penalización por profundidad excesiva
-  if (dirParts.length > 4) {
+  // Los paquetes Java y las rutas de Next.js reflejan su estructura en los directorios.
+  const isNestedSource = dirParts.includes('src') && /\.(java|kt|cs|tsx?|jsx?)$/.test(basename);
+  if (!isNestedSource && dirParts.length > 4) {
     score -= (dirParts.length - 4) * 5;
   }
 
   // Archivos de configuración importantes
-  if (['package.json', 'tsconfig.json', 'cargo.toml', 'go.mod', 'pom.xml', 'build.gradle', 'requirements.txt', 'pyproject.toml'].includes(basename)) {
+  if (['package.json', 'tsconfig.json', 'cargo.toml', 'go.mod', 'pom.xml', 'build.gradle', 'requirements.txt', 'pyproject.toml'].includes(basename) || /\.(csproj|sln)$/.test(basename)) {
     score += 20;
+  }
+
+  if (
+    /application\.java$/.test(basename) ||
+    /^(program|startup)\.cs$|dbcontext\.cs$/.test(basename) ||
+    /^page\.(tsx?|jsx?)$|^layout\.tsx?$|^route\.(ts|js)$|^(middleware|actions)\.ts$/.test(basename)
+  ) {
+    score += 300;
+  }
+
+  if (/^application\.(properties|ya?ml)$|^appsettings\.json$|^next\.config\./.test(basename)) {
+    score += 100;
   }
 
   // README y docs principales
@@ -195,13 +227,12 @@ function scoreFile(entry: FileEntry): number {
  * Extensiones de código y manifiestos, excluye ruido y sensibles, tamaño ≤ 512 KB.
  */
 export function selectCandidatePathsForIndex(files: FileEntry[]): string[] {
-  const CODE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|cs|kt|swift|rb|php|scala|clj|hs|ml|fs|vb|dart|lua|pl|pm|sh|bash|zsh|fish|ps1|sql|graphql|gql|proto|thrift|avro|yaml|yml|toml|ini|conf|config|json|xml|html|htm|css|scss|sass|less|vue|svelte|astro|mdx?|txt|dockerfile|makefile|cmake|gradle|bazel|buck|ninja|just|taskfile)$/i;
+  const CODE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|cs|kt|swift|rb|php|scala|clj|hs|ml|fs|vb|dart|lua|pl|pm|sh|bash|zsh|fish|ps1|sql|graphql|gql|proto|thrift|avro|yaml|yml|toml|ini|conf|config|json|xml|html|htm|css|scss|sass|less|vue|svelte|astro|mdx?|txt|dockerfile|makefile|cmake|gradle|bazel|buck|ninja|just|taskfile|csproj|sln)$/i;
   const MANIFEST_BASENAMES = new Set([
-    'package.json', 'tsconfig.json', 'cargo.toml', 'go.mod', 'go.sum',
+    'package.json', 'tsconfig.json', 'cargo.toml', 'go.mod', 'application.properties',
     'pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle',
     'requirements.txt', 'pyproject.toml', 'setup.py', 'setup.cfg',
-    'composer.json', 'gemfile', 'gemfile.lock', 'package-lock.json',
-    'yarn.lock', 'pnpm-lock.yaml', 'bun.lockb', 'deno.lock',
+    'composer.json', 'gemfile',
     'makefile', 'cmakelists.txt', 'bazel.build', 'buck.config',
     'justfile', 'taskfile.yml', 'dockerfile', 'docker-compose.yml',
     'docker-compose.yaml', '.github/workflows', '.gitlab-ci.yml',
@@ -214,7 +245,7 @@ export function selectCandidatePathsForIndex(files: FileEntry[]): string[] {
     if (f.size > 512 * 1024) return false; // 512 KB
     if (isNoise(f.path)) return false;
     if (isSensitive(f.path)) return false;
-    const basename = f.path.split('/').pop() || '';
+    const basename = f.path.split(/[/\\]/).pop() || '';
     // Incluir si tiene extensión de código O es un manifiesto conocido
     return CODE_EXTENSIONS.test(f.path) || MANIFEST_BASENAMES.has(basename.toLowerCase());
   });

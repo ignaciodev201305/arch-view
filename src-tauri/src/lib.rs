@@ -1,5 +1,7 @@
+pub mod arch_query;
 pub mod cache;
 pub mod files;
+pub mod mcp;
 pub mod models;
 pub mod scanner;
 

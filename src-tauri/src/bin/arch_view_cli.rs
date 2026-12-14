@@ -59,6 +59,11 @@ fn run() -> Result<(), String> {
         "mcp" => return mcp::run_stdio(&conn),
         _ => unreachable!(),
     };
+    if matches!(cmd.as_str(), "map" | "component" | "wiki" | "flows") {
+        if let Some(warning) = arch_query::cache_freshness_warning(&conn, path) {
+            eprintln!("{warning}");
+        }
+    }
     println!("{output}");
     Ok(())
 }

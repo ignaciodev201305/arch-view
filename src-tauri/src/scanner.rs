@@ -263,7 +263,7 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
         })
         .collect();
 
-    let (readme, readme_path) = find_readme(project_path, &canonical_root, &files);
+    let (readme, readme_path) = find_readme(project_path, &canonical_root, &files, managed_dirs);
 
     let project_name = project_path
         .file_name()
@@ -287,6 +287,7 @@ fn find_readme(
     project_path: &Path,
     canonical_root: &Path,
     files: &[FileEntry],
+    managed_dirs: &[PathBuf],
 ) -> (Option<String>, Option<String>) {
     let mut candidates: Vec<&FileEntry> = files
         .iter()
@@ -304,12 +305,17 @@ fn find_readme(
         Ok(c) if c.starts_with(canonical_root) => c,
         _ => return (None, None),
     };
-    match std::fs::read(&canonical) {
-        Ok(bytes) if (bytes.len() as u64) <= README_MAX_BYTES => match String::from_utf8(bytes) {
+    match crate::files::read_confined_file(
+        canonical_root,
+        &canonical,
+        managed_dirs,
+        README_MAX_BYTES,
+    ) {
+        Some(bytes) => match String::from_utf8(bytes) {
             Ok(text) => (Some(text), Some(candidate.path.clone())),
             Err(_) => (None, None),
         },
-        _ => (None, None),
+        None => (None, None),
     }
 }
 
@@ -622,18 +628,18 @@ pub fn search_project_code_with_exclusions(
                 }
             }
         }
-        if let Ok(canonical) = entry.path().canonicalize() {
-            if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
-                continue;
-            }
-        }
-        let Ok(meta) = std::fs::metadata(entry.path()) else {
+        let Ok(canonical) = entry.path().canonicalize() else {
             continue;
         };
-        if !meta.is_file() || meta.len() > SEARCH_MAX_FILE_BYTES {
+        if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+        let Some(bytes) = crate::files::read_confined_file(
+            &canonical_root,
+            &canonical,
+            managed_dirs,
+            SEARCH_MAX_FILE_BYTES,
+        ) else {
             continue;
         };
         if bytes.contains(&0) {
@@ -1102,5 +1108,75 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(scan.readme.as_deref(), Some("# Project Readme\n"));
+    }
+
+    #[test]
+    fn search_skips_oversize_file_and_preserves_ordinary_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/auth.ts"), "ConfinedNeedleSynthetic\n");
+        let mut big = b"ConfinedNeedleSynthetic\n".to_vec();
+        big.resize(SEARCH_MAX_FILE_BYTES as usize + 1, b'a');
+        write(&proj.join("src/big.txt"), big);
+
+        let hits = search_project_code(&proj, "ConfinedNeedleSynthetic", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "src/auth.ts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_skips_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/auth.ts"), "ConfinedNeedleSynthetic\n");
+        let status = std::process::Command::new("mkfifo")
+            .arg(proj.join("fifo.txt"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let hits = search_project_code(&proj, "ConfinedNeedleSynthetic", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "src/auth.ts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_reads_internal_symlink_via_confined_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let real = proj.join("src/real.ts");
+        write(&real, "ConfinedNeedleSynthetic\n");
+        std::os::unix::fs::symlink(&real, proj.join("src/link.ts")).unwrap();
+
+        let hits = search_project_code(&proj, "ConfinedNeedleSynthetic", 10).unwrap();
+        assert!(hits.iter().any(|h| h.path == "src/link.ts"), "{hits:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_readme_via_internal_symlink_and_outside_symlink_rejected() {
+        // README interno mediante alias: se lee el destino confinado.
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("docs/real.md"), "# Real\n");
+        std::os::unix::fs::symlink(proj.join("docs/real.md"), proj.join("README.md")).unwrap();
+
+        let scan = compute_tree_hash_and_scan(&proj).unwrap();
+        assert_eq!(scan.readme_path.as_deref(), Some("README.md"));
+        assert_eq!(scan.readme.as_deref(), Some("# Real\n"));
+
+        // README con alias hacia fuera del proyecto: no se lee.
+        let dir2 = tempfile::tempdir().unwrap();
+        let proj2 = dir2.path().join("demo");
+        let outside = dir2.path().join("outside.md");
+        write(&outside, "# Fuera\n");
+        write(&proj2.join("src/main.rs"), "fn main() {}\n");
+        std::os::unix::fs::symlink(&outside, proj2.join("README.md")).unwrap();
+
+        let scan2 = compute_tree_hash_and_scan(&proj2).unwrap();
+        assert_eq!(scan2.readme, None);
+        assert_eq!(scan2.readme_path, None);
     }
 }

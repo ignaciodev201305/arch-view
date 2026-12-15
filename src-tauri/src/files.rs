@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -33,6 +35,289 @@ fn resolve_inside(
     Some(canonical)
 }
 
+// --- Apertura confinada compartida (punto 6) ---
+//
+// Contrato: el llamador aporta la raíz ya canonizada y la ruta candidata ya
+// canonizada, tras aplicar su política de rutas (contención, exclusiones de
+// directorios gestionados y sensibilidad). Esta operación vuelve a comprobar
+// la contención y los directorios gestionados sobre esa candidata, abre el
+// objeto sin soltar la identidad del archivo abierto a un cambio posterior
+// del árbol y valida tipo y tamaño sobre el descriptor abierto. La política
+// de exclusión sobre el destino resuelto se aplica en los llamadores; el
+// punto 7 puede extenderla aquí apoyándose en la candidata canonizada.
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+const CONF_O_NOFOLLOW: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o400000
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x0100
+    }
+};
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+const CONF_O_NONBLOCK: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x0004
+    }
+};
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+const CONF_O_DIRECTORY: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o200000
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x100000
+    }
+};
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+const CONF_O_CLOEXEC: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o2000000
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x01000000
+    }
+};
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+extern "C" {
+    fn openat(
+        dirfd: std::ffi::c_int,
+        pathname: *const std::ffi::c_char,
+        flags: std::ffi::c_int,
+        ...
+    ) -> std::ffi::c_int;
+}
+
+/// Recorre los componentes de `canonical` a partir del descriptor de la raíz
+/// canonizada, abriendo cada directorio intermedio y el archivo final con
+/// `O_NOFOLLOW`. Un alias introducido en cualquier componente durante la
+/// operación hace fallar la apertura en lugar de seguirse silenciosamente.
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+fn open_via_root_fd(canonical_root: &Path, canonical: &Path) -> Option<File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    const AT_FDCWD: std::ffi::c_int = -100;
+
+    let rel = canonical.strip_prefix(canonical_root).ok()?;
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(name) => names.push(name.to_os_string()),
+            _ => return None,
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+
+    let root_c = std::ffi::CString::new(canonical_root.as_os_str().as_bytes()).ok()?;
+    let root_fd = unsafe {
+        openat(
+            AT_FDCWD,
+            root_c.as_ptr(),
+            CONF_O_DIRECTORY | CONF_O_NOFOLLOW | CONF_O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return None;
+    }
+    let mut dir_file = unsafe { File::from_raw_fd(root_fd) };
+
+    let last = names.len() - 1;
+    for (idx, name) in names.iter().enumerate() {
+        let c_name = std::ffi::CString::new(name.as_bytes()).ok()?;
+        let flags = if idx == last {
+            // O_NONBLOCK evita bloquearse si el destino final es un FIFO;
+            // el tipo se rechaza después sobre el descriptor abierto.
+            CONF_O_NOFOLLOW | CONF_O_NONBLOCK | CONF_O_CLOEXEC
+        } else {
+            CONF_O_DIRECTORY | CONF_O_NOFOLLOW | CONF_O_CLOEXEC
+        };
+        let fd = unsafe { openat(dir_file.as_raw_fd(), c_name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        let opened = unsafe { File::from_raw_fd(fd) };
+        if idx == last {
+            return Some(opened);
+        }
+        dir_file = opened;
+    }
+    None
+}
+
+/// Unix sin recorrido por descriptor de raíz (otros sistemas): abre por ruta
+/// y exige que el descriptor abierto tenga el mismo `dev`/`ino` que la
+/// candidata validada, de modo que una sustitución entre ambas comprobaciones
+/// se detecta.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+fn open_by_path_checked(canonical: &Path) -> Option<File> {
+    use std::os::unix::fs::MetadataExt;
+
+    let expected = std::fs::metadata(canonical).ok()?;
+    if !expected.is_file() {
+        return None;
+    }
+    let file = File::open(canonical).ok()?;
+    let actual = file.metadata().ok()?;
+    if actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+        return None;
+    }
+    Some(file)
+}
+
+/// Abre `canonical` confinado a `canonical_root`, valida que sea un archivo
+/// regular de tamaño <= `max_bytes` sobre el descriptor abierto y lo devuelve
+/// listo para leer sin reabrir por nombre.
+pub(crate) fn open_confined_file(
+    canonical_root: &Path,
+    canonical: &Path,
+    managed_dirs: &[PathBuf],
+    max_bytes: u64,
+) -> Option<File> {
+    if canonical == canonical_root || !canonical.starts_with(canonical_root) {
+        return None;
+    }
+    if crate::cache::path_is_in_managed_dirs(canonical, managed_dirs) {
+        return None;
+    }
+
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    let file = open_via_root_fd(canonical_root, canonical)?;
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))
+    ))]
+    let file = open_by_path_checked(canonical)?;
+    #[cfg(not(unix))]
+    let file = File::open(canonical).ok()?;
+
+    let metadata = file.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let file_type = metadata.file_type();
+        if file_type.is_fifo()
+            || file_type.is_block_device()
+            || file_type.is_char_device()
+            || file_type.is_socket()
+        {
+            return None;
+        }
+    }
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    Some(file)
+}
+
+/// Lee como máximo `max_bytes` bytes del archivo ya abierto; si constan más
+/// bytes (p. ej. porque creció tras abrirse) devuelve `None` sin consumirlos
+/// todos en memoria.
+pub(crate) fn read_confined_from_open_file(mut file: File, max_bytes: u64) -> Option<Vec<u8>> {
+    let limit = max_bytes.checked_add(1)?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(limit).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Apertura confinada más lectura acotada en una sola operación.
+pub(crate) fn read_confined_file(
+    canonical_root: &Path,
+    canonical: &Path,
+    managed_dirs: &[PathBuf],
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let file = open_confined_file(canonical_root, canonical, managed_dirs, max_bytes)?;
+    read_confined_from_open_file(file, max_bytes)
+}
+
 pub fn read_project_files_impl(
     project_path: &Path,
     relative_paths: &[String],
@@ -62,18 +347,15 @@ pub fn read_project_files_impl_with_exclusions(
         else {
             continue;
         };
-        let metadata = match std::fs::metadata(&canonical) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
+        let Some(bytes) = read_confined_file(
+            &canonical_root,
+            &canonical,
+            managed_dirs,
+            MAX_FILE_BYTES as u64,
+        ) else {
             continue;
-        }
-        let bytes = match std::fs::read(&canonical) {
-            Ok(b) => b,
-            Err(_) => continue,
         };
-        if bytes.len() > MAX_FILE_BYTES || bytes.contains(&0) {
+        if bytes.contains(&0) {
             continue;
         }
         match String::from_utf8(bytes) {
@@ -352,5 +634,124 @@ mod tests {
             &managed,
         );
         assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn confined_open_binds_to_opened_object_when_path_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let target = proj.join("src/main.rs");
+        write(&target, "ORIGINAL\n");
+        let canonical_root = proj.canonicalize().unwrap();
+        let canonical = target.canonicalize().unwrap();
+
+        // Abrir confinado y, después, reemplazar el árbol por nombre.
+        let opened = open_confined_file(&canonical_root, &canonical, &[], 1024)
+            .expect("la apertura confinada inicial debe funcionar");
+        let staging = proj.join("src/.staging");
+        write(&staging, "REPLACED-AFTER-OPEN\n");
+        fs::rename(&staging, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "REPLACED-AFTER-OPEN\n"
+        );
+
+        // La lectura consume el objeto abierto, no el sustituto por nombre.
+        let bytes = read_confined_from_open_file(opened, 1024).unwrap();
+        assert_eq!(bytes, b"ORIGINAL\n");
+    }
+
+    #[test]
+    fn confined_read_rejects_growth_after_open_and_oversize_on_open() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let target = proj.join("src/main.rs");
+        write(&target, "abc\n");
+        let canonical_root = proj.canonicalize().unwrap();
+        let canonical = target.canonicalize().unwrap();
+
+        // Límite exacto sobre el descriptor abierto: pasa; uno menor: no.
+        assert_eq!(
+            read_confined_file(&canonical_root, &canonical, &[], 4).unwrap(),
+            b"abc\n"
+        );
+        assert!(read_confined_file(&canonical_root, &canonical, &[], 3).is_none());
+
+        // El archivo crece tras abrirse: la lectura acotada lo detecta.
+        let opened = open_confined_file(&canonical_root, &canonical, &[], 64 * 1024)
+            .expect("la apertura confinada inicial debe funcionar");
+        let mut grown = fs::OpenOptions::new().append(true).open(&target).unwrap();
+        grown.write_all(&[b'x'; 4096]).unwrap();
+        drop(grown);
+        assert!(read_confined_from_open_file(opened, 8).is_none());
+    }
+
+    #[test]
+    fn confined_open_rejects_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        let canonical_root = proj.canonicalize().unwrap();
+        let dir_canonical = proj.join("src").canonicalize().unwrap();
+
+        assert!(open_confined_file(&canonical_root, &dir_canonical, &[], 1024).is_none());
+        assert!(read_confined_file(&canonical_root, &dir_canonical, &[], 1024).is_none());
+        // La raíz misma tampoco es un archivo legible confinado.
+        assert!(open_confined_file(&canonical_root, &canonical_root, &[], 1024).is_none());
+    }
+
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    #[test]
+    fn confined_open_rejects_final_symlink_but_canonical_internal_link_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let real = proj.join("src/real.rs");
+        write(&real, "contenido real\n");
+        std::os::unix::fs::symlink(&real, proj.join("src/link.rs")).unwrap();
+        let canonical_root = proj.canonicalize().unwrap();
+
+        // Un alias como componente final no se sigue al abrir confinado.
+        assert!(
+            open_confined_file(&canonical_root, &proj.join("src/link.rs"), &[], 1024).is_none()
+        );
+
+        // La ruta explícita canoniza antes: un alias interno válido sigue
+        // leyéndose como hasta ahora.
+        let files = read_project_files_impl(&proj, &["src/link.rs".to_string()]).unwrap();
+        assert_eq!(
+            files.get("src/link.rs").map(String::as_str),
+            Some("contenido real\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_read_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        let fifo = proj.join("fifo.txt");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let canonical_root = proj.canonicalize().unwrap();
+        let fifo_canonical = fifo.canonicalize().unwrap();
+
+        assert!(read_confined_file(&canonical_root, &fifo_canonical, &[], 1024).is_none());
+
+        let files = read_project_files_impl(&proj, &["fifo.txt".to_string()]).unwrap();
+        assert!(files.is_empty(), "{files:?}");
     }
 }

@@ -37,8 +37,8 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libappindicator3-dev librsvg
 npm install
 npm run tauri dev    # desarrollo
 npm run tauri build  # compilar binario/instalador
-npm test             # 122 tests Vitest
-cd src-tauri && cargo test  # 29 tests Rust
+npm test             # 174 tests Vitest
+cd src-tauri && cargo test  # 78 tests Rust
 ```
 
 ## CLI, MCP y Skill para agentes

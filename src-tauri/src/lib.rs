@@ -178,30 +178,55 @@ fn list_projects(
     state: State<'_, DbState>,
     root_dir: String,
 ) -> Result<Vec<ProjectSummary>, String> {
+    let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
     let conn = lock_conn(&state)?;
-    scanner::list_projects_in_root(Path::new(&root_dir), &conn)
+    scanner::list_projects_in_root_with_exclusions(
+        Path::new(&root_dir),
+        &conn,
+        &managed_dirs,
+    )
 }
 
 #[tauri::command]
-fn scan_project(project_path: String) -> Result<ProjectScan, String> {
-    scanner::compute_tree_hash_and_scan(Path::new(&project_path))
+fn scan_project(
+    state: State<'_, DbState>,
+    project_path: String,
+) -> Result<ProjectScan, String> {
+    let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
+    scanner::compute_tree_hash_and_scan_with_exclusions(
+        Path::new(&project_path),
+        &managed_dirs,
+    )
 }
 
 #[tauri::command]
 fn read_project_files(
+    state: State<'_, DbState>,
     project_path: String,
     relative_paths: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
-    files::read_project_files_impl(Path::new(&project_path), &relative_paths)
+    let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
+    files::read_project_files_impl_with_exclusions(
+        Path::new(&project_path),
+        &relative_paths,
+        &managed_dirs,
+    )
 }
 
 #[tauri::command]
 fn search_project_code(
+    state: State<'_, DbState>,
     project_path: String,
     query: String,
     max_results: Option<usize>,
 ) -> Result<Vec<CodeSearchHit>, String> {
-    scanner::search_project_code(Path::new(&project_path), &query, max_results.unwrap_or(20))
+    let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
+    scanner::search_project_code_with_exclusions(
+        Path::new(&project_path),
+        &query,
+        max_results.unwrap_or(20),
+        &managed_dirs,
+    )
 }
 
 #[tauri::command]
@@ -211,11 +236,18 @@ fn open_in_editor(
     relative_path: String,
     line: Option<u32>,
 ) -> Result<(), String> {
+    let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
     let editor_cmd = {
         let conn = lock_conn(&state)?;
         cache::get_config(&conn, &state.secret_path)?.editor_cmd
     };
-    files::open_in_editor_impl(Path::new(&project_path), &relative_path, line, &editor_cmd)
+    files::open_in_editor_impl_with_exclusions(
+        Path::new(&project_path),
+        &relative_path,
+        line,
+        &editor_cmd,
+        &managed_dirs,
+    )
 }
 
 #[tauri::command]

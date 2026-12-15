@@ -140,6 +140,16 @@ fn readme_priority(rel: &str) -> Option<usize> {
 }
 
 pub fn compute_tree_hash_and_scan(project_path: &Path) -> Result<ProjectScan, String> {
+    compute_tree_hash_and_scan_with_exclusions(
+        project_path,
+        &crate::cache::effective_managed_data_dirs(),
+    )
+}
+
+pub fn compute_tree_hash_and_scan_with_exclusions(
+    project_path: &Path,
+    managed_dirs: &[PathBuf],
+) -> Result<ProjectScan, String> {
     if !project_path.is_dir() {
         return Err(format!("no es un directorio: {}", project_path.display()));
     }
@@ -148,6 +158,7 @@ pub fn compute_tree_hash_and_scan(project_path: &Path) -> Result<ProjectScan, St
         .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
 
     let root_for_filter = project_path.to_path_buf();
+    let managed_for_filter: Vec<PathBuf> = managed_dirs.to_vec();
     let mut binding = WalkBuilder::new(project_path);
     let builder = binding
         .hidden(false)
@@ -165,6 +176,12 @@ pub fn compute_tree_hash_and_scan(project_path: &Path) -> Result<ProjectScan, St
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if !is_dir {
                 return true;
+            }
+            if crate::cache::path_is_in_managed_dirs(
+                &crate::cache::resolve_effective_path(entry.path()),
+                &managed_for_filter,
+            ) {
+                return false;
             }
             match to_posix_rel(&root_for_filter, entry.path()) {
                 Some(rel) => !is_ignored_segment(&rel),
@@ -204,6 +221,9 @@ pub fn compute_tree_hash_and_scan(project_path: &Path) -> Result<ProjectScan, St
             Err(_) => continue,
         };
         if canonical == canonical_root || !canonical.starts_with(&canonical_root) {
+            continue;
+        }
+        if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
             continue;
         }
         if is_gitignore_file(&rel) {
@@ -326,12 +346,29 @@ pub fn list_projects_in_root(
     root_dir: &Path,
     conn: &Connection,
 ) -> Result<Vec<ProjectSummary>, String> {
+    list_projects_in_root_with_exclusions(
+        root_dir,
+        conn,
+        &crate::cache::effective_managed_data_dirs(),
+    )
+}
+
+pub fn list_projects_in_root_with_exclusions(
+    root_dir: &Path,
+    conn: &Connection,
+    managed_dirs: &[PathBuf],
+) -> Result<Vec<ProjectSummary>, String> {
     if !root_dir.is_dir() {
         return Err(format!("no es un directorio: {}", root_dir.display()));
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     if is_single_project_dir(root_dir) {
-        dirs.push(root_dir.to_path_buf());
+        if !crate::cache::path_is_in_managed_dirs(
+            &crate::cache::resolve_effective_path(root_dir),
+            managed_dirs,
+        ) {
+            dirs.push(root_dir.to_path_buf());
+        }
     } else {
         let read_dir = std::fs::read_dir(root_dir)
             .map_err(|e| format!("no se pudo leer {}: {e}", root_dir.display()))?;
@@ -347,7 +384,12 @@ pub fn list_projects_in_root(
                 .file_type()
                 .map(|t| t.is_dir())
                 .unwrap_or_else(|_| path.is_dir());
-            if is_dir {
+            if is_dir
+                && !crate::cache::path_is_in_managed_dirs(
+                    &crate::cache::resolve_effective_path(&path),
+                    managed_dirs,
+                )
+            {
                 dirs.push(path);
             }
         }
@@ -365,7 +407,7 @@ pub fn list_projects_in_root(
         let (cache_status, updated_at) = match cached {
             None => (CacheStatus::None, None),
             Some(cached) => {
-                let current = compute_tree_hash_and_scan(&path)?;
+                let current = compute_tree_hash_and_scan_with_exclusions(&path, managed_dirs)?;
                 let status = if current.tree_hash == cached.tree_hash {
                     CacheStatus::Fresh
                 } else {
@@ -485,6 +527,20 @@ pub fn search_project_code(
     query: &str,
     max_results: usize,
 ) -> Result<Vec<CodeSearchHit>, String> {
+    search_project_code_with_exclusions(
+        project_path,
+        query,
+        max_results,
+        &crate::cache::effective_managed_data_dirs(),
+    )
+}
+
+pub fn search_project_code_with_exclusions(
+    project_path: &Path,
+    query: &str,
+    max_results: usize,
+    managed_dirs: &[PathBuf],
+) -> Result<Vec<CodeSearchHit>, String> {
     if !project_path.is_dir() {
         return Err(format!("no es un directorio: {}", project_path.display()));
     }
@@ -498,6 +554,7 @@ pub fn search_project_code(
         .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
 
     let root_for_filter = project_path.to_path_buf();
+    let managed_for_filter: Vec<PathBuf> = managed_dirs.to_vec();
     let mut binding = WalkBuilder::new(project_path);
     let builder = binding
         .hidden(false)
@@ -515,6 +572,12 @@ pub fn search_project_code(
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if !is_dir {
                 return true;
+            }
+            if crate::cache::path_is_in_managed_dirs(
+                &crate::cache::resolve_effective_path(entry.path()),
+                &managed_for_filter,
+            ) {
+                return false;
             }
             match to_posix_rel(&root_for_filter, entry.path()) {
                 Some(rel) => !is_ignored_segment(&rel),
@@ -557,6 +620,11 @@ pub fn search_project_code(
                 if is_sensitive_path(&target_rel) {
                     continue;
                 }
+            }
+        }
+        if let Ok(canonical) = entry.path().canonicalize() {
+            if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
+                continue;
             }
         }
         let Ok(meta) = std::fs::metadata(entry.path()) else {
@@ -842,5 +910,197 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].line, 5);
         assert!(hits[0].text.contains("despues"));
+    }
+
+    fn synthetic_store(proj: &Path) -> PathBuf {
+        proj.join("app-data/diagram-projects")
+    }
+
+    #[test]
+    fn scan_excludes_managed_dir_inside_broader_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let store = synthetic_store(&proj);
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        write(&store.join(".mistral_key"), "SYNTHETIC-STORE-MARKER\n");
+        write(&store.join(".openrouter_key"), "SYNTHETIC-STORE-MARKER\n");
+        write(&store.join("cache.db"), "SYNTHETIC-STORE-MARKER\n");
+
+        let managed =
+            crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
+        let scan = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
+        let found = paths(&scan);
+        assert_eq!(found, HashSet::from(["src/main.rs".to_string()]), "{found:?}");
+
+        // Cambiar solo el almacén no altera el hash; cambiar el proyecto sí.
+        let before = scan.tree_hash.clone();
+        write(&store.join(".mistral_key"), "SYNTHETIC-STORE-MARKER-2\n");
+        let after_store = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
+        assert_eq!(after_store.tree_hash, before);
+        write(&proj.join("src/main.rs"), "fn main() { println!(\"x\"); }\n");
+        let after_src = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
+        assert_ne!(after_src.tree_hash, before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_excludes_symlink_resolving_into_managed_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let store = synthetic_store(&proj);
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        write(&store.join(".mistral_key"), "SYNTHETIC-STORE-MARKER\n");
+        std::os::unix::fs::symlink(
+            store.join(".mistral_key"),
+            proj.join("src/alias.rs"),
+        )
+        .unwrap();
+
+        let managed =
+            crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
+        let scan = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
+        let found = paths(&scan);
+        assert!(!found.contains("src/alias.rs"), "{found:?}");
+        assert!(found.contains("src/main.rs"), "{found:?}");
+    }
+
+    #[test]
+    fn scan_with_unrelated_managed_dir_preserves_project_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        write(&proj.join("README.md"), "# Demo\n");
+
+        let elsewhere = dir.path().join("otro/diagram-projects/.mistral_key");
+        let managed = crate::cache::effective_managed_data_dirs_for_secret(&elsewhere);
+        let with_exclusion = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
+        let without = compute_tree_hash_and_scan_with_exclusions(&proj, &[]).unwrap();
+        assert_eq!(paths(&with_exclusion), paths(&without));
+        assert_eq!(with_exclusion.tree_hash, without.tree_hash);
+    }
+
+    #[test]
+    fn search_excludes_managed_dir_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let store = synthetic_store(&proj);
+        write(&proj.join("src/auth.ts"), "ManagedNeedleSynthetic\n");
+        write(&store.join("notas.txt"), "ManagedNeedleSynthetic\n");
+
+        let managed =
+            crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
+        let hits = search_project_code_with_exclusions(&proj, "ManagedNeedleSynthetic", 10, &managed)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "src/auth.ts");
+        assert!(
+            !hits.iter().any(|h| h.path.contains("app-data")),
+            "{hits:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_excludes_symlink_resolving_into_managed_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let store = synthetic_store(&proj);
+        write(&proj.join("src/auth.ts"), "ManagedNeedleSynthetic\n");
+        write(&store.join("notas.txt"), "ManagedNeedleSynthetic\n");
+        std::os::unix::fs::symlink(store.join("notas.txt"), proj.join("src/alias.ts")).unwrap();
+
+        let managed =
+            crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
+        let hits = search_project_code_with_exclusions(&proj, "ManagedNeedleSynthetic", 10, &managed)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "src/auth.ts");
+    }
+
+    #[test]
+    fn list_projects_with_exclusions_skips_managed_child_of_broader_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        write(&root.join("proj-a/src/main.rs"), "fn main() {}\n");
+        write(&root.join("proj-b/src/lib.rs"), "pub fn x() {}\n");
+        let store = root.join("diagram-projects");
+        write(&store.join("cache.db"), "SYNTHETIC-STORE-MARKER\n");
+
+        let conn = init_db(Path::new(":memory:")).unwrap();
+        let managed =
+            crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
+        let summaries = list_projects_in_root_with_exclusions(&root, &conn, &managed).unwrap();
+        let names: Vec<&str> = summaries.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["proj-a", "proj-b"], "{summaries:?}");
+    }
+
+    #[test]
+    fn provider_config_survives_and_store_excluded_from_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let store = synthetic_store(&proj);
+        let secret_path = store.join(".mistral_key");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+
+        let conn = init_db(&store.join("cache.db")).unwrap();
+        let custom = crate::models::AppConfig {
+            provider: "openrouter".to_string(),
+            mistral_api_key: Some("synthetic-provider-key-4242".to_string()),
+            ..crate::models::AppConfig::default()
+        };
+        let saved = crate::cache::set_config(&conn, &secret_path, &custom).unwrap();
+        assert_eq!(saved.provider, "openrouter");
+        assert!(saved.has_api_key);
+        assert_eq!(saved.api_key_last4.as_deref(), Some("4242"));
+        assert_eq!(
+            crate::cache::read_api_key(&crate::cache::secret_path_for_provider(
+                &secret_path,
+                "openrouter"
+            ))
+            .unwrap()
+            .as_deref(),
+            Some("synthetic-provider-key-4242")
+        );
+        assert_eq!(crate::cache::read_api_key(&secret_path).unwrap(), None);
+
+        let managed = crate::cache::effective_managed_data_dirs_for_secret(&secret_path);
+        let scan = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
+        let found = paths(&scan);
+        assert_eq!(found, HashSet::from(["src/main.rs".to_string()]), "{found:?}");
+    }
+
+    #[test]
+    fn list_projects_skips_when_root_itself_is_managed_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("diagram-projects");
+        write(&store.join("package.json"), r#"{"name":"synthetic"}"#);
+        write(&store.join("cache.db"), "SYNTHETIC-STORE-MARKER\n");
+
+        let conn = init_db(Path::new(":memory:")).unwrap();
+        let managed =
+            crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
+        let summaries = list_projects_in_root_with_exclusions(&store, &conn, &managed).unwrap();
+        assert!(summaries.is_empty(), "{summaries:?}");
+    }
+
+    #[test]
+    fn scan_excludes_readme_inside_managed_dir_and_keeps_project_readme() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        let store = synthetic_store(&proj);
+        write(&proj.join("README.md"), "# Project Readme\n");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        write(&store.join("README.md"), "# SYNTHETIC-STORE-README\n");
+
+        let managed =
+            crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
+        let scan = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
+        let found = paths(&scan);
+        assert!(found.contains("README.md"), "{found:?}");
+        assert!(
+            !found.iter().any(|p| p.contains("diagram-projects")),
+            "{found:?}"
+        );
+        assert_eq!(scan.readme.as_deref(), Some("# Project Readme\n"));
     }
 }

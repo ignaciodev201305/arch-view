@@ -50,6 +50,62 @@ describe('harness tools', () => {
     expect(readRes.output).not.toContain(fakeToken);
   });
 
+  it('read_file excluye fragmentos de un bloque PEM cuando el rango empieza dentro', async () => {
+    const content = [
+      'export function boot() {',
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'SYNTHETICBODYLINE-uno',
+      'SYNTHETICBODYLINE-dos',
+      '-----END RSA PRIVATE KEY-----',
+      '}',
+    ].join('\n');
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn(),
+      readFile: vi.fn().mockResolvedValue(content),
+    };
+    const ctx = makeContext();
+
+    const insideRes = await executeHarnessTool(
+      'read_file',
+      { path: 'src/auth.ts', start_line: 3, end_line: 5 },
+      ctx,
+      executors
+    );
+    expect(insideRes.trace.ok).toBe(true);
+    expect(insideRes.output).not.toContain('SYNTHETICBODYLINE');
+    expect(insideRes.output).not.toContain('BEGIN RSA PRIVATE KEY');
+    const inside = JSON.parse(insideRes.output);
+    expect(inside.start_line).toBe(3);
+    expect(inside.content.split('\n')[0]).toMatch(/^3: /);
+
+    const fullRes = await executeHarnessTool(
+      'read_file',
+      { path: 'src/auth.ts', start_line: 1, end_line: 6 },
+      ctx,
+      executors
+    );
+    const full = JSON.parse(fullRes.output);
+    expect(fullRes.output).not.toContain('SYNTHETICBODYLINE');
+    expect(full.content).toContain('2: [REDACTED_SECRET]');
+    expect(full.content).toContain('6: }');
+    expect(fullRes.redactedCount).toBeGreaterThan(0);
+  });
+
+  it('search_code conserva el marcador y la línea de fragmentos ya redactados en origen', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([
+        { path: 'src/auth.ts', line: 3, text: '[REDACTED_SECRET]' },
+      ]),
+      readFile: vi.fn(),
+    };
+    const res = await executeHarnessTool('search_code', { query: 'SYNTHETICBODYLINE' }, makeContext(), executors);
+    expect(res.trace.ok).toBe(true);
+    expect(res.redactedCount).toBeGreaterThan(0);
+    const parsed = JSON.parse(res.output);
+    expect(parsed.hits[0].line).toBe(3);
+    expect(parsed.hits[0].text).toBe('[REDACTED_SECRET]');
+  });
+
   it('rechaza read_file para rutas fuera de knownPaths', async () => {
     const executors: HarnessToolExecutors = {
       searchCode: vi.fn(),

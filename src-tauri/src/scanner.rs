@@ -387,6 +387,98 @@ pub fn list_projects_in_root(
 const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const SEARCH_MAX_LINE_CHARS: usize = 240;
 
+/// Indica si la línea contiene un marcador `-----BEGIN ... PRIVATE KEY-----`
+/// (o `END`), espejo del patrón multilínea que redacta el frontend. Detectarlo
+/// aquí evita que un fragmento del bloque llegue como coincidencia suelta.
+fn is_pem_private_key_marker(line: &str, kind: &str) -> bool {
+    let prefix = format!("-----{kind} ");
+    let Some(start) = line.find(&prefix) else {
+        return false;
+    };
+    let rest = &line[start + prefix.len()..];
+    let Some(end) = rest.find("-----") else {
+        return false;
+    };
+    let label = &rest[..end];
+    label.contains("PRIVATE KEY")
+        && label
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' ')
+}
+
+/// Detecta si un identificador en minúsculas corresponde a una clave de secreto
+/// equivalente al patrón `secretKeyCore` de TypeScript.
+fn is_secret_key_identifier(ident: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "api_key",
+        "api-key",
+        "apikey",
+        "secret",
+        "secret_access_key",
+        "secret-access-key",
+        "password",
+        "passwd",
+        "access_token",
+        "access-token",
+        "auth_token",
+        "auth-token",
+        "refresh_token",
+        "refresh-token",
+        "private_key",
+        "private-key",
+        "client_secret",
+        "client-secret",
+        "signing_key",
+        "signing-key",
+        "encryption_key",
+        "encryption-key",
+        "token",
+    ];
+    let lower = ident.to_ascii_lowercase();
+    SUFFIXES.iter().any(|suffix| {
+        if lower == *suffix {
+            return true;
+        }
+        lower
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('_') || prefix.ends_with('-'))
+    })
+}
+
+/// Si la línea inicia una asignación de secreto entrecomillada (`key = "..."` o
+/// `"key": '...'`) cuyo valor continúa en la línea siguiente (sin cierre en esta
+/// línea), devuelve la comilla de apertura para rastrear las líneas continuadas.
+fn opens_multiline_quoted_secret(line: &str) -> Option<char> {
+    let bytes = line.as_bytes();
+    for (sep_idx, &b) in bytes.iter().enumerate() {
+        if b != b':' && b != b'=' {
+            continue;
+        }
+        let left = line[..sep_idx].trim_end();
+        let unquoted = left
+            .strip_suffix('"')
+            .or_else(|| left.strip_suffix('\''))
+            .unwrap_or(left);
+        let key_start = unquoted
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let key = &unquoted[key_start..];
+        if key.is_empty() || !is_secret_key_identifier(key) {
+            continue;
+        }
+        let right = line[sep_idx + 1..].trim_start();
+        let mut chars = right.chars();
+        let Some(quote) = chars.next().filter(|&c| c == '"' || c == '\'') else {
+            continue;
+        };
+        if !chars.any(|c| c == quote) {
+            return Some(quote);
+        }
+    }
+    None
+}
+
 /// Busca texto (case-insensitive) en archivos de texto del proyecto respetando .gitignore y rutas sensibles.
 pub fn search_project_code(
     project_path: &Path,
@@ -482,10 +574,36 @@ pub fn search_project_code(
         let Ok(content) = String::from_utf8(bytes) else {
             continue;
         };
+        let mut in_private_key_block = false;
+        let mut open_secret_quote: Option<char> = None;
         for (idx, line) in content.lines().enumerate() {
+            let begins_block = is_pem_private_key_marker(line, "BEGIN");
+            let opens_quoted = if open_secret_quote.is_none() {
+                opens_multiline_quoted_secret(line)
+            } else {
+                None
+            };
+            let sensitive_line =
+                in_private_key_block || begins_block || open_secret_quote.is_some() || opens_quoted.is_some();
+            if begins_block {
+                in_private_key_block = true;
+            }
+            if is_pem_private_key_marker(line, "END") {
+                in_private_key_block = false;
+            }
+            if let Some(q) = open_secret_quote {
+                if line.contains(q) {
+                    open_secret_quote = None;
+                }
+            } else if let Some(q) = opens_quoted {
+                open_secret_quote = Some(q);
+            }
             if line.to_lowercase().contains(&needle) {
-                let trimmed = line.trim();
-                let snippet: String = trimmed.chars().take(SEARCH_MAX_LINE_CHARS).collect();
+                let snippet: String = if sensitive_line {
+                    "[REDACTED_SECRET]".to_string()
+                } else {
+                    line.trim().chars().take(SEARCH_MAX_LINE_CHARS).collect()
+                };
                 hits.push(CodeSearchHit {
                     path: rel.clone(),
                     line: idx + 1,
@@ -658,5 +776,71 @@ mod tests {
         assert_eq!(hits[0].path, "src/auth.ts");
         assert_eq!(hits[0].line, 1);
         assert!(hits[0].text.contains("loginUser"));
+    }
+
+    #[test]
+    fn search_redacts_private_key_block_fragments() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(
+            &proj.join("src/key.ts"),
+            "export const antes = 1;\n\
+             -----BEGIN RSA PRIVATE KEY-----\n\
+             SYNTHETICBODYLINE\n\
+             -----END RSA PRIVATE KEY-----\n\
+             export const despues = 2;\n",
+        );
+        write(
+            &proj.join("src/open.ts"),
+            "-----BEGIN PRIVATE KEY-----\nSYNTHETICOPENLINE\n",
+        );
+
+        let hits = search_project_code(&proj, "SYNTHETICBODYLINE", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 3);
+        assert_eq!(hits[0].text, "[REDACTED_SECRET]");
+
+        let hits = search_project_code(&proj, "BEGIN RSA", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 2);
+        assert_eq!(hits[0].text, "[REDACTED_SECRET]");
+
+        let hits = search_project_code(&proj, "despues", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 5);
+        assert!(hits[0].text.contains("despues"));
+
+        let hits = search_project_code(&proj, "SYNTHETICOPENLINE", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].text, "[REDACTED_SECRET]");
+    }
+
+    #[test]
+    fn search_redacts_multiline_quoted_secret_assignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(
+            &proj.join("src/config.ts"),
+            "export const antes = 1;\n\
+             const api_key = \"primera-parte\n\
+             SYNTHETIC_CONTINUATION_LINE\n\
+             cierre-parte\";\n\
+             export const despues = 2;\n",
+        );
+
+        let hits = search_project_code(&proj, "SYNTHETIC_CONTINUATION_LINE", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 3);
+        assert_eq!(hits[0].text, "[REDACTED_SECRET]");
+
+        let hits = search_project_code(&proj, "primera-parte", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 2);
+        assert_eq!(hits[0].text, "[REDACTED_SECRET]");
+
+        let hits = search_project_code(&proj, "despues", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 5);
+        assert!(hits[0].text.contains("despues"));
     }
 }

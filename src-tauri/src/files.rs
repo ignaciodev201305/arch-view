@@ -408,19 +408,423 @@ fn spawn_editor(program: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_fallback(canonical: &Path) -> Result<(), String> {
-    let path_str = canonical.to_string_lossy().into_owned();
-    #[cfg(target_os = "macos")]
-    {
-        spawn_editor("open", &[&path_str])
+// Adaptación de rutas canónicas de Windows para ShellExecuteW.
+//
+// `Path::canonicalize` devuelve en Windows rutas verbatim (`\\?\C:\...`
+// o `\\?\UNC\servidor\recurso\...`), que desactivan el análisis de rutas
+// Win32. ShellExecuteW no garantiza soporte para esa forma, así que antes
+// de llamarlo se convierte a la forma DOS (`C:\...`) o UNC
+// (`\\servidor\recurso\...`) equivalente. Solo se aceptan conversiones sin
+// cambio de objeto; las formas ambiguas o no soportadas se rechazan con
+// error: espacio de nombres de dispositivo `\\.\`, namespace NT `\??\`,
+// rutas relativas o sin unidad absoluta, componentes `.`/`..`, puntos o
+// espacios finales (la forma DOS los descartaría), nombres de dispositivo
+// DOS reservados, `:` de unidad o de flujo alternativo dentro de un
+// componente, separadores `/` y rutas cuya forma DOS/UNC supera MAX_PATH.
+// La función opera sobre unidades UTF-16 para probarla con datos
+// sintéticos en cualquier plataforma.
+#[cfg(any(target_os = "windows", test))]
+const SHELL_MAX_PATH_UNITS: usize = 260;
+#[cfg(any(target_os = "windows", test))]
+const SHELL_BACKSLASH: u16 = 0x5C;
+#[cfg(any(target_os = "windows", test))]
+const SHELL_SLASH: u16 = 0x2F;
+#[cfg(any(target_os = "windows", test))]
+const SHELL_QUESTION: u16 = 0x3F;
+#[cfg(any(target_os = "windows", test))]
+const SHELL_DOT: u16 = 0x2E;
+#[cfg(any(target_os = "windows", test))]
+const SHELL_COLON: u16 = 0x3A;
+#[cfg(any(target_os = "windows", test))]
+const SHELL_SPACE: u16 = 0x20;
+
+#[cfg(any(target_os = "windows", test))]
+fn is_ascii_letter_unit(unit: u16) -> bool {
+    (0x41..=0x5A).contains(&unit) || (0x61..=0x7A).contains(&unit)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn shell_component_error(component: &[u16]) -> Option<&'static str> {
+    if component.is_empty() {
+        return Some("componente vacío");
     }
+    if (component.len() == 1 && component[0] == SHELL_DOT)
+        || (component.len() == 2 && component[0] == SHELL_DOT && component[1] == SHELL_DOT)
+    {
+        return Some("componente '.' o '..' (la forma DOS lo normalizaría)");
+    }
+    match component[component.len() - 1] {
+        SHELL_DOT | SHELL_SPACE => {
+            return Some("punto o espacio final (la forma DOS lo descartaría)");
+        }
+        _ => {}
+    }
+    if component.contains(&SHELL_COLON) {
+        return Some("':' de unidad o de flujo alternativo dentro de un componente");
+    }
+    let base_end = component
+        .iter()
+        .position(|&u| u == SHELL_DOT)
+        .unwrap_or(component.len());
+    let base = String::from_utf16_lossy(&component[..base_end]).to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Some("nombre de dispositivo DOS reservado");
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn validate_shell_components(body: &[u16]) -> Result<(), String> {
+    if body.is_empty() {
+        return Err("ruta sin componentes tras la raíz".to_string());
+    }
+    for component in body.split(|&u| u == SHELL_BACKSLASH) {
+        if let Some(reason) = shell_component_error(component) {
+            return Err(format!(
+                "componente {}: {reason}",
+                String::from_utf16_lossy(component)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn validate_shell_unc_body(body: &[u16]) -> Result<(), String> {
+    let components: Vec<&[u16]> = body.split(|&u| u == SHELL_BACKSLASH).collect();
+    if components.len() < 2 {
+        return Err("UNC incompleta: falta el servidor o el recurso".to_string());
+    }
+    for component in components {
+        if let Some(reason) = shell_component_error(component) {
+            return Err(format!(
+                "componente {}: {reason}",
+                String::from_utf16_lossy(component)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn adapt_path_for_shell(input: &[u16]) -> Result<Vec<u16>, String> {
+    if input.is_empty() {
+        return Err("ruta vacía".to_string());
+    }
+    if input.contains(&0) {
+        return Err("la ruta contiene un carácter nulo".to_string());
+    }
+    if input.contains(&SHELL_SLASH) {
+        return Err("separadores '/' no soportados; la ruta canónica usa '\\'".to_string());
+    }
+
+    let bs = SHELL_BACKSLASH;
+    let is_drive_absolute = |units: &[u16]| {
+        units.len() >= 3
+            && is_ascii_letter_unit(units[0])
+            && units[1] == SHELL_COLON
+            && units[2] == bs
+    };
+
+    let adapted: Vec<u16> = if input.starts_with(&[bs, bs, SHELL_QUESTION, bs]) {
+        let rest = &input[4..];
+        if rest.starts_with(&[0x55, 0x4E, 0x43, bs]) {
+            // \\?\UNC\<servidor>\<recurso>\... -> \\<servidor>\<recurso>\...
+            let unc_body = &rest[4..];
+            validate_shell_unc_body(unc_body)?;
+            let mut converted = vec![bs, bs];
+            converted.extend_from_slice(unc_body);
+            converted
+        } else if is_drive_absolute(rest) {
+            // \\?\C:\... -> C:\...
+            validate_shell_components(&rest[3..])?;
+            rest.to_vec()
+        } else {
+            return Err(
+                "prefijo verbatim no soportado; se esperaba \\\\?\\<unidad>:\\ o \\\\?\\UNC\\"
+                    .to_string(),
+            );
+        }
+    } else if input.starts_with(&[bs, bs, SHELL_DOT, bs]) {
+        return Err(
+            "espacio de nombres de dispositivo \\\\.\\ no soportado por ShellExecuteW".to_string(),
+        );
+    } else if input.starts_with(&[bs, bs]) {
+        // UNC estándar: se conserva tal cual tras validarla.
+        validate_shell_unc_body(&input[2..])?;
+        input.to_vec()
+    } else if is_drive_absolute(input) {
+        // DOS absoluta: se conserva tal cual tras validarla.
+        validate_shell_components(&input[3..])?;
+        input.to_vec()
+    } else {
+        return Err(
+            "forma no soportada; se esperaba unidad DOS absoluta (C:\\...) o UNC \
+             (\\\\servidor\\recurso\\...)"
+                .to_string(),
+        );
+    };
+
+    if adapted.len() + 1 > SHELL_MAX_PATH_UNITS {
+        return Err(format!(
+            "la forma DOS/UNC ocuparía {} unidades UTF-16 y supera MAX_PATH \
+             ({SHELL_MAX_PATH_UNITS} incluido el terminador)",
+            adapted.len() + 1
+        ));
+    }
+    Ok(adapted)
+}
+
+// Resultado de CoInitializeEx para ShellExecuteW. Según la documentación
+// de Microsoft, S_OK y S_FALSE son éxito (S_FALSE: COM ya estaba
+// inicializado en este hilo) y todo éxito debe balancearse con una llamada
+// a CoUninitialize. RPC_E_CHANGED_MODE significa que el hilo ya tenía COM
+// inicializado con un modelo de apartamento incompatible: esa llamada
+// falló, no adquirió obligación de balanceo y no se debe desinicializar
+// el COM ajeno.
+#[cfg(any(target_os = "windows", test))]
+const S_OK: i32 = 0;
+#[cfg(any(target_os = "windows", test))]
+const S_FALSE: i32 = 1;
+#[cfg(any(target_os = "windows", test))]
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ComInitOutcome {
+    Owned,
+    ForeignIncompatible,
+    Failed(i32),
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_co_initialize(hr: i32) -> ComInitOutcome {
+    match hr {
+        S_OK | S_FALSE => ComInitOutcome::Owned,
+        RPC_E_CHANGED_MODE => ComInitOutcome::ForeignIncompatible,
+        other => ComInitOutcome::Failed(other),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn shell_execute_error(code: isize) -> &'static str {
+    // Códigos SE_ERR_* documentados para el valor de retorno de ShellExecuteW.
+    match code {
+        0 => "memoria/recursos del sistema operativo insuficientes",
+        2 => "archivo no encontrado",
+        3 => "ruta no encontrada",
+        5 => "acceso denegado",
+        8 => "memoria insuficiente",
+        11 => "formato no válido",
+        26 => "violación al compartir el archivo",
+        27 => "asociación de archivo incompleta o no válida",
+        28 => "tiempo de espera agotado en el intercambio dinámico de datos",
+        29 => "fallo en el intercambio dinámico de datos",
+        30 => "intercambio dinámico de datos ocupado",
+        31 => "sin asociación para el tipo de archivo",
+        32 => "biblioteca de intercambio dinámico de datos no encontrada",
+        _ => "código de error desconocido",
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn check_shell_execute_result(code: isize, canonical: &Path) -> Result<(), String> {
+    // Contrato de ShellExecuteW: > 32 es éxito; <= 32 es un código de error.
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "ShellExecuteW no pudo abrir {}: {} ({code})",
+            canonical.display(),
+            shell_execute_error(code)
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn verify_shell_path_equivalence(canonical: &Path, adapted: &[u16]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let adapted_os = std::ffi::OsString::from_wide(adapted);
+    let round_trip = Path::new(&adapted_os).canonicalize().map_err(|e| {
+        format!(
+            "la ruta adaptada para ShellExecuteW no se pudo verificar contra {}: {e}",
+            canonical.display()
+        )
+    })?;
+    if round_trip != canonical {
+        return Err(format!(
+            "la ruta adaptada para ShellExecuteW no equivale a {} (resolvió a {})",
+            canonical.display(),
+            round_trip.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn open_document_windows(canonical: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> *mut c_void;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    // ShellExecuteW puede delegar en extensiones del shell activadas por
+    // COM; algunas exigen STA. La documentación recomienda inicializar
+    // siempre COM con esta combinación antes de llamar.
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    // La ruta canónica llega en forma verbatim, no garantizada por
+    // ShellExecuteW: se adapta a DOS/UNC equivalente y se verifica por
+    // round-trip antes de abrir. La ruta validada llega como dato
+    // (lpFile), sin intérprete ni línea de comandos; para documentos,
+    // lpParameters/lpDirectory deben ser NULL.
+    let wide: Vec<u16> = canonical.as_os_str().encode_wide().collect();
+    let mut file_wide = adapt_path_for_shell(&wide).map_err(|e| {
+        format!(
+            "no se puede adaptar {} a la forma DOS/UNC de ShellExecuteW: {e}",
+            canonical.display()
+        )
+    })?;
+    verify_shell_path_equivalence(canonical, &file_wide)?;
+    file_wide.push(0);
+    let operation_wide: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+
+    let hr = unsafe {
+        CoInitializeEx(
+            ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let owned = match classify_co_initialize(hr) {
+        ComInitOutcome::Owned => true,
+        // COM ya inicializado por otro dueño con un modelo incompatible:
+        // esta llamada falló y no balancea nada. ShellExecuteW corre bajo
+        // el apartamento ajeno y nunca se desinicializa COM ajeno. Una
+        // extensión que exija STA en un hilo MTA aun así puede fallar y
+        // ese error se reporta vía el resultado de ShellExecuteW.
+        ComInitOutcome::ForeignIncompatible => false,
+        ComInitOutcome::Failed(code) => {
+            return Err(format!(
+                "CoInitializeEx falló antes de ShellExecuteW para {} (HRESULT 0x{:08X})",
+                canonical.display(),
+                code as u32
+            ));
+        }
+    };
+
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            operation_wide.as_ptr(),
+            file_wide.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let checked = check_shell_execute_result(result as isize, canonical);
+
+    if owned {
+        // Balancea exactamente este CoInitializeEx (S_OK o S_FALSE).
+        unsafe { CoUninitialize() };
+    }
+    checked
+}
+
+fn spawn_fallback(canonical: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        spawn_editor("cmd", &["/C", "start", "", &path_str])
+        open_document_windows(canonical)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path_str = canonical.to_string_lossy().into_owned();
+        spawn_editor("open", &[&path_str])
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let path_str = canonical.to_string_lossy().into_owned();
         spawn_editor("xdg-open", &[&path_str])
+    }
+}
+
+fn open_canonical_with<F, G>(
+    canonical: &Path,
+    line: Option<u32>,
+    editor_cmd: &str,
+    launch_editor: F,
+    launch_fallback: G,
+) -> Result<(), String>
+where
+    F: FnOnce(&str, &[&str]) -> Result<(), String>,
+    G: FnOnce(&Path) -> Result<(), String>,
+{
+    let cmd = editor_cmd.trim();
+    let cmd = if cmd.is_empty() { "code" } else { cmd };
+    let base = editor_base_name(cmd);
+    let path_str = canonical.to_string_lossy().into_owned();
+
+    let primary: Result<(), String> = if base == "code" || base == "cursor" {
+        match line {
+            Some(line_no) => {
+                let goto = format!("{path_str}:{line_no}");
+                launch_editor(cmd, &["--goto", &goto])
+            }
+            None => launch_editor(cmd, &[&path_str]),
+        }
+    } else {
+        launch_editor(cmd, &[&path_str])
+    };
+
+    match primary {
+        Ok(()) => Ok(()),
+        Err(editor_err) => launch_fallback(canonical).map_err(|fallback_err| {
+            format!("{editor_err}; tampoco abrió el sistema: {fallback_err}")
+        }),
     }
 }
 
@@ -452,40 +856,16 @@ pub fn open_in_editor_impl_with_exclusions(
     if is_sensitive_path(relative_path) {
         return Err(format!("ruta sensible rechazada: {relative_path}"));
     }
-    let canonical = resolve_inside(
-        &canonical_root,
-        project_path,
-        relative_path,
-        managed_dirs,
-    )
-    .ok_or_else(|| format!("ruta fuera del proyecto o inexistente: {relative_path}"))?;
+    let canonical = resolve_inside(&canonical_root, project_path, relative_path, managed_dirs)
+        .ok_or_else(|| format!("ruta fuera del proyecto o inexistente: {relative_path}"))?;
 
-    let cmd = editor_cmd.trim();
-    let cmd = if cmd.is_empty() { "code" } else { cmd };
-    let base = editor_base_name(cmd);
-    let path_str = canonical.to_string_lossy().into_owned();
-
-    let primary: Result<(), String> = if base == "code" || base == "cursor" {
-        match line {
-            Some(line_no) => {
-                let goto = format!("{path_str}:{line_no}");
-                spawn_editor(cmd, &["--goto", &goto])
-            }
-            None => spawn_editor(cmd, &[&path_str]),
-        }
-    } else {
-        spawn_editor(cmd, &[&path_str])
-    };
-
-    match primary {
-        Ok(()) => Ok(()),
-        Err(_) => spawn_fallback(&canonical),
-    }
+    open_canonical_with(&canonical, line, editor_cmd, spawn_editor, spawn_fallback)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::fs;
 
     fn write(path: &Path, content: impl AsRef<[u8]>) {
@@ -637,6 +1017,75 @@ mod tests {
         assert_eq!(
             files.get("src/main.rs").map(String::as_str),
             Some("fn main() {}\n")
+        );
+    }
+
+    #[test]
+    fn editor_success_uses_normal_launch_and_skips_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        let canonical = proj.join("src/main.rs").canonicalize().unwrap();
+
+        let events = RefCell::new(Vec::new());
+        let result = open_canonical_with(
+            &canonical,
+            Some(7),
+            "  ",
+            |program, args| {
+                events
+                    .borrow_mut()
+                    .push(format!("editor:{program}|{}", args.join("|")));
+                Ok(())
+            },
+            |path| {
+                events
+                    .borrow_mut()
+                    .push(format!("fallback:{}", path.display()));
+                Ok(())
+            },
+        );
+
+        result.unwrap();
+        assert_eq!(
+            events.into_inner(),
+            [format!("editor:code|--goto|{}:7", canonical.display())]
+        );
+    }
+
+    #[test]
+    fn editor_failure_delegates_only_validated_path_to_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        let canonical = proj.join("src/main.rs").canonicalize().unwrap();
+
+        let events = RefCell::new(Vec::new());
+        let result = open_canonical_with(
+            &canonical,
+            None,
+            "code",
+            |program, args| {
+                events
+                    .borrow_mut()
+                    .push(format!("editor:{program}|{}", args.join("|")));
+                Err("no se pudo lanzar 'code': simulado".to_string())
+            },
+            |path| {
+                events
+                    .borrow_mut()
+                    .push(format!("fallback:{}", path.display()));
+                Ok(())
+            },
+        );
+
+        result.unwrap();
+        assert_eq!(
+            events.into_inner(),
+            [
+                format!("editor:code|{}", canonical.display()),
+                format!("fallback:{}", canonical.display()),
+            ]
         );
     }
 
@@ -849,6 +1298,174 @@ mod tests {
                     || v.contains("NodeMarkerSynthetic")
                     || v.contains("IgnoredMarkerSynthetic")),
             "{files:?}"
+        );
+    }
+
+    #[test]
+    fn editor_and_fallback_errors_are_both_reported() {
+        let result = open_canonical_with(
+            Path::new("doc.txt"),
+            None,
+            "code",
+            |_, _| Err("fallo del editor".to_string()),
+            |_| Err("sin asociación para el tipo de archivo (31)".to_string()),
+        );
+        let err = result.unwrap_err();
+        assert!(err.contains("fallo del editor"), "{err}");
+        assert!(err.contains("(31)"), "{err}");
+    }
+
+    #[test]
+    fn shell_execute_result_only_succeeds_above_32() {
+        let path = Path::new("doc.txt");
+        check_shell_execute_result(33, path).unwrap();
+        for code in [32, 31, 5, 0] {
+            let err = check_shell_execute_result(code, path).unwrap_err();
+            assert!(err.contains("doc.txt"), "{err}");
+            assert!(err.contains(&format!("({code})")), "{err}");
+        }
+        assert!(shell_execute_error(31).contains("sin asociación"));
+    }
+
+    #[test]
+    fn non_code_editor_never_receives_goto() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        let canonical = proj.join("src/main.rs").canonicalize().unwrap();
+
+        let events = RefCell::new(Vec::new());
+        let result = open_canonical_with(
+            &canonical,
+            Some(42),
+            "notepad",
+            |program, args| {
+                events
+                    .borrow_mut()
+                    .push(format!("editor:{program}|{}", args.join("|")));
+                Ok(())
+            },
+            |_| panic!("el fallback no debe correr si el editor tuvo éxito"),
+        );
+
+        result.unwrap();
+        assert_eq!(
+            events.into_inner(),
+            [format!("editor:notepad|{}", canonical.display())]
+        );
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn wide_lossy(units: &[u16]) -> String {
+        String::from_utf16_lossy(units)
+    }
+
+    #[test]
+    fn adapt_verbatim_dos_and_unc_to_shell_forms() {
+        let adapted = adapt_path_for_shell(&wide(r"\\?\C:\Users\Ana\doc.txt")).unwrap();
+        assert_eq!(wide_lossy(&adapted), r"C:\Users\Ana\doc.txt");
+
+        let adapted =
+            adapt_path_for_shell(&wide(r"\\?\UNC\servidor\recurso\carpeta\doc.txt")).unwrap();
+        assert_eq!(wide_lossy(&adapted), r"\\servidor\recurso\carpeta\doc.txt");
+    }
+
+    #[test]
+    fn adapt_preserves_plain_dos_unc_and_non_ascii() {
+        let cases: &[(&str, &str)] = &[
+            (r"C:\Users\Ana\doc.txt", r"C:\Users\Ana\doc.txt"),
+            (r"\\servidor\recurso\doc.txt", r"\\servidor\recurso\doc.txt"),
+            (
+                r"\\?\C:\usuarios\ñoño\archivo ñ.txt",
+                r"C:\usuarios\ñoño\archivo ñ.txt",
+            ),
+            (
+                r"\\?\UNC\servidor\recurso\doc.txt",
+                r"\\servidor\recurso\doc.txt",
+            ),
+        ];
+        for (input, expected) in cases {
+            let adapted = adapt_path_for_shell(&wide(input)).unwrap();
+            assert_eq!(wide_lossy(&adapted), *expected, "entrada: {input}");
+        }
+    }
+
+    #[test]
+    fn adapt_rejects_unsupported_namespaces_and_relative_forms() {
+        let cases: &[&str] = &[
+            r"\\.\C:\doc.txt",
+            r"\??\C:\doc.txt",
+            r"\\?\UNC\servidor",
+            r"\\?\UNC\\recurso\doc.txt",
+            r"\\?\C:doc.txt",
+            "C:doc.txt",
+            r"\doc.txt",
+            r"carpeta\doc.txt",
+            "C:/carpeta/doc.txt",
+            "//servidor/recurso/doc.txt",
+            r"\\servidor\",
+        ];
+        for input in cases {
+            let err = adapt_path_for_shell(&wide(input)).unwrap_err();
+            assert!(!err.is_empty(), "entrada: {input}");
+        }
+        assert!(adapt_path_for_shell(&[]).is_err());
+        let mut with_nul = wide(r"C:\doc.txt");
+        with_nul.insert(3, 0);
+        assert!(adapt_path_for_shell(&with_nul).is_err());
+    }
+
+    #[test]
+    fn adapt_rejects_ambiguous_components() {
+        let cases: &[&str] = &[
+            r"\\?\C:\a\..\b.txt",
+            r"\\?\C:\a\.\b.txt",
+            r"\\?\C:\a\archivo.txt.",
+            r"\\?\C:\a\archivo.txt ",
+            r"\\?\C:\a\CON",
+            r"\\?\C:\a\con.txt",
+            r"\\?\C:\a\LPT1",
+            r"\\?\C:\a\archivo.txt:oculto",
+            r"\\?\C:\a\\b.txt",
+            r"\\?\C:\a\b.txt\\",
+        ];
+        for input in cases {
+            assert!(
+                adapt_path_for_shell(&wide(input)).is_err(),
+                "debió rechazar: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapt_enforces_max_path_on_the_converted_form() {
+        // 259 unidades convertidas + terminador = 260: aceptada.
+        let ok259 = format!(r"\\?\C:\{}.txt", "a".repeat(252));
+        let adapted = adapt_path_for_shell(&wide(&ok259)).unwrap();
+        assert_eq!(adapted.len(), 259);
+
+        // 260 unidades convertidas + terminador = 261 > MAX_PATH: rechazada.
+        let err260 = format!(r"\\?\C:\{}.txt", "a".repeat(253));
+        let err = adapt_path_for_shell(&wide(&err260)).unwrap_err();
+        assert!(err.contains("MAX_PATH"), "{err}");
+    }
+
+    #[test]
+    fn co_initialize_outcomes_match_the_documented_contract() {
+        assert_eq!(RPC_E_CHANGED_MODE, -2_147_417_850);
+        assert_eq!(classify_co_initialize(S_OK), ComInitOutcome::Owned);
+        assert_eq!(classify_co_initialize(S_FALSE), ComInitOutcome::Owned);
+        assert_eq!(
+            classify_co_initialize(RPC_E_CHANGED_MODE),
+            ComInitOutcome::ForeignIncompatible
+        );
+        let e_fail = 0x8000_4005_u32 as i32;
+        assert_eq!(
+            classify_co_initialize(e_fail),
+            ComInitOutcome::Failed(e_fail)
         );
     }
 }

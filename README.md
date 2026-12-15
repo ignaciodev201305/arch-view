@@ -1,27 +1,31 @@
+**English | [Español](README.es.md)**
+
 # ArchView (`arch-view`)
 
-Aplicación de escritorio **local y privada** para generar diagramas de arquitectura interactivos, flujos de secuencia y mini-wikis de tus proyectos locales, sin subir código a GitHub. Construida con **Tauri 2 + React + TypeScript + Rust + Mermaid**.
+**Local and private** desktop app for generating interactive architecture diagrams, sequence flows, and mini-wikis of your local projects — without uploading code to GitHub. Built with **Tauri 2 + React + TypeScript + Rust + Mermaid**.
 
-## Características principales
+<!-- ![ArchView Demo](docs/demo.gif) -->
 
-- **Explorador de carpeta raíz**: admite tanto una carpeta contenedora con múltiples proyectos como la raíz de un único proyecto.
-- **Pipeline determinista + IA**: escaneo de código respetando `.gitignore`, `SOURCE INDEX` de imports, grafo JSON validado con Zod y compilador determinista a Mermaid (`layout: "elk"`).
-- **Proveedores de IA y buscador de modelos en vivo**: soporta **Mistral AI** y **OpenRouter** con combobox de búsqueda en tiempo real sobre los modelos disponibles de cada proveedor. Las claves se guardan localmente por proveedor en `~/.local/share/diagram-projects/.mistral_key` y `~/.local/share/diagram-projects/.openrouter_key` con permisos `0600`; nunca se almacenan en SQLite ni en el repositorio, y todas las peticiones salen por proxy Rust sin exponer la clave al WebView.
-- **Panel lateral interactivo**: resumen del proyecto, instrucciones personalizadas por proyecto, botón discreto para copiar contexto estructurado al portapapeles, vista previa de código con Shiki y apertura directa del archivo en tu editor (`code`, `cursor`, etc.).
-- **Drill-down / Mini-Wiki por subsistema**: sub-diagrama más documentación Markdown cacheada en SQLite.
-- **Modo Diagrama de Secuencia ("Trazar flujo")**: recorre paso a paso el flujo de un proceso concreto.
-- **Chat con agente local (`src/harness/`)**: pestaña **Preguntar** en el panel derecho con herramientas locales de solo lectura (`search_code`, `read_file`, `get_references`), selector rápido de proveedor/modelo (**Mistral AI** / **OpenRouter**) en el propio chat, ventana de 3 turnos con memoria compacta persistida en SQLite, citas clicables al editor y drawer **Traza** con métricas locales (herramientas, latencia, archivos leídos, secretos redactados y tokens).
-- **Auditoría previa de privacidad**: `AuditModal` con pestañas del payload exacto y redacción automática de secretos (`redactSecrets`). Caché SQLite con invalidación automática por `tree_hash`.
-- **Buscador rápido `Ctrl+K`** con zoom automático al nodo, exportación a PNG y copia del código `.mmd`.
-- **Integración con agentes de coding (`arch-view-cli`, MCP y Skill)**: binario Rust de solo lectura sobre la caché SQLite (`~/.local/share/diagram-projects/cache.db`) que expone subcomandos CLI (`projects`, `map`, `component`, `wiki`, `flows`), un servidor MCP JSON-RPC 2.0 sobre `stdio` (`arch-view-cli mcp`) y la skill lista en [`skills/arch-view/SKILL.md`](skills/arch-view/SKILL.md).
+## Key features
 
-## Requisitos
+- **Root folder explorer**: supports both a container folder with multiple projects and the root of a single project.
+- **Deterministic + AI pipeline**: code scanning that respects `.gitignore`, import `SOURCE INDEX`, Zod-validated JSON graph, and deterministic Mermaid compiler (`layout: "elk"`).
+- **AI providers and live model search**: supports **Mistral AI** and **OpenRouter** with a real-time search combobox over each provider's available models. API keys are stored locally per provider in `~/.local/share/diagram-projects/.mistral_key` and `~/.local/share/diagram-projects/.openrouter_key` with `0600` permissions; they are never stored in SQLite or in the repository, and all requests go through a Rust proxy without exposing the key to the WebView.
+- **Interactive side panel**: project summary, per-project custom instructions, a discreet button to copy structured context to the clipboard, code preview with Shiki, and direct file opening in your editor (`code`, `cursor`, etc.).
+- **Drill-down / per-subsystem Mini-Wiki**: sub-diagram plus Markdown documentation cached in SQLite.
+- **Sequence Diagram mode ("Trace flow")**: step through the flow of a specific process.
+- **Local agent chat (`src/harness/`)**: **Ask** tab in the right panel with read-only local tools (`search_code`, `read_file`, `get_references`), quick provider/model picker (**Mistral AI** / **OpenRouter**) inside the chat itself, a 3-turn window with compact memory persisted in SQLite, clickable citations to the editor, and a **Trace** drawer with local metrics (tools, latency, files read, redacted secrets, and tokens).
+- **Pre-send privacy audit**: `AuditModal` with tabs showing the exact payload and automatic secret redaction (`redactSecrets`). SQLite cache with automatic invalidation via `tree_hash`.
+- **Quick search `Ctrl+K`** with automatic zoom to the node, PNG export, and `.mmd` code copy.
+- **Coding-agent integration (`arch-view-cli`, MCP, and Skill)**: read-only Rust binary on top of the SQLite cache (`~/.local/share/diagram-projects/cache.db`) exposing CLI subcommands (`projects`, `map`, `component`, `wiki`, `flows`), a JSON-RPC 2.0 MCP server over `stdio` (`arch-view-cli mcp`), and the ready-to-use skill at [`skills/arch-view/SKILL.md`](skills/arch-view/SKILL.md).
+
+## Requirements
 
 - Node.js ≥ 20
-- Rust estable (`rustup`)
-- Librerías de sistema de Tauri 2
+- Stable Rust (`rustup`)
+- Tauri 2 system libraries
 
-Ejemplo rápido:
+Quick example:
 
 ```bash
 # Fedora
@@ -31,73 +35,73 @@ sudo dnf install webkit2gtk4.1-devel gtk3-devel libappindicator-gtk3-devel librs
 sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libappindicator3-dev librsvg2-dev
 ```
 
-## Instalación y uso
+## Installation and usage
 
 ```bash
 npm install
-npm run tauri dev    # desarrollo
-npm run tauri build  # compilar binario/instalador
-npm test             # 174 tests Vitest
-cd src-tauri && cargo test  # 78 tests Rust
+npm run tauri dev    # development
+npm run tauri build  # build binary/installer
+npm test             # 174 Vitest tests
+cd src-tauri && cargo test  # 78 Rust tests
 ```
 
-## CLI, MCP y Skill para agentes
+## CLI, MCP, and Skill for agents
 
-Compila e instala el binario auxiliar (sin dependencias GTK/WebKit):
+Build and install the helper binary (no GTK/WebKit dependencies):
 
 ```bash
 cd src-tauri && cargo build --release --bin arch-view-cli
 cp target/release/arch-view-cli ~/.local/bin/arch-view-cli
 ```
 
-Uso por CLI (acepta `ARCHVIEW_DB_PATH` para apuntar a otra `cache.db`):
+CLI usage (accepts `ARCHVIEW_DB_PATH` to point to another `cache.db`):
 
 ```bash
 arch-view-cli projects
 arch-view-cli map . [--format markdown|mermaid|json]
-arch-view-cli component <ruta_o_nombre> .
+arch-view-cli component <path_or_name> .
 arch-view-cli wiki [group_id] .
 arch-view-cli flows [flow_key] . [--format markdown|mermaid]
-arch-view-cli mcp    # servidor MCP JSON-RPC 2.0 sobre stdio
+arch-view-cli mcp    # JSON-RPC 2.0 MCP server over stdio
 ```
 
-Para que tus agentes de coding usen el CLI automáticamente, enlaza la skill incluida:
+To have your coding agents use the CLI automatically, link the included skill:
 
 ```bash
 ln -s "$(pwd)/skills/arch-view" ~/.agents/skills/arch-view
 ```
 
-## Estructura del proyecto
+## Project structure
 
 ```
 src/
-├── App.tsx                  # Componente raíz
+├── App.tsx                  # Root component
 ├── components/              # UI: Sidebar, DiagramCanvas, AuditModal,
 │                            #   SettingsModal, QuickSearchModal, CodeDrawer,
 │                            #   ProjectSummaryPanel, ProjectChatPanel,
 │                            #   SubsystemWikiPanel, SequenceFlowPanel
-├── core/                    # Lógica: source-index, graph-schema (Zod),
+├── core/                    # Logic: source-index, graph-schema (Zod),
 │                            #   mermaid-compiler, mistral-client,
 │                            #   sequence-diagram, scoring, agent-context, etc.
-├── harness/                 # Mini-agente local: runner, tools, types y memoria compacta
+├── harness/                 # Local mini-agent: runner, tools, types, and compact memory
 ├── hooks/                   # use-diagram, use-project-chat, use-viewport
 └── types.ts
 
 skills/arch-view/
-└── SKILL.md                 # Skill para agentes de coding (CLI arch-view-cli)
+└── SKILL.md                 # Skill for coding agents (arch-view-cli CLI)
 
 src-tauri/src/
-├── lib.rs                   # Comandos Tauri y punto de entrada del backend
+├── lib.rs                   # Tauri commands and backend entry point
 ├── main.rs
-├── bin/arch_view_cli.rs     # Binario CLI + servidor MCP stdio
-├── arch_query.rs            # Motor de consultas de solo lectura sobre cache.db
-├── mcp.rs                   # Servidor MCP JSON-RPC 2.0 sobre stdio
-├── scanner.rs               # Escaneo y búsqueda de código respetando .gitignore
-├── cache.rs                 # Caché SQLite, historial de chat y memoria compacta
-├── files.rs                 # Acceso a archivos y apertura en editor externo
-└── models.rs                # Modelos de datos Rust
+├── bin/arch_view_cli.rs     # CLI binary + stdio MCP server
+├── arch_query.rs            # Read-only query engine over cache.db
+├── mcp.rs                   # JSON-RPC 2.0 MCP server over stdio
+├── scanner.rs               # Code scanning and search respecting .gitignore
+├── cache.rs                 # SQLite cache, chat history, and compact memory
+├── files.rs                 # File access and opening in external editor
+└── models.rs                # Rust data models
 ```
 
-## Licencia
+## License
 
 [MIT](LICENSE)

@@ -3,6 +3,7 @@ import { ArrowDownToLine, ArrowLeft, ArrowUpFromLine, ExternalLink, FileCode2, X
 import type { ArchitectureGraph, DiagramNode, DiagramEdge } from "../types";
 import CopyAgentContextButton from "./CopyAgentContextButton";
 import { formatNodeContextForAgent } from "../core/agent-context";
+import { useI18n, type MessageKey } from "../i18n";
 
 interface CodeDrawerProps {
   node: DiagramNode;
@@ -13,13 +14,13 @@ interface CodeDrawerProps {
   openInEditor: (relativePath: string, line?: number) => Promise<void>;
 }
 
-const SHAPE_LABELS: Record<DiagramNode["shape"], string> = {
-  box: "módulo",
-  database: "datos",
-  queue: "cola",
-  document: "documento",
-  circle: "actor",
-  hexagon: "proceso",
+const SHAPE_KEYS: Record<DiagramNode["shape"], MessageKey> = {
+  box: "codeDrawer.shapeBox",
+  database: "codeDrawer.shapeDatabase",
+  queue: "codeDrawer.shapeQueue",
+  document: "codeDrawer.shapeDocument",
+  circle: "codeDrawer.shapeCircle",
+  hexagon: "codeDrawer.shapeHexagon",
 };
 
 function langForPath(path: string): string {
@@ -97,6 +98,7 @@ export default function CodeDrawer({
   readFiles,
   openInEditor,
 }: CodeDrawerProps) {
+  const { t, locale } = useI18n();
   const [activePath, setActivePath] = useState<string | null>(node.path);
   const [codeHtml, setCodeHtml] = useState<string | null>(null);
   const [codeLoading, setCodeLoading] = useState(false);
@@ -125,7 +127,7 @@ export default function CodeDrawer({
         const files = await readFiles([path]);
         if (loadSeqRef.current !== seq) return;
         const code = files[path];
-        if (code === undefined) throw new Error("Archivo no encontrado o vacío.");
+        if (code === undefined) throw new Error(t("codeDrawer.fileNotFound"));
         if (!shikiRef.current) shikiRef.current = import("shiki");
         const shiki = await shikiRef.current;
         const html = await shiki.codeToHtml(code, {
@@ -142,7 +144,7 @@ export default function CodeDrawer({
         if (loadSeqRef.current === seq) setCodeLoading(false);
       }
     },
-    [readFiles],
+    [readFiles, t],
   );
 
   useEffect(() => {
@@ -183,7 +185,7 @@ export default function CodeDrawer({
               className="mb-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 transition-colors hover:text-indigo-300"
             >
               <ArrowLeft className="h-3 w-3" />
-              Resumen del proyecto
+              {t("codeDrawer.backToSummary")}
             </button>
           )}
           <div className="flex items-center gap-2">
@@ -191,7 +193,7 @@ export default function CodeDrawer({
               {node.label}
             </h2>
             <span className="shrink-0 rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-400">
-              {SHAPE_LABELS[node.shape]}
+              {t(SHAPE_KEYS[node.shape])}
             </span>
           </div>
           {node.path && (
@@ -202,13 +204,13 @@ export default function CodeDrawer({
         </div>
         <div className="flex items-center gap-1">
           <CopyAgentContextButton
-            getText={() => formatNodeContextForAgent({ node, graph })}
-            title="Copiar contexto del componente para agente"
+            getText={() => formatNodeContextForAgent({ node, graph, locale })}
+            title={t("codeDrawer.copyComponentContext")}
           />
           <button
             type="button"
             onClick={onClose}
-            title="Cerrar"
+            title={t("common.close")}
             className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
@@ -224,7 +226,7 @@ export default function CodeDrawer({
             {incoming.length > 0 && (
               <div>
                 <h3 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                  <ArrowDownToLine className="h-3.5 w-3.5" /> Entrantes
+                  <ArrowDownToLine className="h-3.5 w-3.5" /> {t("codeDrawer.incoming")}
                 </h3>
                 <ul className="space-y-1.5">
                   {incoming.map((edge, i) => (
@@ -241,7 +243,7 @@ export default function CodeDrawer({
             {outgoing.length > 0 && (
               <div>
                 <h3 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                  <ArrowUpFromLine className="h-3.5 w-3.5" /> Salientes
+                  <ArrowUpFromLine className="h-3.5 w-3.5" /> {t("codeDrawer.outgoing")}
                 </h3>
                 <ul className="space-y-1.5">
                   {outgoing.map((edge, i) => (
@@ -262,7 +264,7 @@ export default function CodeDrawer({
           <div className="mb-1.5 flex items-center justify-between">
             <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
               <FileCode2 className="h-3.5 w-3.5" />
-              {activePath ?? "Sin archivo asociado"}
+              {activePath ?? t("codeDrawer.noFileAssociated")}
             </h3>
             {activePath && (
               <button
@@ -271,7 +273,7 @@ export default function CodeDrawer({
                 className="flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1 text-[11px] font-medium text-indigo-400 transition-colors hover:border-indigo-500/40 hover:text-indigo-300"
               >
                 <ExternalLink className="h-3 w-3" />
-                Abrir en editor
+                {t("codeDrawer.openInEditor")}
               </button>
             )}
           </div>
@@ -279,7 +281,7 @@ export default function CodeDrawer({
             <p className="mb-1.5 text-[11px] text-red-400">{editorError}</p>
           )}
           {codeLoading && (
-            <p className="py-6 text-center text-xs text-zinc-500">Cargando código…</p>
+            <p className="py-6 text-center text-xs text-zinc-500">{t("codeDrawer.loadingCode")}</p>
           )}
           {codeError && (
             <p className="rounded-md border border-red-900/60 bg-red-950/60 px-2.5 py-2 text-[11px] text-red-300">
@@ -294,7 +296,7 @@ export default function CodeDrawer({
           )}
           {!activePath && (
             <p className="py-4 text-center text-xs text-zinc-600">
-              Este nodo representa un actor o sistema externo sin archivo local.
+              {t("codeDrawer.externalNodeHint")}
             </p>
           )}
         </div>

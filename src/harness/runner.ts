@@ -1,8 +1,9 @@
+import type { Locale } from '../i18n/types';
 import {
-  COMPACT_MEMORY_SYSTEM_PROMPT,
   MAX_MEMORY_SUMMARY_CHARS,
   buildCompactMemoryUserPrompt,
   buildHarnessSystemPrompt,
+  compactMemorySystemPrompt,
 } from './prompts';
 import {
   createTauriToolExecutors,
@@ -174,8 +175,13 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
   };
 
   try {
+  const effectiveLocale: Locale =
+    options.locale ?? options.context.locale ?? 'es';
   const messages: LlmChatMessage[] = [
-    { role: 'system', content: buildHarnessSystemPrompt(options.context) },
+    {
+      role: 'system',
+      content: buildHarnessSystemPrompt(options.context, effectiveLocale),
+    },
     ...sanitizeHistory(options.history),
     { role: 'user', content: options.question.trim() },
   ];
@@ -323,6 +329,8 @@ export interface CompactMemoryOptions {
   messagesToCompact: RunHarnessOptions['history'];
   model: string;
   provider?: 'mistral' | 'openrouter';
+  /** Idioma del resumen compacto. Por defecto `'es'`. */
+  locale?: Locale;
   signal?: AbortSignal;
   transport?: HarnessChatTransport;
 }
@@ -337,15 +345,17 @@ export async function compactConversationMemory(
     return options.previousSummary;
   }
   const transport = options.transport ?? createDefaultTauriTransport(options.provider);
+  const locale = options.locale ?? 'es';
   const userPrompt = buildCompactMemoryUserPrompt(
     options.previousSummary,
-    options.messagesToCompact
+    options.messagesToCompact,
+    locale
   );
 
   const payload: Record<string, unknown> = {
     model: options.model,
     messages: [
-      { role: 'system', content: COMPACT_MEMORY_SYSTEM_PROMPT },
+      { role: 'system', content: compactMemorySystemPrompt(locale) },
       { role: 'user', content: userPrompt },
     ],
     temperature: 0.1,

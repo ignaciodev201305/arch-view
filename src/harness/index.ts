@@ -4,7 +4,9 @@ export {
   MAX_MEMORY_SUMMARY_CHARS,
   buildCompactMemoryUserPrompt,
   buildHarnessSystemPrompt,
+  compactMemorySystemPrompt,
 } from './prompts';
+export type { Locale } from '../i18n/types';
 export { compactConversationMemory, runHarnessTurn } from './runner';
 export type {
   ChatMemoryRecord,

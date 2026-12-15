@@ -1,4 +1,79 @@
 import type { ArchitectureGraph, DiagramNode, SequenceDiagram } from "../types";
+import type { Locale } from "../i18n/types";
+
+/**
+ * Encabezados/secciones del contexto copiado por locale. El defecto es
+ * español (`'es'`) para conservar el formato histórico; con `'en'` los
+ * encabezados se emiten en inglés.
+ */
+const LABELS: Record<
+  Locale,
+  {
+    projectTitle: (projectName: string) => string;
+    components: string;
+    other: string;
+    mainFlows: string;
+    componentTitle: (label: string) => string;
+    file: string;
+    subsystem: string;
+    type: string;
+    receivesFrom: string;
+    sendsOrCalls: string;
+    subsystemTitle: (groupLabel: string) => string;
+    subsystemComponents: string;
+    connections: string;
+    sequenceTitle: (title: string) => string;
+    query: string;
+    participants: string;
+    external: string;
+    steps: string;
+  }
+> = {
+  es: {
+    projectTitle: (projectName) => `# Contexto de arquitectura: ${projectName}`,
+    components: "## Componentes",
+    other: "### Otros",
+    mainFlows: "## Flujos principales",
+    componentTitle: (label) => `# Componente: ${label}`,
+    file: "Archivo",
+    subsystem: "Subsistema",
+    type: "Tipo",
+    receivesFrom: "## Recibe de",
+    sendsOrCalls: "## Envía / llama a",
+    subsystemTitle: (groupLabel) => `# Subsistema: ${groupLabel}`,
+    subsystemComponents: "## Componentes del subsistema",
+    connections: "## Conexiones",
+    sequenceTitle: (title) => `# Flujo de secuencia: ${title}`,
+    query: "Consulta",
+    participants: "## Participantes",
+    external: "(externo)",
+    steps: "## Pasos",
+  },
+  en: {
+    projectTitle: (projectName) => `# Architecture context: ${projectName}`,
+    components: "## Components",
+    other: "### Other",
+    mainFlows: "## Main flows",
+    componentTitle: (label) => `# Component: ${label}`,
+    file: "File",
+    subsystem: "Subsystem",
+    type: "Type",
+    receivesFrom: "## Receives from",
+    sendsOrCalls: "## Sends / calls",
+    subsystemTitle: (groupLabel) => `# Subsystem: ${groupLabel}`,
+    subsystemComponents: "## Subsystem components",
+    connections: "## Connections",
+    sequenceTitle: (title) => `# Sequence flow: ${title}`,
+    query: "Query",
+    participants: "## Participants",
+    external: "(external)",
+    steps: "## Steps",
+  },
+};
+
+function labelsFor(locale?: Locale) {
+  return LABELS[locale ?? "es"];
+}
 
 /**
  * Formatea el contexto arquitectónico completo del proyecto en Markdown compacto
@@ -8,9 +83,11 @@ export function formatProjectContextForAgent(params: {
   projectName: string;
   graph: ArchitectureGraph;
   explanation?: string | null;
+  locale?: Locale;
 }): string {
   const { projectName, graph, explanation } = params;
-  const lines: string[] = [`# Contexto de arquitectura: ${projectName}`];
+  const labels = labelsFor(params.locale);
+  const lines: string[] = [labels.projectTitle(projectName)];
 
   const overview = (explanation ?? graph.explanation ?? "").trim();
   if (overview) {
@@ -32,7 +109,7 @@ export function formatProjectContextForAgent(params: {
   }
 
   if (graph.nodes.length > 0) {
-    lines.push("", "## Componentes");
+    lines.push("", labels.components);
     for (const group of graph.groups) {
       const nodes = nodesByGroup.get(group.id);
       if (!nodes?.length) continue;
@@ -43,7 +120,7 @@ export function formatProjectContextForAgent(params: {
       }
     }
     if (ungrouped.length > 0) {
-      if (graph.groups.length > 0) lines.push("### Otros");
+      if (graph.groups.length > 0) lines.push(labels.other);
       for (const n of ungrouped) {
         const pathPart = n.path ? ` (\`${n.path}\`)` : "";
         lines.push(`- **${n.label}**${pathPart}: ${n.summary}`);
@@ -53,7 +130,7 @@ export function formatProjectContextForAgent(params: {
 
   if (graph.edges.length > 0) {
     const labelOf = (id: string) => graph.nodes.find((n) => n.id === id)?.label ?? id;
-    lines.push("", "## Flujos principales");
+    lines.push("", labels.mainFlows);
     for (const e of graph.edges) {
       const arrow = e.style === "dashed" ? "⇢" : "→";
       const evidence = e.evidencePath ? ` [\`${e.evidencePath}\`]` : "";
@@ -70,24 +147,26 @@ export function formatProjectContextForAgent(params: {
 export function formatNodeContextForAgent(params: {
   node: DiagramNode;
   graph: ArchitectureGraph;
+  locale?: Locale;
 }): string {
   const { node, graph } = params;
+  const labels = labelsFor(params.locale);
   const labelOf = (id: string) => graph.nodes.find((n) => n.id === id)?.label ?? id;
   const groupLabel = node.groupId
     ? graph.groups.find((g) => g.id === node.groupId)?.label
     : null;
 
-  const lines: string[] = [`# Componente: ${node.label}`];
-  if (node.path) lines.push(`- **Archivo:** \`${node.path}\``);
-  if (groupLabel) lines.push(`- **Subsistema:** ${groupLabel}`);
-  lines.push(`- **Tipo:** ${node.shape}`);
+  const lines: string[] = [labels.componentTitle(node.label)];
+  if (node.path) lines.push(`- **${labels.file}:** \`${node.path}\``);
+  if (groupLabel) lines.push(`- **${labels.subsystem}:** ${groupLabel}`);
+  lines.push(`- **${labels.type}:** ${node.shape}`);
   if (node.summary) {
     lines.push("", node.summary);
   }
 
   const incoming = graph.edges.filter((e) => e.to === node.id);
   if (incoming.length > 0) {
-    lines.push("", "## Recibe de");
+    lines.push("", labels.receivesFrom);
     for (const e of incoming) {
       const evidence = e.evidencePath ? ` [\`${e.evidencePath}\`]` : "";
       lines.push(`- ${labelOf(e.from)} → (${e.label})${evidence}`);
@@ -96,7 +175,7 @@ export function formatNodeContextForAgent(params: {
 
   const outgoing = graph.edges.filter((e) => e.from === node.id);
   if (outgoing.length > 0) {
-    lines.push("", "## Envía / llama a");
+    lines.push("", labels.sendsOrCalls);
     for (const e of outgoing) {
       const arrow = e.style === "dashed" ? "⇢" : "→";
       const evidence = e.evidencePath ? ` [\`${e.evidencePath}\`]` : "";
@@ -114,16 +193,18 @@ export function formatSubsystemContextForAgent(params: {
   groupLabel: string;
   markdown: string;
   graph: ArchitectureGraph;
+  locale?: Locale;
 }): string {
   const { groupLabel, markdown, graph } = params;
-  const lines: string[] = [`# Subsistema: ${groupLabel}`];
+  const labels = labelsFor(params.locale);
+  const lines: string[] = [labels.subsystemTitle(groupLabel)];
 
   if (markdown.trim()) {
     lines.push("", markdown.trim());
   }
 
   if (graph.nodes.length > 0) {
-    lines.push("", "## Componentes del subsistema");
+    lines.push("", labels.subsystemComponents);
     for (const n of graph.nodes) {
       const pathPart = n.path ? ` (\`${n.path}\`)` : "";
       lines.push(`- **${n.label}**${pathPart}: ${n.summary}`);
@@ -132,7 +213,7 @@ export function formatSubsystemContextForAgent(params: {
 
   if (graph.edges.length > 0) {
     const labelOf = (id: string) => graph.nodes.find((n) => n.id === id)?.label ?? id;
-    lines.push("", "## Conexiones");
+    lines.push("", labels.connections);
     for (const e of graph.edges) {
       const arrow = e.style === "dashed" ? "⇢" : "→";
       const evidence = e.evidencePath ? ` [\`${e.evidencePath}\`]` : "";
@@ -149,12 +230,14 @@ export function formatSubsystemContextForAgent(params: {
 export function formatSequenceContextForAgent(params: {
   sequence: SequenceDiagram;
   query: string;
+  locale?: Locale;
 }): string {
   const { sequence, query } = params;
+  const labels = labelsFor(params.locale);
   const participantLabels = new Map(sequence.participants.map((p) => [p.id, p.label]));
   const lines: string[] = [
-    `# Flujo de secuencia: ${sequence.title}`,
-    `> Consulta: ${query}`,
+    labels.sequenceTitle(sequence.title),
+    `> ${labels.query}: ${query}`,
   ];
 
   if (sequence.summary.trim()) {
@@ -162,15 +245,15 @@ export function formatSequenceContextForAgent(params: {
   }
 
   if (sequence.participants.length > 0) {
-    lines.push("", "## Participantes");
+    lines.push("", labels.participants);
     for (const p of sequence.participants) {
-      const pathPart = p.path ? ` (\`${p.path}\`)` : " (externo)";
+      const pathPart = p.path ? ` (\`${p.path}\`)` : ` ${labels.external}`;
       lines.push(`- **${p.label}**${pathPart}`);
     }
   }
 
   if (sequence.steps.length > 0) {
-    lines.push("", "## Pasos");
+    lines.push("", labels.steps);
     sequence.steps.forEach((step, idx) => {
       const from = participantLabels.get(step.from) ?? step.from;
       const to = participantLabels.get(step.to) ?? step.to;

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Boxes, Search, X } from "lucide-react";
 import type { ArchitectureGraph, DiagramNode } from "../types";
+import { useI18n } from "../i18n";
 
 interface QuickSearchModalProps {
   open: boolean;
@@ -15,6 +16,7 @@ export default function QuickSearchModal({
   onSelectNode,
   onClose,
 }: QuickSearchModalProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -83,7 +85,7 @@ export default function QuickSearchModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Buscar nodo"
+        aria-label={t("search.ariaLabel")}
         className="w-full max-w-lg overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
@@ -94,7 +96,7 @@ export default function QuickSearchModal({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Buscar nodo, archivo o subsistema…"
+            placeholder={t("search.placeholder")}
             className="w-full bg-transparent text-sm text-zinc-100 placeholder-zinc-500 outline-none"
           />
           <kbd className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
@@ -112,7 +114,7 @@ export default function QuickSearchModal({
         <div className="max-h-80 overflow-y-auto p-1.5">
           {matches.length === 0 ? (
             <p className="py-8 text-center text-xs text-zinc-500">
-              No se encontraron nodos para «{query}».
+              {t("search.noResults", { query })}
             </p>
           ) : (
             <ul className="space-y-0.5">

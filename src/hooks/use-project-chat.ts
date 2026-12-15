@@ -16,6 +16,7 @@ import {
   sameChatSession,
   type ChatSession,
 } from "./chat-session";
+import { useContextLocale, type Locale } from "../i18n";
 
 const WINDOW_MESSAGES = 6; // Últimos 3 turnos (3 mensajes del usuario + 3 respuestas)
 
@@ -28,6 +29,8 @@ interface UseProjectChatParams {
   explanation: string | null;
   customInstructions: string;
   knownPaths: string[];
+  /** Idioma de respuesta del chat; si falta, se usa el del `I18nProvider` o `'es'`. */
+  locale?: Locale;
 }
 
 export interface UseProjectChatResult {
@@ -58,7 +61,10 @@ export function useProjectChat({
   explanation,
   customInstructions,
   knownPaths,
+  locale: localeParam,
 }: UseProjectChatParams): UseProjectChatResult {
+  const contextLocale = useContextLocale();
+  const locale: Locale = localeParam ?? contextLocale ?? "es";
   const [messages, setMessages] = useState<ChatMessageRecord[]>([]);
   const [memory, setMemory] = useState<ChatMemoryRecord | null>(null);
   const [customConfig, setCustomConfig] = useState<{
@@ -313,6 +319,7 @@ export function useProjectChat({
           question: trimmed,
           model: chatModel,
           provider: chatProvider,
+          locale,
           history: historyBefore,
           context: {
             projectPath,
@@ -322,6 +329,7 @@ export function useProjectChat({
             explanation: explanation ?? undefined,
             customInstructions,
             conversationSummary: memoryBefore?.summary,
+            locale,
           },
           signal: controller.signal,
         });
@@ -409,6 +417,7 @@ export function useProjectChat({
               })),
               model: chatModel,
               provider: chatProvider,
+              locale,
               signal: compactionController.signal,
             })
               .then(async (summary) => {
@@ -456,6 +465,7 @@ export function useProjectChat({
       explanation,
       customInstructions,
       knownPaths,
+      locale,
       resyncCurrentSession,
     ],
   );

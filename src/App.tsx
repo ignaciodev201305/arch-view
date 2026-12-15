@@ -11,8 +11,10 @@ import SettingsModal from "./components/SettingsModal";
 import QuickSearchModal from "./components/QuickSearchModal";
 import { useDiagram } from "./hooks/use-diagram";
 import { useProjectChat } from "./hooks/use-project-chat";
+import { useI18n } from "./i18n";
 
 export default function App() {
+  const { t } = useI18n();
   const d = useDiagram();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [leftPanelOpen, setLeftPanelOpen] = useState(true);
@@ -29,7 +31,7 @@ export default function App() {
   const knownPaths = d.scan ? d.scan.files.map((f) => f.path) : [];
   const chat = useProjectChat({
     projectPath: d.selectedProject?.path ?? null,
-    projectName: d.selectedProject?.name ?? "Proyecto",
+    projectName: d.selectedProject?.name ?? t("app.project"),
     defaultProvider: d.config?.provider === "openrouter" ? "openrouter" : "mistral",
     defaultModel: d.config?.model || "mistral-large-latest",
     graph: activeGraph,
@@ -74,7 +76,7 @@ export default function App() {
     <div className="flex h-full w-full overflow-hidden bg-zinc-950 text-zinc-100">
       {showLeftPanel && (
         <Sidebar
-          appName="ArchView"
+          appName={t("app.title")}
           rootDir={d.config?.rootDir ?? ""}
           projects={d.projects}
           loading={d.projectsLoading}
@@ -93,19 +95,17 @@ export default function App() {
                 <FolderOpen className="h-5 w-5" />
               </div>
               <h1 className="text-sm font-semibold text-zinc-100">
-                Elige tu carpeta raíz
+                {t("app.chooseRootTitle")}
               </h1>
               <p className="text-xs leading-relaxed text-zinc-500">
-                Selecciona la carpeta que contiene tus proyectos locales. Nada
-                sale de tu máquina salvo los excerpts que audites antes de
-                enviar.
+                {t("app.chooseRootDescription")}
               </p>
               <button
                 type="button"
                 onClick={() => setSettingsOpen(true)}
                 className="mt-1 rounded-md bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-400"
               >
-                Configurar carpeta raíz
+                {t("app.configureRootDir")}
               </button>
             </div>
           </div>
@@ -115,16 +115,17 @@ export default function App() {
               <div className="flex items-center justify-center gap-2 border-b border-amber-900/40 bg-amber-950/30 px-4 py-2">
                 <KeyRound className="h-3.5 w-3.5 text-amber-400" />
                 <p className="text-xs text-amber-300">
-                  Falta la API key de{" "}
-                  {d.config?.provider === "openrouter" ? "OpenRouter" : "Mistral"} — los
-                  diagramas cacheados siguen disponibles.
+                  {t("app.missingApiKey", {
+                    provider:
+                      d.config?.provider === "openrouter" ? "OpenRouter" : "Mistral",
+                  })}
                 </p>
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(true)}
                   className="rounded border border-amber-700/50 px-2 py-0.5 text-[11px] font-medium text-amber-300 transition-colors hover:bg-amber-900/40"
                 >
-                  Configurar
+                  {t("app.configure")}
                 </button>
               </div>
             )}
@@ -139,12 +140,14 @@ export default function App() {
                   className="inline-flex items-center gap-1 font-medium text-indigo-400 transition-colors hover:text-indigo-300"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
-                  Mapa completo
+                  {t("app.fullMap")}
                 </button>
                 <span className="text-zinc-600">/</span>
                 <span className="truncate font-medium text-zinc-200">
                   {d.activeSequence
-                    ? `Secuencia: ${d.activeSequence.sequence.title}`
+                    ? t("app.sequenceTitle", {
+                        title: d.activeSequence.sequence.title,
+                      })
                     : d.activeSubsystem?.groupLabel}
                 </span>
               </div>
@@ -227,7 +230,7 @@ export default function App() {
           />
         ) : activeGraph ? (
           <ProjectSummaryPanel
-            projectName={d.selectedProject?.name ?? "Proyecto"}
+            projectName={d.selectedProject?.name ?? t("app.project")}
             graph={activeGraph}
             explanation={d.explanation}
             model={d.cached?.model ?? null}

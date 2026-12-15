@@ -8,6 +8,8 @@ export * from './mistral-client';
 export * from './mermaid-compiler';
 export * from './mermaid-security';
 
+export type { Locale } from '../i18n/types';
+
 // Re-export new functions explicitly for clarity
 export { generateSubsystemWiki } from './mistral-client';
 export { selectCandidatePathsForIndex } from './scoring';
@@ -19,4 +21,12 @@ export {
   compileSequenceToMermaid,
   generateSequenceDiagram,
   SequenceDiagramSchema,
+  buildSequenceSystemPrompt,
+  buildSequenceUserPrompt,
 } from './sequence-diagram';
+export {
+  formatNodeContextForAgent,
+  formatProjectContextForAgent,
+  formatSequenceContextForAgent,
+  formatSubsystemContextForAgent,
+} from './agent-context';

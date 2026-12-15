@@ -2,6 +2,7 @@ import { ArrowLeft, BookOpen, Boxes, RefreshCw, X } from "lucide-react";
 import type { ArchitectureGraph } from "../types";
 import CopyAgentContextButton from "./CopyAgentContextButton";
 import { formatSubsystemContextForAgent } from "../core/agent-context";
+import { useI18n } from "../i18n";
 
 interface SubsystemWikiPanelProps {
   groupLabel: string;
@@ -112,6 +113,7 @@ export default function SubsystemWikiPanel({
   onSelectNode,
   onClose,
 }: SubsystemWikiPanelProps) {
+  const { t, locale } = useI18n();
   return (
     <aside className="flex h-full w-96 shrink-0 animate-slide-in flex-col border-l border-zinc-800 bg-zinc-950">
       <div className="flex items-start justify-between gap-3 border-b border-zinc-800 px-4 py-3.5">
@@ -122,7 +124,7 @@ export default function SubsystemWikiPanel({
             className="mb-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 transition-colors hover:text-indigo-300"
           >
             <ArrowLeft className="h-3 w-3" />
-            Volver al mapa completo
+            {t("wiki.backToOverview")}
           </button>
           <div className="flex items-center gap-1.5">
             <BookOpen className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
@@ -138,7 +140,7 @@ export default function SubsystemWikiPanel({
             )}
             {stale && (
               <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                código cambió
+                {t("wiki.codeChanged")}
               </span>
             )}
           </div>
@@ -146,15 +148,15 @@ export default function SubsystemWikiPanel({
         <div className="flex items-center gap-1">
           <CopyAgentContextButton
             getText={() =>
-              formatSubsystemContextForAgent({ groupLabel, markdown, graph })
+              formatSubsystemContextForAgent({ groupLabel, markdown, graph, locale })
             }
-            title="Copiar contexto del subsistema para agente"
+            title={t("wiki.copySubsystemContext")}
           />
           <button
             type="button"
             disabled={busy}
             onClick={onRegenerate}
-            title="Regenerar wiki de este subsistema"
+            title={t("wiki.regenerateWiki")}
             className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200 disabled:opacity-40"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
@@ -162,7 +164,7 @@ export default function SubsystemWikiPanel({
           <button
             type="button"
             onClick={onClose}
-            title="Ocultar panel"
+            title={t("wiki.hidePanel")}
             className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
@@ -176,7 +178,7 @@ export default function SubsystemWikiPanel({
         <div className="border-t border-zinc-800 pt-3">
           <h3 className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
             <Boxes className="h-3.5 w-3.5" />
-            Componentes del subsistema ({graph.nodes.length})
+            {t("wiki.componentsCount", { count: graph.nodes.length })}
           </h3>
           <ul className="space-y-1">
             {graph.nodes.map((node) => (

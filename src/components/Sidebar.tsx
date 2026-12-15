@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Loader2, RefreshCw, Search, Settings } from "lucide-react";
 import type { ProjectSummary } from "../types";
+import { useI18n } from "../i18n";
 
 interface SidebarProps {
   appName: string;
@@ -15,11 +16,12 @@ interface SidebarProps {
 }
 
 function CacheBadge({ status }: { status: ProjectSummary["cacheStatus"] }) {
+  const { t } = useI18n();
   if (status === "fresh") {
     return (
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">
         <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-        fresh
+        {t("sidebar.cacheFresh")}
       </span>
     );
   }
@@ -27,14 +29,14 @@ function CacheBadge({ status }: { status: ProjectSummary["cacheStatus"] }) {
     return (
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-400">
         <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-        cambió
+        {t("sidebar.cacheStale")}
       </span>
     );
   }
   return (
     <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-500">
       <span className="h-1.5 w-1.5 rounded-full bg-zinc-600" />
-      sin diagrama
+      {t("sidebar.cacheNone")}
     </span>
   );
 }
@@ -49,6 +51,7 @@ export default function Sidebar({
   onRootDirChange,
   onOpenSettings,
 }: SidebarProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
 
   const filtered = useMemo(() => {
@@ -78,7 +81,7 @@ export default function Sidebar({
         <button
           type="button"
           onClick={onOpenSettings}
-          title="Ajustes"
+          title={t("sidebar.settingsTitle")}
           className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
         >
           <Settings className="h-4 w-4" />
@@ -90,16 +93,16 @@ export default function Sidebar({
           <FolderOpen className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
           <span
             className="truncate text-xs text-zinc-400"
-            title={rootDir || "Sin carpeta raíz"}
+            title={rootDir || t("sidebar.noRootFolder")}
           >
-            {rootDir || "Sin carpeta raíz"}
+            {rootDir || t("sidebar.noRootFolder")}
           </span>
           <button
             type="button"
             onClick={pickRootDir}
             className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-indigo-400 transition-colors hover:bg-indigo-500/10 hover:text-indigo-300"
           >
-            Cambiar carpeta
+            {t("sidebar.changeFolder")}
           </button>
         </div>
       </div>
@@ -110,7 +113,7 @@ export default function Sidebar({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Buscar proyecto…"
+            placeholder={t("sidebar.searchPlaceholder")}
             className="w-full bg-transparent text-xs text-zinc-200 placeholder-zinc-500 outline-none"
           />
         </div>
@@ -118,7 +121,7 @@ export default function Sidebar({
 
       <div className="flex items-center justify-between px-4 pb-1.5 pt-1">
         <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-          Proyectos
+          {t("sidebar.projects")}
         </span>
         {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />}
       </div>
@@ -127,10 +130,10 @@ export default function Sidebar({
         {filtered.length === 0 && (
           <p className="px-2 py-4 text-center text-xs text-zinc-500">
             {loading
-              ? "Cargando…"
+              ? t("common.loading")
               : rootDir
-                ? "No hay proyectos en esta carpeta."
-                : "Configura una carpeta raíz para empezar."}
+                ? t("sidebar.noProjects")
+                : t("sidebar.configureRootHint")}
           </p>
         )}
         <ul className="space-y-0.5">
@@ -165,7 +168,7 @@ export default function Sidebar({
           className="flex w-full items-center justify-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1.5 text-xs text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
         >
           <RefreshCw className="h-3.5 w-3.5" />
-          Cambiar carpeta raíz
+          {t("sidebar.changeRootFolder")}
         </button>
       </div>
     </aside>

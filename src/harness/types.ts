@@ -1,4 +1,5 @@
 import type { ArchitectureGraph } from '../types';
+import type { Locale } from '../i18n/types';
 
 export type HarnessRole = 'user' | 'assistant';
 
@@ -73,6 +74,8 @@ export interface HarnessContext {
   customInstructions?: string;
   conversationSummary?: string;
   referencesByFile?: Record<string, string[]>;
+  /** Idioma de respuesta del asistente. Por defecto `'es'`. */
+  locale?: Locale;
 }
 
 export interface HarnessToolExecutors {
@@ -111,6 +114,8 @@ export interface RunHarnessOptions {
   question: string;
   model: string;
   provider?: 'mistral' | 'openrouter';
+  /** Idioma del prompt de sistema; si falta, se usa `context.locale` o `'es'`. */
+  locale?: Locale;
   history: HarnessHistoryItem[];
   context: HarnessContext;
   signal?: AbortSignal;

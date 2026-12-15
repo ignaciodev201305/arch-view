@@ -100,3 +100,37 @@
 .code-preview pre {
   background: transparent !important;
 }
+
+/* React Flow en tema oscuro */
+.react-flow__controls {
+  background-color: #18181b;
+  border: 1px solid #3f3f46;
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+}
+.react-flow__controls-button {
+  background-color: transparent;
+  border-bottom: 1px solid #27272a;
+  fill: #a1a1aa;
+}
+.react-flow__controls-button:hover {
+  background-color: #27272a;
+  fill: #f4f4f5;
+}
+.react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+.react-flow__minimap {
+  background-color: #09090b;
+  border: 1px solid #27272a;
+  border-radius: 8px;
+}
+.react-flow__minimap-mask {
+  fill: rgba(9, 9, 11, 0.75);
+}
+.react-flow__edge .react-flow__edge-path {
+  transition:
+    opacity 0.15s ease,
+    stroke 0.15s ease,
+    stroke-width 0.15s ease;
+}

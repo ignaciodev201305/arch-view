@@ -16,10 +16,12 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import type { ReactFlowInstance } from "@xyflow/react";
 import type { ArchitectureGraph, GenerationStage } from "../types";
 import { sanitizeMermaidSvg } from "../core";
 import { useViewport } from "../hooks/use-viewport";
 import { useI18n, type MessageKey } from "../i18n";
+import ReactFlowCanvas from "./ReactFlowCanvas";
 
 let mermaidConfigured = false;
 
@@ -162,18 +164,22 @@ export default function DiagramCanvas({
   const { viewport, containerRef, bind, consumeSuppressClick, zoomIn, zoomOut, fit, focusElement } =
     useViewport();
   const innerRef = useRef<HTMLDivElement | null>(null);
+  const flowApiRef = useRef<ReactFlowInstance | null>(null);
+  const [flowZoom, setFlowZoom] = useState(1);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const busy = BUSY_STAGES.includes(status);
+  // Grafo arquitectónico disponible → canvas React Flow; si no, renderer Mermaid.
+  const useGraphCanvas = graph !== null;
 
-  // Renderiza el código Mermaid en SVG sanitizado.
+  // Renderiza el código Mermaid en SVG sanitizado (solo modo Mermaid).
   useEffect(() => {
     let cancelled = false;
     async function render() {
       const host = innerRef.current;
       if (!host) return;
-      if (!mermaidCode) {
+      if (useGraphCanvas || !mermaidCode) {
         host.replaceChildren();
         setRenderError(null);
         return;
@@ -208,7 +214,7 @@ export default function DiagramCanvas({
     return () => {
       cancelled = true;
     };
-  }, [mermaidCode, fit]);
+  }, [mermaidCode, useGraphCanvas, fit]);
 
   // Reset the expandable explanation when a new one arrives.
   // Highlight the selected node's flow directly on the rendered SVG
@@ -275,11 +281,12 @@ export default function DiagramCanvas({
 
   const handleClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!graph) return; // En modo grafo React Flow gestiona los clics.
       const target = e.target as Element;
       const nodeEl = target.closest('[id^="flowchart-"], [id*="node_"]');
       if (nodeEl) {
         const nodeId = extractNodeId(nodeEl.id);
-        if (nodeId && graph?.nodes.some((n) => n.id === nodeId)) {
+        if (nodeId && graph.nodes.some((n) => n.id === nodeId)) {
           onNodeSelect(nodeId);
           return;
         }
@@ -290,7 +297,21 @@ export default function DiagramCanvas({
   );
 
   const exportPng = useCallback(async () => {
-    const svgEl = innerRef.current?.querySelector("svg");
+    // En modo grafo no hay SVG Mermaid en el DOM: se renderiza offscreen desde .mmd.
+    let svgEl = innerRef.current?.querySelector("svg") ?? null;
+    if (!svgEl && mermaidCode) {
+      try {
+        ensureMermaid();
+        const id = `mmd-export-${++renderCounter}`;
+        const { svg } = await mermaid.render(id, mermaidCode);
+        document.getElementById(id)?.remove();
+        const tmp = document.createElement("div");
+        tmp.innerHTML = sanitizeMermaidSvg(svg);
+        svgEl = tmp.querySelector("svg");
+      } catch {
+        return;
+      }
+    }
     if (!svgEl) return;
     const vb = svgEl.viewBox?.baseVal;
     const width = vb && vb.width > 0 ? vb.width : Number(svgEl.getAttribute("width")) || 1200;
@@ -339,7 +360,7 @@ export default function DiagramCanvas({
     } finally {
       URL.revokeObjectURL(url);
     }
-  }, [graph, t]);
+  }, [graph, mermaidCode, t]);
 
   const copyMmd = useCallback(async () => {
     if (!mermaidCode) return;
@@ -352,7 +373,24 @@ export default function DiagramCanvas({
     }
   }, [mermaidCode, t]);
 
-  const zoomPct = Math.round(viewport.scale * 100);
+  const zoomPct = useGraphCanvas
+    ? Math.round(flowZoom * 100)
+    : Math.round(viewport.scale * 100);
+
+  const zoomInHandler = useCallback(() => {
+    if (useGraphCanvas) void flowApiRef.current?.zoomIn();
+    else zoomIn();
+  }, [useGraphCanvas, zoomIn]);
+
+  const zoomOutHandler = useCallback(() => {
+    if (useGraphCanvas) void flowApiRef.current?.zoomOut();
+    else zoomOut();
+  }, [useGraphCanvas, zoomOut]);
+
+  const fitHandler = useCallback(() => {
+    if (useGraphCanvas) void flowApiRef.current?.fitView({ padding: 0.15 });
+    else fit(true);
+  }, [useGraphCanvas, fit]);
 
   return (
     <div className="relative flex h-full min-w-0 flex-1 flex-col bg-zinc-950">
@@ -388,36 +426,49 @@ export default function DiagramCanvas({
         </div>
       )}
 
-      {/* Canvas */}
-      <div
-        ref={containerRef}
-        {...bind}
-        onClickCapture={handleClickCapture}
-        onClick={handleClick}
-        className="relative h-full w-full flex-1 cursor-grab touch-none overflow-hidden active:cursor-grabbing"
-        style={{
-          backgroundImage:
-            "radial-gradient(circle, #27272a 1px, transparent 1px)",
-          backgroundSize: "24px 24px",
-        }}
-      >
+      {/* Canvas: React Flow para grafos arquitectónicos, Mermaid para secuencias */}
+      {useGraphCanvas && graph ? (
+        <div className="relative h-full w-full flex-1 overflow-hidden">
+          <ReactFlowCanvas
+            graph={graph}
+            selectedNodeId={selectedNodeId}
+            focusRequest={focusRequest}
+            onNodeSelect={onNodeSelect}
+            flowApiRef={flowApiRef}
+            onZoomChange={setFlowZoom}
+          />
+        </div>
+      ) : (
         <div
-          ref={innerRef}
-          className="absolute left-0 top-0 origin-top-left"
+          ref={containerRef}
+          {...bind}
+          onClickCapture={handleClickCapture}
+          onClick={handleClick}
+          className="relative h-full w-full flex-1 cursor-grab touch-none overflow-hidden active:cursor-grabbing"
           style={{
-            transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`,
+            backgroundImage:
+              "radial-gradient(circle, #27272a 1px, transparent 1px)",
+            backgroundSize: "24px 24px",
           }}
-        />
-        {renderError && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-16 flex justify-center">
-            <p className="rounded-md border border-red-900/60 bg-red-950/80 px-3 py-1.5 text-xs text-red-300">
-              {t("canvas.renderFailed", { message: renderError })}
-            </p>
-          </div>
-        )}
-      </div>
+        >
+          <div
+            ref={innerRef}
+            className="absolute left-0 top-0 origin-top-left"
+            style={{
+              transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`,
+            }}
+          />
+          {renderError && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-16 flex justify-center">
+              <p className="rounded-md border border-red-900/60 bg-red-950/80 px-3 py-1.5 text-xs text-red-300">
+                {t("canvas.renderFailed", { message: renderError })}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
 
-      {!mermaidCode && !busy && (
+      {!mermaidCode && !graph && !busy && (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
           {hasProject ? (
             <div className="pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900/80 px-7 py-6 text-center shadow-xl backdrop-blur">
@@ -465,20 +516,32 @@ export default function DiagramCanvas({
             <PanelLeft className={`h-4 w-4 ${leftPanelOpen && hasProject ? "text-indigo-400" : ""}`} />
           </ToolbarButton>
           <div className="mx-1 h-5 w-px bg-zinc-800" />
-          <ToolbarButton title={t("canvas.zoomOut")} onClick={zoomOut} disabled={!mermaidCode}>
+          <ToolbarButton
+            title={t("canvas.zoomOut")}
+            onClick={zoomOutHandler}
+            disabled={!mermaidCode && !graph}
+          >
             <ZoomOut className="h-4 w-4" />
           </ToolbarButton>
           <span
             className={`w-10 text-center text-[11px] tabular-nums ${
-              mermaidCode ? "text-zinc-400" : "text-zinc-600"
+              mermaidCode || graph ? "text-zinc-400" : "text-zinc-600"
             }`}
           >
             {zoomPct}%
           </span>
-          <ToolbarButton title={t("canvas.zoomIn")} onClick={zoomIn} disabled={!mermaidCode}>
+          <ToolbarButton
+            title={t("canvas.zoomIn")}
+            onClick={zoomInHandler}
+            disabled={!mermaidCode && !graph}
+          >
             <ZoomIn className="h-4 w-4" />
           </ToolbarButton>
-          <ToolbarButton title={t("canvas.fitView")} onClick={() => fit(true)} disabled={!mermaidCode}>
+          <ToolbarButton
+            title={t("canvas.fitView")}
+            onClick={fitHandler}
+            disabled={!mermaidCode && !graph}
+          >
             <Maximize className="h-4 w-4" />
           </ToolbarButton>
           <ToolbarButton title={t("canvas.searchNode")} onClick={onOpenSearch} disabled={!graph}>

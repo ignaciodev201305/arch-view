@@ -103,12 +103,22 @@ function buildJsonSchema(): object {
  * Construye el prompt del sistema de la solicitud de arquitectura
  */
 export function buildArchitectureSystemPrompt(locale: Locale = 'es'): string {
+  const isEn = locale === 'en';
+  const nodeBudgetRule = isEn
+    ? 'Aim for a clean, readable map of 14 to 22 well-grouped nodes (maximum 25). Do not saturate the map with 35-40 nodes; group related components instead of drawing every file.'
+    : 'Apunta a un mapa limpio y legible de 14 a 22 nodos bien agrupados (máximo 25). No satures el mapa con 35-40 nodos; agrupa los componentes relacionados en lugar de dibujar cada archivo.';
+  const docsRule = isEn
+    ? 'Do NOT include documentation example files (docs_src/, docs/, examples/, example/, samples/, benchmarks/, demo/, demos/, tutorials/) or test directories (__tests__/, tests/, test/) as nodes in the main architecture map; they must not consume the node budget.'
+    : 'NO incluyas archivos de ejemplos de documentación (docs_src/, docs/, examples/, example/, samples/, benchmarks/, demo/, demos/, tutorials/) ni directorios de pruebas (__tests__/, tests/, test/) como nodos en el mapa de arquitectura principal; no deben consumir el presupuesto de nodos.';
+  const barrelRule = isEn
+    ? 'Do NOT draw individual "re-export" edges from barrel files (__init__.py, index.ts, mod.rs) to each internal module. Connect only the real entry point when there is a real flow (imports/calls), not mere re-exports.'
+    : 'NO dibujes aristas individuales de "re-export" desde archivos barrel (__init__.py, index.ts, mod.rs) hacia cada módulo interno. Conecta solo el punto de entrada real cuando haya flujo real (imports/llamadas), no meros re-exports.';
   return `Eres un arquitecto de software experto. Tu tarea es analizar el código fuente de un proyecto y generar un grafo arquitectónico en JSON estricto.
 
 REGLAS CRÍTICAS:
 1. SOLO usa rutas de archivo EXACTAS del árbol proporcionado (<file_tree>). NO inventes rutas.
 2. Cada nodo DEBE tener un "summary" de 1-2 frases explicando QUÉ HACE ese componente.
-3. Los "groups" son subsistemas lógicos (máx 15). Los "nodes" son componentes/procesos (máx 60).
+3. Los "groups" son subsistemas lógicos (máx 15). Los "nodes" son componentes/procesos. ${nodeBudgetRule}
 4. Los "edges" representan flujos de datos/control (máx 100). Usa "style": "solid" para llamadas directas, "dashed" para async/eventos.
 5. "evidencePath" debe ser un archivo real donde ocurre la conexión.
 6. IDs: solo minúsculas, números, underscore. Empiezan con letra. Ej: "api_gateway", "user_service".
@@ -116,6 +126,8 @@ REGLAS CRÍTICAS:
 8. El "explanation" (60-120 palabras) resume la arquitectura general.
 9. Prioriza la lógica de negocio y arquitectura interna (controllers/routes, services, repositories/models, integraciones externas). NO crees nodos para herramientas de build, wrappers o lockfiles (Maven/mvnw, Gradle, npm/lockfiles).
 10. ${outputLanguageInstruction(locale)}
+11. ${docsRule}
+12. ${barrelRule}
 
 FORMATO DE SALIDA: JSON válido conforme al schema proporcionado.`;
 }

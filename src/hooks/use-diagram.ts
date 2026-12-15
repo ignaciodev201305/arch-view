@@ -12,6 +12,7 @@ import type {
   SequenceFlowRecord,
   SubsystemWiki,
 } from "../types";
+import { SelectionTracker, type SelectionToken } from "./selection-guard";
 import {
   buildAuditPreview,
   buildExcerpts,
@@ -106,6 +107,10 @@ function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === "AbortError";
 }
 
+function staleSelectionError(): DOMException {
+  return new DOMException("La selección cambió durante la operación.", "AbortError");
+}
+
 function errorMessage(err: unknown): string {
   if (isAbortError(err)) return "Generación cancelada.";
   if (err instanceof Error) return err.message;
@@ -141,7 +146,11 @@ export function useDiagram(): UseDiagramResult {
   const abortRef = useRef<AbortController | null>(null);
   const preparedRef = useRef<PreparedContext | null>(null);
   const scanRef = useRef<ProjectScan | null>(null);
-  const selectSeqRef = useRef(0);
+  const selectionRef = useRef(new SelectionTracker());
+  const isCurrent = useCallback(
+    (token: SelectionToken | null) => selectionRef.current.isCurrent(token),
+    [],
+  );
   const configRef = useRef<AppConfig | null>(null);
   configRef.current = config;
 
@@ -167,13 +176,14 @@ export function useDiagram(): UseDiagramResult {
       return;
     }
     setProjectsLoading(true);
+    const isCurrentRoot = () => configRef.current?.rootDir === rootDir;
     try {
       const list = await invoke<ProjectSummary[]>("list_projects", { rootDir });
-      setProjects(list);
+      if (isCurrentRoot()) setProjects(list);
     } catch (err) {
-      setError(errorMessage(err));
+      if (isCurrentRoot()) setError(errorMessage(err));
     } finally {
-      setProjectsLoading(false);
+      if (isCurrentRoot()) setProjectsLoading(false);
     }
   }, []);
 
@@ -203,6 +213,9 @@ export function useDiagram(): UseDiagramResult {
       configRef.current = saved;
       setConfig(saved);
       if (saved.rootDir !== prevRootDir) {
+        selectionRef.current.clear();
+        abortRef.current?.abort();
+        abortRef.current = null;
         setSelectedProject(null);
         setScan(null);
         scanRef.current = null;
@@ -212,7 +225,16 @@ export function useDiagram(): UseDiagramResult {
         setExplanation(null);
         setCached(null);
         setStale(false);
+        setError(null);
+        setAuditPreview(null);
+        setAuditOpen(false);
+        setSelectedNodeId(null);
+        setActiveSubsystem(null);
+        setCachedWikiGroupIds([]);
+        setActiveSequence(null);
+        setSequenceFlows([]);
         setStatus("idle");
+        setStageDetail("");
         await refreshProjects(saved.rootDir);
       }
     },
@@ -220,7 +242,7 @@ export function useDiagram(): UseDiagramResult {
   );
 
   const selectProject = useCallback(async (project: ProjectSummary) => {
-    const seq = ++selectSeqRef.current;
+    const token = selectionRef.current.select(project.path);
     abortRef.current?.abort();
     abortRef.current = null;
     setSelectedProject(project);
@@ -229,6 +251,8 @@ export function useDiagram(): UseDiagramResult {
     setAuditPreview(null);
     setAuditOpen(false);
     preparedRef.current = null;
+    setScan(null);
+    scanRef.current = null;
     setGraph(null);
     setMermaidCode(null);
     setExplanation(null);
@@ -248,7 +272,7 @@ export function useDiagram(): UseDiagramResult {
         invoke<string[]>("subsystem_wiki_list", { projectPath: project.path }).catch(() => []),
         invoke<SequenceFlowRecord[]>("sequence_flow_list", { projectPath: project.path }).catch(() => []),
       ]);
-      if (selectSeqRef.current !== seq) return;
+      if (!isCurrent(token)) return;
       scanRef.current = scanResult;
       setScan(scanResult);
       setCached(cachedItem);
@@ -266,15 +290,17 @@ export function useDiagram(): UseDiagramResult {
         setStageDetail("");
       }
     } catch (err) {
-      if (selectSeqRef.current !== seq) return;
+      if (!isCurrent(token)) return;
       setStatus("error");
       setError(errorMessage(err));
     }
-  }, [applyCached]);
+  }, [applyCached, isCurrent]);
 
   const prepare = useCallback(async (): Promise<PreparedContext> => {
     const project = selectedProject;
     if (!project) throw new Error("Ningún proyecto seleccionado.");
+    const token = selectionRef.current.token();
+    if (!isCurrent(token)) throw staleSelectionError();
     const cfg = configRef.current;
     if (!cfg?.hasApiKey) throw new Error("Falta la API key de Mistral (ajustes).");
 
@@ -285,6 +311,7 @@ export function useDiagram(): UseDiagramResult {
       scanResult = await invoke<ProjectScan>("scan_project", {
         projectPath: project.path,
       });
+      if (!isCurrent(token)) throw staleSelectionError();
       scanRef.current = scanResult;
       setScan(scanResult);
     }
@@ -300,6 +327,7 @@ export function useDiagram(): UseDiagramResult {
       projectPath: project.path,
       relativePaths: candidatePaths,
     });
+    if (!isCurrent(token)) throw staleSelectionError();
     const firstIndex = buildSourceIndex(candidateFiles, allPaths);
 
     // Pasada 2: seleccionar archivos de contexto usando los inboundCounts y
@@ -314,6 +342,7 @@ export function useDiagram(): UseDiagramResult {
         projectPath: project.path,
         relativePaths: missingPaths,
       });
+      if (!isCurrent(token)) throw staleSelectionError();
       files = { ...candidateFiles, ...extraFiles };
     }
 
@@ -355,10 +384,11 @@ export function useDiagram(): UseDiagramResult {
       readme: scanResult.readme ? redactedReadme.text : null,
       preview,
     };
+    if (!isCurrent(token)) throw staleSelectionError();
     preparedRef.current = prepared;
     setAuditPreview(preview);
     return prepared;
-  }, [selectedProject]);
+  }, [isCurrent, selectedProject]);
 
   const confirmGenerate = useCallback(async (overrideInstructions?: string) => {
     const cfg = configRef.current;
@@ -376,6 +406,7 @@ export function useDiagram(): UseDiagramResult {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const token = selectionRef.current.token();
     setError(null);
     setAuditOpen(false);
 
@@ -384,7 +415,7 @@ export function useDiagram(): UseDiagramResult {
       if (!prepared || prepared.scan.projectPath !== project.path) {
         prepared = await prepare();
       }
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !isCurrent(token)) return;
 
       setStatus("generating");
       setStageDetail("Generando arquitectura con Mistral…");
@@ -400,11 +431,12 @@ export function useDiagram(): UseDiagramResult {
         customInstructions: activeInstructions,
         signal: controller.signal,
         onStage: (stage, detail) => {
+          if (!isCurrent(token)) return;
           setStatus(stage);
           if (detail) setStageDetail(detail);
         },
       });
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !isCurrent(token)) return;
 
       setStatus("compiling");
       setStageDetail("Compilando diagrama Mermaid…");
@@ -422,6 +454,11 @@ export function useDiagram(): UseDiagramResult {
       };
       await invoke("cache_put", { item });
 
+      // La selección pudo cambiar durante el guardado: el caché ya quedó
+      // asociado a project.path, pero el grafo no se publica si ya no
+      // pertenece a la selección vigente.
+      if (!isCurrent(token)) return;
+
       setGraph(graphResult);
       setMermaidCode(mermaid);
       setExplanation(graphResult.explanation);
@@ -437,6 +474,7 @@ export function useDiagram(): UseDiagramResult {
         ),
       );
     } catch (err) {
+      if (!isCurrent(token)) return;
       if (isAbortError(err)) {
         setStatus(cached ? "ready" : "idle");
         setStageDetail("");
@@ -447,20 +485,23 @@ export function useDiagram(): UseDiagramResult {
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
     }
-  }, [cached, prepare, selectedProject]);
+  }, [cached, isCurrent, prepare, selectedProject]);
 
   const openAudit = useCallback(async () => {
+    const token = selectionRef.current.token();
     setError(null);
     try {
       await prepare();
+      if (!isCurrent(token)) return;
       setStatus(cached ? "ready" : "idle");
       setStageDetail("");
       setAuditOpen(true);
     } catch (err) {
+      if (!isCurrent(token)) return;
       setStatus("error");
       setError(errorMessage(err));
     }
-  }, [cached, prepare]);
+  }, [cached, isCurrent, prepare]);
 
   const regenerate = useCallback(async (overrideInstructions?: string) => {
     preparedRef.current = null;
@@ -471,16 +512,18 @@ export function useDiagram(): UseDiagramResult {
     async (instructions: string) => {
       const project = selectedProject;
       if (!project) return;
+      const token = selectionRef.current.token();
       instructionsRef.current = instructions;
       setCustomInstructions(instructions);
       await invoke("instructions_set", {
         projectPath: project.path,
         instructions,
       });
+      if (!isCurrent(token)) return;
       preparedRef.current = null;
       await confirmGenerate(instructions);
     },
-    [confirmGenerate, selectedProject],
+    [confirmGenerate, isCurrent, selectedProject],
   );
 
   const openSubsystem = useCallback(
@@ -489,6 +532,7 @@ export function useDiagram(): UseDiagramResult {
       const cfg = configRef.current;
       const mainGraph = graph;
       if (!project || !mainGraph) return;
+      const token = selectionRef.current.token();
 
       const group = mainGraph.groups.find((g) => g.id === groupId);
       const groupLabel = group?.label ?? groupId;
@@ -498,6 +542,7 @@ export function useDiagram(): UseDiagramResult {
       let scanResult = scanRef.current;
       if (!scanResult || scanResult.projectPath !== project.path) {
         scanResult = await invoke<ProjectScan>("scan_project", { projectPath: project.path });
+        if (!isCurrent(token)) return;
         scanRef.current = scanResult;
         setScan(scanResult);
       }
@@ -507,6 +552,7 @@ export function useDiagram(): UseDiagramResult {
           projectPath: project.path,
           groupId,
         }).catch(() => null);
+        if (!isCurrent(token)) return;
         if (cachedWiki) {
           try {
             const subGraph = JSON.parse(cachedWiki.graphJson) as ArchitectureGraph;
@@ -561,7 +607,7 @@ export function useDiagram(): UseDiagramResult {
           projectPath: project.path,
           relativePaths: filesToRead,
         });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !isCurrent(token)) return;
 
         const index = buildSourceIndex(files, allPaths);
         const excerpts = buildExcerpts(files, filesToRead, index.indexText);
@@ -581,11 +627,12 @@ export function useDiagram(): UseDiagramResult {
           knownPaths: new Set(allPaths),
           signal: controller.signal,
           onStage: (stage, detail) => {
+            if (!isCurrent(token)) return;
             setStatus(stage);
             if (detail) setStageDetail(detail);
           },
         });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !isCurrent(token)) return;
 
         const subMermaid = compileGraphToMermaid(result.graph);
         const item: SubsystemWiki = {
@@ -600,6 +647,8 @@ export function useDiagram(): UseDiagramResult {
         };
         await invoke("subsystem_wiki_put", { item });
 
+        if (!isCurrent(token)) return;
+
         setActiveSubsystem({
           groupId,
           groupLabel,
@@ -612,6 +661,7 @@ export function useDiagram(): UseDiagramResult {
         setStatus("ready");
         setStageDetail("");
       } catch (err) {
+        if (!isCurrent(token)) return;
         if (isAbortError(err)) {
           setStatus("ready");
           setStageDetail("");
@@ -623,7 +673,7 @@ export function useDiagram(): UseDiagramResult {
         if (abortRef.current === controller) abortRef.current = null;
       }
     },
-    [graph, selectedProject],
+    [graph, isCurrent, selectedProject],
   );
 
   const exitSubsystem = useCallback(() => {
@@ -635,11 +685,12 @@ export function useDiagram(): UseDiagramResult {
     async (flowKey: string) => {
       const project = selectedProject;
       if (!project) return;
+      const token = selectionRef.current.token();
       const record = await invoke<SequenceFlowRecord | null>("sequence_flow_get", {
         projectPath: project.path,
         flowKey,
       }).catch(() => null);
-      if (!record) return;
+      if (!record || !isCurrent(token)) return;
       try {
         const sequence = JSON.parse(record.sequenceJson) as SequenceDiagram;
         const currentHash = scanRef.current?.treeHash ?? record.treeHash;
@@ -652,10 +703,10 @@ export function useDiagram(): UseDiagramResult {
           stale: record.treeHash !== currentHash,
         });
       } catch {
-        setError("No se pudo abrir el flujo guardado.");
+        if (isCurrent(token)) setError("No se pudo abrir el flujo guardado.");
       }
     },
-    [selectedProject],
+    [isCurrent, selectedProject],
   );
 
   const traceFlow = useCallback(
@@ -667,12 +718,14 @@ export function useDiagram(): UseDiagramResult {
       if (!trimmedQuery) return;
 
       const flowKey = normalizeFlowKey(trimmedQuery);
+      const token = selectionRef.current.token();
       setError(null);
       setSelectedNodeId(null);
 
       let scanResult = scanRef.current;
       if (!scanResult || scanResult.projectPath !== project.path) {
         scanResult = await invoke<ProjectScan>("scan_project", { projectPath: project.path });
+        if (!isCurrent(token)) return;
         scanRef.current = scanResult;
         setScan(scanResult);
       }
@@ -682,6 +735,7 @@ export function useDiagram(): UseDiagramResult {
           projectPath: project.path,
           flowKey,
         }).catch(() => null);
+        if (!isCurrent(token)) return;
         if (existing) {
           try {
             const sequence = JSON.parse(existing.sequenceJson) as SequenceDiagram;
@@ -724,7 +778,7 @@ export function useDiagram(): UseDiagramResult {
           projectPath: project.path,
           relativePaths: filesToRead,
         });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !isCurrent(token)) return;
 
         const index = buildSourceIndex(files, allPaths);
         const excerpts = buildExcerpts(files, filesToRead, index.indexText);
@@ -746,11 +800,12 @@ export function useDiagram(): UseDiagramResult {
           knownPaths: new Set(allPaths),
           signal: controller.signal,
           onStage: (stage, detail) => {
+            if (!isCurrent(token)) return;
             setStatus(stage);
             if (detail) setStageDetail(detail);
           },
         });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !isCurrent(token)) return;
 
         const seqMermaid = compileSequenceToMermaid(sequence);
         const record: SequenceFlowRecord = {
@@ -764,6 +819,8 @@ export function useDiagram(): UseDiagramResult {
           updatedAt: Date.now(),
         };
         await invoke("sequence_flow_put", { item: record });
+
+        if (!isCurrent(token)) return;
 
         setActiveSubsystem(null);
         setActiveSequence({
@@ -779,6 +836,7 @@ export function useDiagram(): UseDiagramResult {
         setStatus("ready");
         setStageDetail("");
       } catch (err) {
+        if (!isCurrent(token)) return;
         if (isAbortError(err)) {
           setStatus("ready");
           setStageDetail("");
@@ -790,18 +848,20 @@ export function useDiagram(): UseDiagramResult {
         if (abortRef.current === controller) abortRef.current = null;
       }
     },
-    [graph, selectedProject],
+    [graph, isCurrent, selectedProject],
   );
 
   const deleteSequenceFlow = useCallback(
     async (flowKey: string) => {
       const project = selectedProject;
       if (!project) return;
+      const token = selectionRef.current.token();
       await invoke("sequence_flow_delete", { projectPath: project.path, flowKey });
+      if (!isCurrent(token)) return;
       setSequenceFlows((prev) => prev.filter((f) => f.flowKey !== flowKey));
       setActiveSequence((prev) => (prev?.record.flowKey === flowKey ? null : prev));
     },
-    [selectedProject],
+    [isCurrent, selectedProject],
   );
 
   const exitSequence = useCallback(() => {

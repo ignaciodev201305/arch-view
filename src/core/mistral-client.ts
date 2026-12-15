@@ -1,6 +1,18 @@
 import type { AiProvider, ArchitectureGraph, GenerationStage } from '../types';
+import type { Locale } from '../i18n/types';
 import { ArchitectureGraphSchema } from './graph-schema';
 import { effectiveCustomInstructions } from './source-excerpt';
+
+/**
+ * Instrucción de idioma de salida para el LLM. El idioma por defecto es
+ * español (`'es'`) para no cambiar el comportamiento histórico; con `'en'`
+ * títulos, etiquetas, descripciones y resúmenes se piden en inglés.
+ */
+export function outputLanguageInstruction(locale: Locale = 'es'): string {
+  return locale === 'en'
+    ? 'OUTPUT LANGUAGE: write "explanation", group labels, node labels, summaries and edge labels in English.'
+    : 'IDIOMA DE SALIDA: escribe "explanation", los label de groups y nodes, los summary y los label de edges en español.';
+}
 
 export const MISTRAL_API_URL = 'https://api.mistral.ai/v1/chat/completions';
 export const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
@@ -90,7 +102,7 @@ function buildJsonSchema(): object {
 /**
  * Construye el prompt del sistema de la solicitud de arquitectura
  */
-export function buildArchitectureSystemPrompt(): string {
+export function buildArchitectureSystemPrompt(locale: Locale = 'es'): string {
   return `Eres un arquitecto de software experto. Tu tarea es analizar el código fuente de un proyecto y generar un grafo arquitectónico en JSON estricto.
 
 REGLAS CRÍTICAS:
@@ -103,6 +115,7 @@ REGLAS CRÍTICAS:
 7. Shapes: "box" (servicio/componente), "database" (BD), "queue" (cola/mensajería), "document" (archivo/config), "circle" (actor externo), "hexagon" (pipeline/motor).
 8. El "explanation" (60-120 palabras) resume la arquitectura general.
 9. Prioriza la lógica de negocio y arquitectura interna (controllers/routes, services, repositories/models, integraciones externas). NO crees nodos para herramientas de build, wrappers o lockfiles (Maven/mvnw, Gradle, npm/lockfiles).
+10. ${outputLanguageInstruction(locale)}
 
 FORMATO DE SALIDA: JSON válido conforme al schema proporcionado.`;
 }
@@ -116,26 +129,39 @@ export function buildUserPrompt(params: {
   readme: string | null;
   sourceFilesText: string;
   customInstructions?: string;
+  locale?: Locale;
 }): string {
   const { projectName, treeText, readme, sourceFilesText, customInstructions } = params;
+  const locale = params.locale ?? 'es';
+  const isEn = locale === 'en';
 
-  let prompt = `Proyecto: ${projectName}\n\n`;
-  prompt += `=== ÁRBOL DE ARCHIVOS ===\n${treeText}\n\n`;
+  let prompt = isEn ? `Project: ${projectName}\n\n` : `Proyecto: ${projectName}\n\n`;
+  prompt += isEn
+    ? `=== FILE TREE ===\n${treeText}\n\n`
+    : `=== ÁRBOL DE ARCHIVOS ===\n${treeText}\n\n`;
 
   if (readme) {
     const trimmedReadme = readme.length > 8500 ? readme.slice(0, 8500) + '\n... (truncated)' : readme;
     prompt += `=== README ===\n${trimmedReadme}\n\n`;
   }
 
-  prompt += `=== ARCHIVOS FUENTE (EXCERPTS + SOURCE INDEX) ===\n${sourceFilesText}\n\n`;
+  prompt += isEn
+    ? `=== SOURCE FILES (EXCERPTS + SOURCE INDEX) ===\n${sourceFilesText}\n\n`
+    : `=== ARCHIVOS FUENTE (EXCERPTS + SOURCE INDEX) ===\n${sourceFilesText}\n\n`;
 
   const includedCustomInstructions = effectiveCustomInstructions(customInstructions);
   if (includedCustomInstructions) {
-    prompt += `=== INSTRUCCIONES PERSONALIZADAS DEL USUARIO ===\n${includedCustomInstructions}\n\n`;
-    prompt += `Nota: respeta siempre las reglas del schema y usa solo rutas reales del árbol proporcionado.\n\n`;
+    prompt += isEn
+      ? `=== USER CUSTOM INSTRUCTIONS ===\n${includedCustomInstructions}\n\n`
+      : `=== INSTRUCCIONES PERSONALIZADAS DEL USUARIO ===\n${includedCustomInstructions}\n\n`;
+    prompt += isEn
+      ? `Note: always follow the schema rules and use only real paths from the provided tree.\n\n`
+      : `Nota: respeta siempre las reglas del schema y usa solo rutas reales del árbol proporcionado.\n\n`;
   }
 
-  prompt += `Genera el grafo arquitectónico JSON ahora.`;
+  prompt += isEn
+    ? `Generate the architecture graph JSON now, with titles, labels, descriptions/summaries and explanation in English.`
+    : `Genera el grafo arquitectónico JSON ahora.`;
 
   return prompt;
 }
@@ -285,6 +311,8 @@ export async function generateArchitectureGraph(params: {
   systemPrompt?: string;
   /** Prompt de usuario exacto ya aprobado; si falta, se construye desde los campos. */
   userPrompt?: string;
+  /** Idioma de salida del grafo (títulos/etiquetas/resúmenes). Por defecto `'es'`. */
+  locale?: Locale;
   knownPaths: Set<string>;
   onStage?: (stage: GenerationStage, detail?: string) => void;
   signal?: AbortSignal;
@@ -303,10 +331,11 @@ export async function generateArchitectureGraph(params: {
     signal,
   } = params;
 
-  const systemPrompt = params.systemPrompt ?? buildArchitectureSystemPrompt();
+  const locale = params.locale ?? 'es';
+  const systemPrompt = params.systemPrompt ?? buildArchitectureSystemPrompt(locale);
   const userPrompt =
     params.userPrompt ??
-    buildUserPrompt({ projectName, treeText, readme, sourceFilesText, customInstructions });
+    buildUserPrompt({ projectName, treeText, readme, sourceFilesText, customInstructions, locale });
   const jsonSchema = buildJsonSchema();
 
   let lastGraph: unknown = null;
@@ -342,7 +371,10 @@ export async function generateArchitectureGraph(params: {
       onStage?.('repairing', `Validation errors: ${result.errors.join('; ')}`);
 
       // Construir prompt de reparación
-      const repairPrompt = `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastGraph, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map(e => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido.`;
+      const repairPrompt =
+        locale === 'en'
+          ? `${userPrompt}\n\n=== PREVIOUS FAILED ATTEMPT ===\n${JSON.stringify(lastGraph, null, 2)}\n\n=== VALIDATION ERRORS ===\n${lastErrors.map(e => `- ${e}`).join('\n')}\n\nFix the errors and return ONLY the valid JSON, with titles, labels, summaries and explanation in English.`
+          : `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastGraph, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map(e => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido.`;
 
       // Reintentar con feedback
       const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal, provider);
@@ -395,7 +427,26 @@ export function buildSubsystemWikiJsonSchema(): object {
 /**
  * Construye el prompt del sistema para la mini-wiki de subsistema
  */
-export function buildSubsystemWikiSystemPrompt(): string {
+export function buildSubsystemWikiSystemPrompt(locale: Locale = 'es'): string {
+  if (locale === 'en') {
+    return `You are an expert software architect. Your task is to document ONE specific subsystem of a project (drill-down) and return strict JSON with two fields: "markdown" and "graph".
+
+CRITICAL RULES:
+1. "markdown": clear, structured technical documentation in English, with these sections (Markdown headings):
+   - ## Purpose
+   - ## Step-by-Step Internal Flow
+   - ## Key Files
+   - ## Contracts/Dependencies
+   Describe only what follows from the provided tree and source files; do not invent behavior.
+2. "graph": an ArchitectureGraph sub-diagram focused ONLY on that subsystem (max. ~16 nodes, 1-3 groups). Its "explanation" (40-100 words) summarizes that subsystem, not the whole project. Write titles, labels, summaries and explanation in English.
+3. Use ONLY EXACT file paths from the provided tree (<file_tree>). Do not invent paths. Prioritize the subsystem's focal paths.
+4. Each node MUST have a 1-2 sentence "summary" explaining WHAT that component does.
+5. "edges" represent internal data/control flows or flows to direct dependencies. Use "style": "solid" for direct calls, "dashed" for async/events. "evidencePath" must be a real file where the connection occurs.
+6. IDs: lowercase letters, numbers, underscore only. Start with a letter. E.g.: "api_gateway", "user_service".
+7. Shapes: "box" (service/component), "database" (DB), "queue" (queue/messaging), "document" (file/config), "circle" (external actor), "hexagon" (pipeline/engine).
+
+OUTPUT FORMAT: valid JSON per the provided schema, with exactly the fields "markdown" and "graph".`;
+  }
   return `Eres un arquitecto de software experto. Tu tarea es documentar UN subsistema concreto de un proyecto (drill-down) y devolver un JSON estricto con dos campos: "markdown" y "graph".
 
 REGLAS CRÍTICAS:
@@ -424,8 +475,24 @@ export function buildSubsystemWikiUserPrompt(params: {
   focusPaths: string[];
   treeText: string;
   sourceFilesText: string;
+  locale?: Locale;
 }): string {
   const { projectName, groupLabel, focusPaths, treeText, sourceFilesText } = params;
+  const locale = params.locale ?? 'es';
+
+  if (locale === 'en') {
+    let prompt = `Project: ${projectName}\n\n`;
+    prompt += `Subsystem (drill-down): ${groupLabel}\n\n`;
+    prompt += `=== SUBSYSTEM FOCAL PATHS ===\n`;
+    prompt +=
+      focusPaths.length > 0
+        ? `${focusPaths.map((path) => `- ${path}`).join('\n')}\n\n`
+        : `No explicit focal paths; infer the subsystem from the tree and source files.\n\n`;
+    prompt += `=== FILE TREE ===\n${treeText}\n\n`;
+    prompt += `=== SOURCE FILES (EXCERPTS + SOURCE INDEX) ===\n${sourceFilesText}\n\n`;
+    prompt += `Generate the JSON { markdown, graph } now: markdown in English with the sections Purpose, Step-by-Step Internal Flow, Key Files and Contracts/Dependencies, and a graph focused on this subsystem (max. ~16 nodes, titles/labels/summaries/explanation in English, only real paths from the tree).`;
+    return prompt;
+  }
 
   let prompt = `Proyecto: ${projectName}\n\n`;
   prompt += `Subsistema (drill-down): ${groupLabel}\n\n`;
@@ -447,10 +514,18 @@ export function buildSubsystemWikiUserPrompt(params: {
  */
 function parseSubsystemWiki(
   raw: unknown,
-  knownPaths: Set<string>
+  knownPaths: Set<string>,
+  locale: Locale = 'es'
 ): { ok: true; markdown: string; graph: ArchitectureGraph } | { ok: false; errors: string[] } {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return { ok: false, errors: ['respuesta: se esperaba un objeto JSON con markdown y graph'] };
+    return {
+      ok: false,
+      errors: [
+        locale === 'en'
+          ? 'response: a JSON object with markdown and graph was expected'
+          : 'respuesta: se esperaba un objeto JSON con markdown y graph',
+      ],
+    };
   }
 
   const record = raw as Record<string, unknown>;
@@ -460,7 +535,11 @@ function parseSubsystemWiki(
   if (typeof record.markdown === 'string' && record.markdown.trim().length > 0) {
     markdown = record.markdown.trim();
   } else {
-    errors.push('markdown: se requiere una cadena no vacía en español');
+    errors.push(
+      locale === 'en'
+        ? 'markdown: a non-empty string in English is required'
+        : 'markdown: se requiere una cadena no vacía en español'
+    );
   }
 
   const graphResult = validateAndCleanGraphWithFeedback(record.graph, knownPaths, []);
@@ -489,6 +568,8 @@ export async function generateSubsystemWiki(params: {
   knownPaths: Set<string>;
   /** Proveedor explícito para el proxy de Tauri (sin él, Rust usa el configurado). */
   provider?: AiProvider;
+  /** Idioma de salida de la mini-wiki y del sub-grafo. Por defecto `'es'`. */
+  locale?: Locale;
   onStage?: (stage: GenerationStage, detail?: string) => void;
   signal?: AbortSignal;
 }): Promise<{ markdown: string; graph: ArchitectureGraph }> {
@@ -506,13 +587,15 @@ export async function generateSubsystemWiki(params: {
     signal,
   } = params;
 
-  const systemPrompt = buildSubsystemWikiSystemPrompt();
+  const locale = params.locale ?? 'es';
+  const systemPrompt = buildSubsystemWikiSystemPrompt(locale);
   const userPrompt = buildSubsystemWikiUserPrompt({
     projectName,
     groupLabel,
     focusPaths,
     treeText,
     sourceFilesText,
+    locale,
   });
   const jsonSchema = buildSubsystemWikiJsonSchema();
 
@@ -535,7 +618,7 @@ export async function generateSubsystemWiki(params: {
         throw new Error(`Invalid JSON response from model (len=${responseText.length}): ${preview}`);
       }
 
-      const result = parseSubsystemWiki(parsed, knownPaths);
+      const result = parseSubsystemWiki(parsed, knownPaths, locale);
 
       if (result.ok) {
         onStage?.('compiling');
@@ -546,7 +629,10 @@ export async function generateSubsystemWiki(params: {
       lastErrors = result.errors;
       onStage?.('repairing', `Validation errors: ${result.errors.join('; ')}`);
 
-      const repairPrompt = `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastResponse, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido { markdown, graph }.`;
+      const repairPrompt =
+        locale === 'en'
+          ? `${userPrompt}\n\n=== PREVIOUS FAILED ATTEMPT ===\n${JSON.stringify(lastResponse, null, 2)}\n\n=== VALIDATION ERRORS ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nFix the errors and return ONLY the valid JSON { markdown, graph }, with markdown and graph text in English.`
+          : `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastResponse, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido { markdown, graph }.`;
 
       const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal, provider);
 
@@ -556,7 +642,7 @@ export async function generateSubsystemWiki(params: {
         throw new Error('Invalid JSON in repair response');
       }
 
-      const retryResult = parseSubsystemWiki(parsed, knownPaths);
+      const retryResult = parseSubsystemWiki(parsed, knownPaths, locale);
       if (retryResult.ok) {
         onStage?.('compiling');
         return { markdown: retryResult.markdown, graph: retryResult.graph };

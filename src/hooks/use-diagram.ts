@@ -36,6 +36,7 @@ import {
   selectFilesForContext,
   selectFilesForFlow,
 } from "../core";
+import { useContextLocale, type Locale } from "../i18n";
 
 export interface ActiveSubsystem {
   groupId: string;
@@ -72,6 +73,7 @@ interface PreparedContext {
   customInstructions: string;
   systemPrompt: string;
   userPrompt: string;
+  locale: Locale;
 }
 
 export interface UseDiagramResult {
@@ -132,7 +134,14 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
-export function useDiagram(): UseDiagramResult {
+export interface UseDiagramOptions {
+  /** Idioma de salida de la IA; si falta, se usa el del `I18nProvider` o `'es'`. */
+  locale?: Locale;
+}
+
+export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
+  const contextLocale = useContextLocale();
+  const locale: Locale = options?.locale ?? contextLocale ?? "es";
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [configLoaded, setConfigLoaded] = useState(false);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
@@ -393,7 +402,7 @@ export function useDiagram(): UseDiagramResult {
 
     // Snapshot único: los prompts aprobados se construyen una sola vez desde
     // las piezas preparadas y alimentan tanto la vista previa como el envío.
-    const systemPrompt = buildArchitectureSystemPrompt();
+    const systemPrompt = buildArchitectureSystemPrompt(locale);
     const customInstructions = effectiveCustomInstructions(instructionsRef.current);
     const readmeText = scanResult.readme ? redactedReadme.text : null;
     const userPrompt = buildUserPrompt({
@@ -402,6 +411,7 @@ export function useDiagram(): UseDiagramResult {
       readme: readmeText,
       sourceFilesText: excerpts.sourceFilesText,
       customInstructions,
+      locale,
     });
 
     const preview = buildAuditPreview(
@@ -442,12 +452,13 @@ export function useDiagram(): UseDiagramResult {
       customInstructions,
       systemPrompt,
       userPrompt,
+      locale,
     };
     if (!isCurrent(token)) throw staleSelectionError();
     preparedRef.current = prepared;
     setAuditPreview(preview);
     return prepared;
-  }, [isCurrent, selectedProject]);
+  }, [isCurrent, locale, selectedProject]);
 
   const confirmGenerate = useCallback(async (overrideInstructions?: string) => {
     const cfg = configRef.current;
@@ -475,7 +486,9 @@ export function useDiagram(): UseDiagramResult {
       if (prepared && prepared.projectPath === project.path) {
         // Hay una aprobación previa: solo se envía si el snapshot sigue
         // vigente (proyecto, proveedor, modelo, instrucciones y árbol).
-        const approvalCurrent = isAuditApprovalCurrent(prepared.preview, {
+        const approvalCurrent =
+          prepared.locale === locale &&
+          isAuditApprovalCurrent(prepared.preview, {
           projectPath: project.path,
           provider,
           model: resolveModelForProvider(provider, cfg.model),
@@ -516,6 +529,7 @@ export function useDiagram(): UseDiagramResult {
         sourceFilesText: prepared.sourceFilesText,
         knownPaths: new Set(prepared.scan.files.map((f) => f.path)),
         customInstructions: prepared.customInstructions,
+        locale: prepared.locale,
         signal: controller.signal,
         onStage: (stage, detail) => {
           if (!isCurrent(token)) return;
@@ -717,6 +731,7 @@ export function useDiagram(): UseDiagramResult {
           treeText: selection.treeText,
           sourceFilesText: excerpts.sourceFilesText,
           knownPaths: new Set(allPaths),
+          locale,
           signal: controller.signal,
           onStage: (stage, detail) => {
             if (!isCurrent(token)) return;
@@ -765,7 +780,7 @@ export function useDiagram(): UseDiagramResult {
         if (abortRef.current === controller) abortRef.current = null;
       }
     },
-    [graph, isCurrent, selectedProject],
+    [graph, isCurrent, locale, selectedProject],
   );
 
   const exitSubsystem = useCallback(() => {
@@ -897,6 +912,7 @@ export function useDiagram(): UseDiagramResult {
           treeText: selection.treeText,
           sourceFilesText: excerpts.sourceFilesText,
           knownPaths: new Set(allPaths),
+          locale,
           signal: controller.signal,
           onStage: (stage, detail) => {
             if (!isCurrent(token)) return;
@@ -947,7 +963,7 @@ export function useDiagram(): UseDiagramResult {
         if (abortRef.current === controller) abortRef.current = null;
       }
     },
-    [graph, isCurrent, selectedProject],
+    [graph, isCurrent, locale, selectedProject],
   );
 
   const deleteSequenceFlow = useCallback(

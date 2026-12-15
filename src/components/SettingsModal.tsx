@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, Eye, EyeOff, FolderOpen, HelpCircle, Loader2, Search, X } from "lucide-react";
 import type { AiProvider, AppConfig } from "../types";
+import { useI18n, type Locale } from "../i18n";
 
 const MISTRAL_MODELS = [
   { value: "mistral-large-latest", label: "mistral-large-latest (recomendado)" },
@@ -26,6 +27,7 @@ interface SettingsModalProps {
 }
 
 export default function SettingsModal({ open, config, onSave, onClose }: SettingsModalProps) {
+  const { t, locale, setLocale } = useI18n();
   const [rootDir, setRootDir] = useState("");
   const [provider, setProvider] = useState<AiProvider>("mistral");
   const [mistralApiKey, setMistralApiKey] = useState("");
@@ -134,12 +136,12 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Ajustes"
+        aria-label={t("settings.title")}
         className="w-full max-w-md overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
-          <h2 className="text-sm font-semibold text-zinc-100">Ajustes</h2>
+          <h2 className="text-sm font-semibold text-zinc-100">{t("settings.title")}</h2>
           <button
             type="button"
             onClick={onClose}
@@ -152,30 +154,30 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
         <div className="space-y-4 px-5 py-4">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-400">
-              Carpeta raíz de proyectos
+              {t("settings.rootDirLabel")}
             </label>
             <div className="flex gap-2">
               <input
                 value={rootDir}
                 onChange={(e) => setRootDir(e.target.value)}
-                placeholder="/ruta/a/carpeta/raíz"
+                placeholder={t("settings.rootDirPlaceholder")}
                 className="w-full rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-zinc-600"
               />
               <button
                 type="button"
                 onClick={pickDir}
-                title="Elegir carpeta"
+                title={t("settings.chooseFolder")}
                 className="flex shrink-0 items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 text-xs text-zinc-300 transition-colors hover:border-zinc-600"
               >
                 <FolderOpen className="h-3.5 w-3.5" />
-                Elegir
+                {t("settings.chooseFolder")}
               </button>
             </div>
           </div>
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-400">
-              Proveedor de IA
+              {t("settings.aiProvider")}
             </label>
             <div className="grid grid-cols-2 gap-1.5">
               {(["mistral", "openrouter"] as const).map((p) => (
@@ -204,12 +206,13 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-400">
-              {provider === "openrouter" ? "OpenRouter API Key" : "Mistral API Key"}
+              {provider === "openrouter"
+                ? t("settings.openrouterApiKey")
+                : t("settings.mistralApiKey")}
             </label>
             {config?.hasApiKey && (
               <p className="mb-1.5 rounded-md border border-emerald-900/50 bg-emerald-950/40 px-2 py-1 text-[11px] text-emerald-300">
-                Clave guardada (••••{config.apiKeyLast4 ?? "????"}) — deja el campo
-                vacío para mantenerla
+                {t("settings.keySaved", { last4: config.apiKeyLast4 ?? "????" })}
               </p>
             )}
             <div className="flex gap-2">
@@ -219,7 +222,7 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
                 onChange={(e) => setMistralApiKey(e.target.value)}
                 placeholder={
                   config?.hasApiKey
-                    ? "Nueva clave (opcional)"
+                    ? t("settings.newKeyOptional")
                     : provider === "openrouter"
                       ? "sk-or-v1-…"
                       : "sk-…"
@@ -230,7 +233,7 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
               <button
                 type="button"
                 onClick={() => setShowKey((v) => !v)}
-                title={showKey ? "Ocultar clave" : "Mostrar clave"}
+                title={showKey ? t("settings.hideKey") : t("settings.showKey")}
                 className="shrink-0 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 text-zinc-400 transition-colors hover:border-zinc-600 hover:text-zinc-200"
               >
                 {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -240,7 +243,9 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-400">
-              {provider === "openrouter" ? "Modelo de OpenRouter" : "Modelo de Mistral"}
+              {provider === "openrouter"
+                ? t("settings.openrouterModel")
+                : t("settings.mistralModel")}
             </label>
             <div className="relative">
               <button
@@ -251,7 +256,7 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
                 }}
                 className="flex w-full items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-left font-mono text-xs text-zinc-200 transition-colors hover:border-zinc-700 focus:border-zinc-600 focus:outline-none"
               >
-                <span className="truncate">{model || "Seleccionar modelo…"}</span>
+                <span className="truncate">{model || t("settings.selectModel")}</span>
                 {modelsLoading ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-zinc-500" />
                 ) : (
@@ -285,7 +290,13 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
                           setModelDropdownOpen(false);
                         }
                       }}
-                      placeholder={`Buscar entre ${availableModels.length || (provider === "openrouter" ? OPENROUTER_SUGGESTIONS.length : MISTRAL_MODELS.length)} modelos…`}
+                      placeholder={t("settings.searchModels", {
+                        count:
+                          availableModels.length ||
+                          (provider === "openrouter"
+                            ? OPENROUTER_SUGGESTIONS.length
+                            : MISTRAL_MODELS.length),
+                      })}
                       className="w-full bg-transparent text-xs text-zinc-200 placeholder-zinc-500 outline-none"
                     />
                   </div>
@@ -301,10 +312,10 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
                             }}
                             className="text-indigo-400 hover:underline"
                           >
-                            Usar «{modelSearch.trim()}»
+                            {t("settings.useCustomModel", { query: modelSearch.trim() })}
                           </button>
                         ) : (
-                          "Sin coincidencias"
+                          t("settings.noMatches")
                         )}
                       </li>
                     ) : (
@@ -336,27 +347,47 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
 
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-zinc-400">
-              Comando del editor
+              {t("settings.editorCommand")}
               <span
-                title='Comando de terminal para "Abrir en editor". Ej: code (VS Code), cursor, zed o xdg-open.'
+                title={t("settings.editorCommandHint")}
                 className="group relative inline-flex cursor-help items-center text-zinc-500 hover:text-zinc-300"
               >
                 <HelpCircle className="h-3.5 w-3.5" />
                 <span className="pointer-events-none absolute bottom-full left-1/2 z-10 mb-1.5 hidden w-56 -translate-x-1/2 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-normal leading-snug text-zinc-300 shadow-lg group-hover:block">
-                  Comando para &quot;Abrir en editor&quot;. Ej:{" "}
-                  <code className="font-mono text-indigo-300">code</code> (VS Code),{" "}
-                  <code className="font-mono text-indigo-300">cursor</code>,{" "}
-                  <code className="font-mono text-indigo-300">zed</code> o{" "}
-                  <code className="font-mono text-indigo-300">xdg-open</code>.
+                  {t("settings.editorCommandHint")}
                 </span>
               </span>
             </label>
             <input
               value={editorCmd}
               onChange={(e) => setEditorCmd(e.target.value)}
-              placeholder="code | cursor | xdg-open"
+              placeholder={t("settings.editorCommandPlaceholder")}
               className="w-full rounded-md border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-zinc-600"
             />
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-zinc-400">
+              {t("settings.language")}
+            </label>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(["en", "es"] as Locale[]).map((l) => (
+                <button
+                  key={l}
+                  type="button"
+                  onClick={() => setLocale(l)}
+                  className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    locale === l
+                      ? "border-indigo-500/60 bg-indigo-500/15 text-indigo-300"
+                      : "border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  }`}
+                >
+                  {l === "en"
+                    ? t("settings.languageEnglish")
+                    : t("settings.languageSpanish")}
+                </button>
+              ))}
+            </div>
           </div>
 
           {error && <p className="text-xs text-red-400">{error}</p>}
@@ -368,7 +399,7 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
             onClick={onClose}
             className="rounded-md px-3 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
           >
-            Cancelar
+            {t("common.cancel")}
           </button>
           <button
             type="button"
@@ -376,7 +407,7 @@ export default function SettingsModal({ open, config, onSave, onClose }: Setting
             disabled={saving}
             className="rounded-md bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {saving ? "Guardando…" : "Guardar"}
+            {saving ? t("common.saving") : t("common.save")}
           </button>
         </div>
       </div>

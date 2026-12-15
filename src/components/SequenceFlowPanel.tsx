@@ -2,6 +2,7 @@ import { ArrowLeft, ExternalLink, FileCode2, GitCommitHorizontal, RefreshCw, Tra
 import type { SequenceDiagram } from "../types";
 import CopyAgentContextButton from "./CopyAgentContextButton";
 import { formatSequenceContextForAgent } from "../core/agent-context";
+import { useI18n } from "../i18n";
 
 interface SequenceFlowPanelProps {
   sequence: SequenceDiagram;
@@ -28,6 +29,7 @@ export default function SequenceFlowPanel({
   onOpenFile,
   onClose,
 }: SequenceFlowPanelProps) {
+  const { t, locale } = useI18n();
   const participantLabels = new Map<string, string>();
   for (const p of sequence.participants) {
     participantLabels.set(p.id, p.label);
@@ -43,7 +45,7 @@ export default function SequenceFlowPanel({
             className="mb-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 transition-colors hover:text-indigo-300"
           >
             <ArrowLeft className="h-3 w-3" />
-            Volver al mapa completo
+            {t("sequence.backToOverview")}
           </button>
           <div className="flex items-center gap-1.5">
             <GitCommitHorizontal className="h-4 w-4 shrink-0 text-indigo-400" />
@@ -62,21 +64,21 @@ export default function SequenceFlowPanel({
             )}
             {stale && (
               <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                código cambió
+                {t("sequence.codeChanged")}
               </span>
             )}
           </div>
         </div>
         <div className="flex items-center gap-1">
           <CopyAgentContextButton
-            getText={() => formatSequenceContextForAgent({ sequence, query })}
-            title="Copiar flujo de secuencia para agente"
+            getText={() => formatSequenceContextForAgent({ sequence, query, locale })}
+            title={t("sequence.copyFlowContext")}
           />
           <button
             type="button"
             disabled={busy}
             onClick={onRegenerate}
-            title="Regenerar secuencia"
+            title={t("sequence.regenerate")}
             className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200 disabled:opacity-40"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
@@ -85,7 +87,7 @@ export default function SequenceFlowPanel({
             type="button"
             disabled={busy}
             onClick={onDelete}
-            title="Eliminar flujo guardado"
+            title={t("sequence.deleteSavedFlow")}
             className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-red-950/60 hover:text-red-400 disabled:opacity-40"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -93,7 +95,7 @@ export default function SequenceFlowPanel({
           <button
             type="button"
             onClick={onClose}
-            title="Ocultar panel"
+            title={t("sequence.hidePanel")}
             className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
@@ -107,7 +109,7 @@ export default function SequenceFlowPanel({
         <div>
           <h3 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
             <Users className="h-3.5 w-3.5" />
-            Participantes ({sequence.participants.length})
+            {t("sequence.participantsCount", { count: sequence.participants.length })}
           </h3>
           <ul className="space-y-1">
             {sequence.participants.map((p) => (
@@ -120,14 +122,14 @@ export default function SequenceFlowPanel({
                   {p.path ? (
                     <p className="truncate font-mono text-[10px] text-zinc-500">{p.path}</p>
                   ) : (
-                    <p className="text-[10px] text-zinc-600">Actor / sistema externo</p>
+                    <p className="text-[10px] text-zinc-600">{t("sequence.externalActor")}</p>
                   )}
                 </div>
                 {p.path && (
                   <button
                     type="button"
                     onClick={() => onOpenFile(p.path!)}
-                    title="Abrir en editor"
+                    title={t("sequence.openInEditor")}
                     className="shrink-0 rounded p-1 text-indigo-400 transition-colors hover:bg-indigo-500/15 hover:text-indigo-300"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
@@ -141,7 +143,7 @@ export default function SequenceFlowPanel({
         <div className="border-t border-zinc-800 pt-3">
           <h3 className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
             <FileCode2 className="h-3.5 w-3.5" />
-            Pasos ({sequence.steps.length})
+            {t("sequence.stepsCount", { count: sequence.steps.length })}
           </h3>
           <ol className="space-y-1.5">
             {sequence.steps.map((step, i) => (

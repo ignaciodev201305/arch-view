@@ -15,6 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type { ChatMessageRecord, TurnTrace } from "../harness";
+import { useI18n } from "../i18n";
 
 const FALLBACK_MISTRAL = [
   "mistral-large-latest",
@@ -67,6 +68,7 @@ function LinkedText({
   knownSet: Set<string>;
   onOpenFile: (path: string, line?: number) => void;
 }) {
+  const { t } = useI18n();
   const parts = useMemo(() => {
     const regex = /`([^`\n]+)`/g;
     const result: Array<
@@ -115,7 +117,11 @@ function LinkedText({
               key={idx}
               type="button"
               onClick={() => onOpenFile(part.filePath!, part.line)}
-              title={`Abrir ${part.filePath}${part.line ? ` en línea ${part.line}` : ""}`}
+              title={
+                part.line
+                  ? t("chat.openFileAtLine", { path: part.filePath!, line: part.line })
+                  : t("chat.openFile", { path: part.filePath! })
+              }
               className="mx-0.5 inline-flex items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] text-indigo-300 transition-colors hover:border-indigo-400/60 hover:bg-indigo-500/20"
             >
               <FileCode2 className="h-3 w-3 shrink-0" />
@@ -143,7 +149,13 @@ function TraceDrawer({
   trace: TurnTrace;
   onOpenFile: (path: string) => void;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
+
+  const toolsLabel =
+    trace.toolCalls.length === 1
+      ? t("chat.tools_one")
+      : t("chat.tools_other", { count: trace.toolCalls.length });
 
   return (
     <div className="mt-2 rounded-md border border-zinc-800/80 bg-zinc-900/40">
@@ -160,8 +172,10 @@ function TraceDrawer({
           )}
           <Activity className="h-3 w-3 text-indigo-400" />
           <span>
-            Traza · {trace.toolCalls.length} tool{trace.toolCalls.length === 1 ? "" : "s"} ·{" "}
-            {(trace.durationMs / 1000).toFixed(1)}s
+            {t("chat.traceSummary", {
+              tools: toolsLabel,
+              seconds: (trace.durationMs / 1000).toFixed(1),
+            })}
           </span>
         </span>
         {trace.totalTokens > 0 && (
@@ -178,18 +192,21 @@ function TraceDrawer({
               {trace.model}
             </span>
             <span className="rounded bg-zinc-800/70 px-1.5 py-0.5">
-              {trace.rounds} ronda{trace.rounds === 1 ? "" : "s"}
+              {trace.rounds === 1
+                ? t("chat.rounds_one")
+                : t("chat.rounds_other", { count: trace.rounds })}
             </span>
             {trace.usedFallback && (
               <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
-                modo directo
+                {t("chat.directMode")}
               </span>
             )}
             {trace.redactedCount > 0 && (
               <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
                 <ShieldCheck className="h-3 w-3" />
-                {trace.redactedCount} secreto{trace.redactedCount === 1 ? "" : "s"} redactado
-                {trace.redactedCount === 1 ? "" : "s"}
+                {trace.redactedCount === 1
+                  ? t("chat.secretsRedacted_one")
+                  : t("chat.secretsRedacted_other", { count: trace.redactedCount })}
               </span>
             )}
           </div>
@@ -245,6 +262,7 @@ function ChatModelPicker({
   disabled: boolean;
   onSelect: (provider: "mistral" | "openrouter", model: string) => void;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [draftProvider, setDraftProvider] = useState<"mistral" | "openrouter">(provider);
   const [query, setQuery] = useState("");
@@ -292,7 +310,7 @@ function ChatModelPicker({
         type="button"
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
-        title="Cambiar modelo o proveedor del chat"
+        title={t("chat.changeModelTitle")}
         className="flex max-w-full items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/70 px-2 py-1 text-[11px] text-zinc-300 transition-colors hover:border-indigo-500/40 hover:text-zinc-100 disabled:opacity-50"
       >
         <Cpu className="h-3 w-3 shrink-0 text-indigo-400" />
@@ -341,8 +359,10 @@ function ChatModelPicker({
               onChange={(e) => setQuery(e.target.value)}
               placeholder={
                 loading
-                  ? "Cargando modelos..."
-                  : `Buscar entre ${models.length || filtered.length} modelos...`
+                  ? t("chat.loadingModels")
+                  : t("settings.searchModels", {
+                      count: models.length || filtered.length,
+                    })
               }
               className="w-full rounded-md border border-zinc-800 bg-zinc-900 py-1 pl-6 pr-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500/60 focus:outline-none"
             />
@@ -372,7 +392,7 @@ function ChatModelPicker({
             })}
             {filtered.length === 0 && (
               <p className="px-2 py-2 text-center text-[11px] text-zinc-500">
-                Sin coincidencias
+                {t("chat.noMatches")}
               </p>
             )}
           </div>
@@ -424,6 +444,7 @@ export default function ProjectChatPanel({
   onClear,
   onOpenFile,
 }: ProjectChatPanelProps) {
+  const { t } = useI18n();
   const [input, setInput] = useState("");
   const [showAll, setShowAll] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -466,7 +487,7 @@ export default function ProjectChatPanel({
               setShowAll(false);
               onClear();
             }}
-            title="Limpiar conversación y memoria"
+            title={t("chat.clearConversation")}
             className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200 disabled:opacity-40"
           >
             <Trash2 className="h-3 w-3" />
@@ -484,7 +505,7 @@ export default function ProjectChatPanel({
             >
               <span className="flex items-center gap-1.5">
                 <Brain className="h-3 w-3 shrink-0" />
-                <span>Memoria compacta activa</span>
+                <span>{t("chat.compactMemoryActive")}</span>
               </span>
               {memoryOpen ? (
                 <ChevronDown className="h-3 w-3" />
@@ -506,25 +527,23 @@ export default function ProjectChatPanel({
             onClick={() => setShowAll(true)}
             className="w-full rounded-md border border-zinc-800/80 bg-zinc-900/40 py-1 text-center text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
           >
-            Mostrar {hiddenCount} mensaje{hiddenCount === 1 ? "" : "s"} anterior
-            {hiddenCount === 1 ? "" : "es"}
+            {hiddenCount === 1
+              ? t("chat.hiddenMessages_one")
+              : t("chat.hiddenMessages_other", { count: hiddenCount })}
           </button>
         )}
 
         {messages.length === 0 && !loading && (
           <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/30 p-3 text-xs leading-relaxed text-zinc-400">
             <p className="font-medium text-zinc-200">
-              Pregunta sobre {projectName}
+              {t("chat.askAbout", { project: projectName })}
             </p>
-            <p className="mt-1 text-[11px] text-zinc-500">
-              El agente puede buscar símbolos, leer rangos de archivos y consultar referencias
-              locales antes de responder.
-            </p>
+            <p className="mt-1 text-[11px] text-zinc-500">{t("chat.agentHint")}</p>
             <div className="mt-2.5 flex flex-col gap-1.5">
               {[
-                "¿Dónde está el punto de entrada principal?",
-                "¿Cómo fluyen los datos entre módulos?",
-                "¿Qué archivos concentran más dependencias?",
+                t("chat.suggestionEntry"),
+                t("chat.suggestionFlow"),
+                t("chat.suggestionDependencies"),
               ].map((suggestion) => (
                 <button
                   key={suggestion}
@@ -570,7 +589,7 @@ export default function ProjectChatPanel({
         {loading && (
           <div className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/40 px-3 py-2 text-xs text-zinc-400">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
-            <span>Inspeccionando código y redactando respuesta...</span>
+            <span>{t("chat.inspecting")}</span>
           </div>
         )}
 
@@ -594,14 +613,14 @@ export default function ProjectChatPanel({
             }}
             rows={2}
             disabled={loading}
-            placeholder="Pregunta sobre arquitectura, archivos o flujos..."
+            placeholder={t("chat.placeholder")}
             className="min-h-[42px] flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500/60 focus:outline-none disabled:opacity-60"
           />
           {loading ? (
             <button
               type="button"
               onClick={onCancel}
-              title="Detener respuesta"
+              title={t("chat.stopResponse")}
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-rose-500/40 bg-rose-500/15 text-rose-300 transition-colors hover:bg-rose-500/25"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
@@ -611,7 +630,7 @@ export default function ProjectChatPanel({
               type="button"
               onClick={submit}
               disabled={!input.trim()}
-              title="Enviar pregunta"
+              title={t("chat.sendQuestion")}
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500 text-white transition-colors hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
             >
               <SendHorizontal className="h-3.5 w-3.5" />

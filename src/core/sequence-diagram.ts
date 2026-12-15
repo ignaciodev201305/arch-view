@@ -8,6 +8,7 @@ import type {
   SequenceParticipant,
   SequenceStep,
 } from '../types';
+import type { Locale } from '../i18n/types';
 import { normalizePath } from './graph-schema';
 import { callMistralApi } from './mistral-client';
 import { isNoise, isSensitive, scoreFile } from './scoring';
@@ -328,7 +329,22 @@ export function buildSequenceJsonSchema(): object {
   };
 }
 
-function buildSequenceSystemPrompt(): string {
+export function buildSequenceSystemPrompt(locale: Locale = 'es'): string {
+  if (locale === 'en') {
+    return `You are an expert software architect. Your task is to trace ONE specific flow of a project as a sequence diagram and return strict JSON.
+
+CRITICAL RULES:
+1. Use ONLY EXACT file paths from the provided tree. Do not invent paths; if a participant does not correspond to a real file, use "path": null.
+2. "participants" (2 to 12): actors/components involved in the flow. IDs: lowercase letters, numbers and underscore only, starting with a letter (e.g. "user", "api_gateway", "auth_service").
+3. "steps" (1 to 36): messages in chronological order of the flow. "from"/"to" must be IDs of defined participants. Short, concrete messages (verb + object).
+4. "style": "solid" for direct/synchronous calls, "dashed" for responses, async events or returns.
+5. "evidencePath" must be a real file where the interaction occurs, or null if unknown.
+6. "title": short flow title (1-120 characters). "summary": a 1-600 character summary explaining the flow.
+7. Focus ONLY on the requested flow; do not describe the whole architecture.
+8. OUTPUT LANGUAGE: write "title", participant labels, step messages and "summary" in English.
+
+OUTPUT FORMAT: valid JSON per the provided schema.`;
+  }
   return `Eres un arquitecto de software experto. Tu tarea es trazar UN flujo concreto de un proyecto como diagrama de secuencia y devolver un JSON estricto.
 
 REGLAS CRÍTICAS:
@@ -339,18 +355,33 @@ REGLAS CRÍTICAS:
 5. "evidencePath" debe ser un archivo real donde ocurre la interacción, o null si no se sabe.
 6. "title": título corto del flujo (1-120 caracteres). "summary": resumen de 1 a 600 caracteres que explique el flujo.
 7. Enfócate ÚNICAMENTE en el flujo solicitado; no describas toda la arquitectura.
+8. IDIOMA DE SALIDA: escribe "title", los label de participants, los mensajes de steps y el "summary" en español.
 
 FORMATO DE SALIDA: JSON válido conforme al schema proporcionado.`;
 }
 
-function buildSequenceUserPrompt(params: {
+export function buildSequenceUserPrompt(params: {
   projectName: string;
   query: string;
   graphSummary: string;
   treeText: string;
   sourceFilesText: string;
+  locale?: Locale;
 }): string {
   const { projectName, query, graphSummary, treeText, sourceFilesText } = params;
+  const locale = params.locale ?? 'es';
+
+  if (locale === 'en') {
+    let prompt = `Project: ${projectName}\n\n`;
+    prompt += `=== REQUESTED FLOW ===\n${query}\n\n`;
+    if (graphSummary.trim()) {
+      prompt += `=== ARCHITECTURE GRAPH SUMMARY ===\n${graphSummary}\n\n`;
+    }
+    prompt += `=== FILE TREE ===\n${treeText}\n\n`;
+    prompt += `=== SOURCE FILES (EXCERPTS + SOURCE INDEX) ===\n${sourceFilesText}\n\n`;
+    prompt += `Generate the sequence diagram JSON for the requested flow now, using only real paths from the tree, with title, participant labels, step messages and summary in English.`;
+    return prompt;
+  }
 
   let prompt = `Proyecto: ${projectName}\n\n`;
   prompt += `=== FLUJO SOLICITADO ===\n${query}\n\n`;
@@ -379,6 +410,8 @@ export async function generateSequenceDiagram(params: {
   knownPaths: Set<string>;
   /** Proveedor explícito para el proxy de Tauri (sin él, Rust usa el configurado). */
   provider?: AiProvider;
+  /** Idioma de salida del flujo (título/labels/mensajes/resumen). Por defecto `'es'`. */
+  locale?: Locale;
   onStage?: (stage: GenerationStage, detail?: string) => void;
   signal?: AbortSignal;
 }): Promise<SequenceDiagram> {
@@ -396,13 +429,15 @@ export async function generateSequenceDiagram(params: {
     signal,
   } = params;
 
-  const systemPrompt = buildSequenceSystemPrompt();
+  const locale = params.locale ?? 'es';
+  const systemPrompt = buildSequenceSystemPrompt(locale);
   const userPrompt = buildSequenceUserPrompt({
     projectName,
     query,
     graphSummary,
     treeText,
     sourceFilesText,
+    locale,
   });
   const jsonSchema = buildSequenceJsonSchema();
 
@@ -435,7 +470,10 @@ export async function generateSequenceDiagram(params: {
       lastErrors = result.errors;
       onStage?.('repairing', `Validation errors: ${result.errors.join('; ')}`);
 
-      const repairPrompt = `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastSequence, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido.`;
+      const repairPrompt =
+        locale === 'en'
+          ? `${userPrompt}\n\n=== PREVIOUS FAILED ATTEMPT ===\n${JSON.stringify(lastSequence, null, 2)}\n\n=== VALIDATION ERRORS ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nFix the errors and return ONLY the valid JSON, with title, labels, messages and summary in English.`
+          : `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastSequence, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido.`;
 
       const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal, provider);
 

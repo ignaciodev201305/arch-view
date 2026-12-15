@@ -3,12 +3,12 @@ name: arch-view
 description: Consulta la arquitectura cacheada de un proyecto antes de explorar su código.
 ---
 
-Antes de leer muchos archivos, consulta la caché local con `arch-view-cli` desde el proyecto. Si es necesario, define `ARCHVIEW_DB_PATH` con la ruta a `cache.db`.
+Before reading many files, query the local cache with `arch-view-cli` from the project. If needed, set `ARCHVIEW_DB_PATH` to the path of `cache.db`.
 
-- `arch-view-cli projects`: lista proyectos y contenido disponible.
-- `arch-view-cli map [ruta]`: muestra el mapa y las conexiones; usa `--format mermaid` o `--format json` para otros formatos.
-- `arch-view-cli component <consulta> [ruta]`: busca por ruta, ID o nombre y muestra conexiones y evidencia.
-- `arch-view-cli wiki [grupo] [ruta]`: lista subsistemas con wiki o consulta uno por su ID.
-- `arch-view-cli flows [clave] [ruta]`: lista flujos o muestra sus participantes y pasos; añade `--format mermaid` para el diagrama.
+- `arch-view-cli projects`: lists projects and available content.
+- `arch-view-cli map [path]`: shows the map and connections; use `--format mermaid` or `--format json` for other formats.
+- `arch-view-cli component <query> [path]`: searches by path, ID, or name and shows connections and evidence.
+- `arch-view-cli wiki [group] [path]`: lists subsystems with a wiki or queries one by its ID.
+- `arch-view-cli flows [key] [path]`: lists flows or shows their participants and steps; add `--format mermaid` for the diagram.
 
-La ruta predeterminada es el directorio actual; también se aceptan subdirectorios del proyecto. La caché puede estar desactualizada: verifica en los archivos las rutas y relaciones relevantes antes de modificarlos.
+The default path is the current directory; project subdirectories are also accepted. The cache may be stale: verify the relevant paths and relationships in the actual files before modifying them.

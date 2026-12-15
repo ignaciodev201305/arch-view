@@ -5,6 +5,7 @@ import type { ChatMessageRecord } from "../harness";
 import ProjectChatPanel from "./ProjectChatPanel";
 import CopyAgentContextButton from "./CopyAgentContextButton";
 import { formatProjectContextForAgent } from "../core/agent-context";
+import { useI18n } from "../i18n";
 
 interface ProjectSummaryPanelProps {
   projectName: string;
@@ -63,6 +64,7 @@ export default function ProjectSummaryPanel({
   onSelectNode,
   onClose,
 }: ProjectSummaryPanelProps) {
+  const { t, locale } = useI18n();
   const [activeTab, setActiveTab] = useState<"summary" | "ask">("summary");
   const [draftInstructions, setDraftInstructions] = useState(customInstructions);
   const [instructionsOpen, setInstructionsOpen] = useState(false);
@@ -115,14 +117,14 @@ export default function ProjectSummaryPanel({
         <div className="flex items-center gap-1">
           <CopyAgentContextButton
             getText={() =>
-              formatProjectContextForAgent({ projectName, graph, explanation })
+              formatProjectContextForAgent({ projectName, graph, explanation, locale })
             }
-            title="Copiar contexto del proyecto para agente"
+            title={t("summary.copyProjectContext")}
           />
           <button
             type="button"
             onClick={onClose}
-            title="Ocultar panel"
+            title={t("summary.hidePanel")}
             className="rounded-md p-1.5 text-zinc-500 transition-colors hover:bg-zinc-800/60 hover:text-zinc-200"
           >
             <X className="h-4 w-4" />
@@ -141,7 +143,7 @@ export default function ProjectSummaryPanel({
           }`}
         >
           <Sparkles className="h-3.5 w-3.5" />
-          Resumen
+          {t("summary.tabSummary")}
         </button>
         <button
           type="button"
@@ -153,7 +155,7 @@ export default function ProjectSummaryPanel({
           }`}
         >
           <MessageSquare className="h-3.5 w-3.5" />
-          Preguntar
+          {t("summary.tabAsk")}
         </button>
       </div>
 
@@ -178,7 +180,7 @@ export default function ProjectSummaryPanel({
         {explanation && (
           <div>
             <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-              Resumen de arquitectura
+              {t("summary.architectureSummary")}
             </h3>
             <p className="text-xs leading-relaxed text-zinc-300">
               {explanation}
@@ -189,7 +191,7 @@ export default function ProjectSummaryPanel({
         <div className="grid grid-cols-3 gap-2">
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-center">
             <div className="flex items-center justify-center gap-1 text-[10px] uppercase tracking-wider text-zinc-500">
-              <Layers className="h-3 w-3" /> Grupos
+              <Layers className="h-3 w-3" /> {t("summary.groups")}
             </div>
             <p className="mt-0.5 text-sm font-semibold text-zinc-100">
               {graph.groups.length}
@@ -197,7 +199,7 @@ export default function ProjectSummaryPanel({
           </div>
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-center">
             <div className="flex items-center justify-center gap-1 text-[10px] uppercase tracking-wider text-zinc-500">
-              <Boxes className="h-3 w-3" /> Nodos
+              <Boxes className="h-3 w-3" /> {t("summary.nodes")}
             </div>
             <p className="mt-0.5 text-sm font-semibold text-zinc-100">
               {graph.nodes.length}
@@ -205,7 +207,7 @@ export default function ProjectSummaryPanel({
           </div>
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2 text-center">
             <div className="flex items-center justify-center gap-1 text-[10px] uppercase tracking-wider text-zinc-500">
-              <GitFork className="h-3 w-3" /> Flujos
+              <GitFork className="h-3 w-3" /> {t("summary.flows")}
             </div>
             <p className="mt-0.5 text-sm font-semibold text-zinc-100">
               {graph.edges.length}
@@ -216,7 +218,7 @@ export default function ProjectSummaryPanel({
         <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-2.5">
           <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
             <GitCommitHorizontal className="h-3.5 w-3.5 text-emerald-400" />
-            Trazar flujo (Secuencia)
+            {t("summary.traceFlowHeading")}
           </div>
           <div className="flex gap-1.5">
             <input
@@ -229,7 +231,7 @@ export default function ProjectSummaryPanel({
                   setFlowQuery("");
                 }
               }}
-              placeholder="Ej: flujo de login o generar diagrama…"
+              placeholder={t("summary.traceFlowPlaceholder")}
               className="w-full rounded-md border border-zinc-800 bg-zinc-950/80 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-emerald-500/50"
             />
             <button
@@ -242,7 +244,7 @@ export default function ProjectSummaryPanel({
               }}
               className="shrink-0 rounded-md bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              Trazar
+              {t("summary.trace")}
             </button>
           </div>
           {sequenceFlows.length > 0 && (
@@ -272,11 +274,11 @@ export default function ProjectSummaryPanel({
           >
             <span className="flex items-center gap-1.5">
               <SlidersHorizontal className="h-3 w-3 text-indigo-400" />
-              Instrucciones personalizadas
+              {t("summary.customInstructionsHeading")}
               {customInstructions.trim().length > 0 && (
                 <span
                   className="h-1.5 w-1.5 rounded-full bg-indigo-400"
-                  title="Instrucciones activas"
+                  title={t("summary.instructionsActive")}
                 />
               )}
             </span>
@@ -293,7 +295,7 @@ export default function ProjectSummaryPanel({
                 onChange={(e) => setDraftInstructions(e.target.value)}
                 rows={2}
                 maxLength={1000}
-                placeholder="Ej: Enfócate en el flujo de auth, agrupa por capas…"
+                placeholder={t("summary.instructionsPlaceholder")}
                 className="w-full resize-none rounded-md border border-zinc-800 bg-zinc-950/80 px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-indigo-500/50"
               />
               <button
@@ -303,7 +305,7 @@ export default function ProjectSummaryPanel({
                 className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md bg-indigo-500/90 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />
-                {busy ? "Generando…" : "Aplicar y regenerar"}
+                {busy ? t("summary.generating") : t("summary.applyAndRegenerate")}
               </button>
             </div>
           )}
@@ -312,7 +314,7 @@ export default function ProjectSummaryPanel({
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-              Subsistemas y componentes
+              {t("summary.subsystemsAndComponents")}
             </h3>
           </div>
           <div className="flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1 focus-within:border-zinc-700">
@@ -320,7 +322,7 @@ export default function ProjectSummaryPanel({
             <input
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
-              placeholder="Filtrar nodos o archivos…"
+              placeholder={t("summary.filterPlaceholder")}
               className="w-full bg-transparent text-xs text-zinc-200 placeholder-zinc-500 outline-none"
             />
           </div>
@@ -339,7 +341,7 @@ export default function ProjectSummaryPanel({
                     type="button"
                     disabled={busy}
                     onClick={() => onOpenSubsystem(group.id)}
-                    title={hasWiki ? "Abrir Mini-Wiki cacheada" : "Profundizar este subsistema (Mini-Wiki + sub-diagrama)"}
+                    title={hasWiki ? t("summary.openCachedWiki") : t("summary.deepenSubsystem")}
                     className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-40 ${
                       hasWiki
                         ? "bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
@@ -347,7 +349,7 @@ export default function ProjectSummaryPanel({
                     }`}
                   >
                     <BookOpen className="h-2.5 w-2.5" />
-                    {hasWiki ? "Wiki" : "Profundizar"}
+                    {hasWiki ? "Wiki" : t("summary.deepenAction")}
                   </button>
                 </div>
                 <ul className="space-y-1">
@@ -377,7 +379,7 @@ export default function ProjectSummaryPanel({
           {ungrouped.length > 0 && (
             <div className="space-y-1">
               <p className="text-[11px] font-medium text-zinc-400">
-                Externos / Generales
+                {t("summary.externalsGenerals")}
               </p>
               <ul className="space-y-1">
                 {ungrouped.map((node) => (

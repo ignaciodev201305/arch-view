@@ -19,6 +19,7 @@ import {
 import type { ArchitectureGraph, GenerationStage } from "../types";
 import { sanitizeMermaidSvg } from "../core";
 import { useViewport } from "../hooks/use-viewport";
+import { useI18n, type MessageKey } from "../i18n";
 
 let mermaidConfigured = false;
 
@@ -66,13 +67,13 @@ function ensureMermaid() {
 
 let renderCounter = 0;
 
-const STAGE_LABELS: Record<string, string> = {
-  scanning: "Escaneando proyecto…",
-  indexing: "Leyendo e indexando archivos…",
-  generating: "Generando arquitectura…",
-  validating: "Validando grafo…",
-  repairing: "Reparando respuesta…",
-  compiling: "Compilando Mermaid…",
+const STAGE_KEYS: Record<string, MessageKey> = {
+  scanning: "canvas.stageScanning",
+  indexing: "canvas.stageIndexing",
+  generating: "canvas.stageGenerating",
+  validating: "canvas.stageValidating",
+  repairing: "canvas.stageRepairing",
+  compiling: "canvas.stageCompiling",
 };
 
 const BUSY_STAGES: GenerationStage[] = [
@@ -157,6 +158,7 @@ export default function DiagramCanvas({
   onRegenerate,
   onCancel,
 }: DiagramCanvasProps) {
+  const { t } = useI18n();
   const { viewport, containerRef, bind, consumeSuppressClick, zoomIn, zoomOut, fit, focusElement } =
     useViewport();
   const innerRef = useRef<HTMLDivElement | null>(null);
@@ -313,21 +315,21 @@ export default function DiagramCanvas({
       const img = new Image();
       await new Promise<void>((resolve, reject) => {
         img.onload = () => resolve();
-        img.onerror = () => reject(new Error("No se pudo rasterizar el SVG."));
+        img.onerror = () => reject(new Error(t("canvas.renderError")));
         img.src = url;
       });
       const canvas = document.createElement("canvas");
       canvas.width = Math.round(width * scale);
       canvas.height = Math.round(height * scale);
       const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Canvas 2D no disponible.");
+      if (!ctx) throw new Error(t("canvas.canvasUnavailable"));
       ctx.fillStyle = "#09090b";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       const pngBlob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob((b) => resolve(b), "image/png"),
       );
-      if (!pngBlob) throw new Error("No se pudo generar el PNG.");
+      if (!pngBlob) throw new Error(t("canvas.pngFailed"));
       const pngUrl = URL.createObjectURL(pngBlob);
       const a = document.createElement("a");
       a.href = pngUrl;
@@ -337,7 +339,7 @@ export default function DiagramCanvas({
     } finally {
       URL.revokeObjectURL(url);
     }
-  }, [graph]);
+  }, [graph, t]);
 
   const copyMmd = useCallback(async () => {
     if (!mermaidCode) return;
@@ -346,9 +348,9 @@ export default function DiagramCanvas({
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      setRenderError("No se pudo copiar al portapapeles.");
+      setRenderError(t("canvas.copyFailed"));
     }
-  }, [mermaidCode]);
+  }, [mermaidCode, t]);
 
   const zoomPct = Math.round(viewport.scale * 100);
 
@@ -361,11 +363,11 @@ export default function DiagramCanvas({
             {busy && (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
                 <Loader2 className="h-3 w-3 animate-spin" />
-                {stageDetail || STAGE_LABELS[status] || status}
+                {stageDetail || (STAGE_KEYS[status] ? t(STAGE_KEYS[status]) : status)}
                 <button
                   type="button"
                   onClick={onCancel}
-                  title="Cancelar"
+                  title={t("common.cancel")}
                   className="ml-0.5 rounded p-0.5 hover:bg-indigo-500/20"
                 >
                   <X className="h-3 w-3" />
@@ -374,7 +376,7 @@ export default function DiagramCanvas({
             )}
             {stale && !busy && (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
-                El código cambió — Regenerar
+                {t("canvas.codeChangedRegenerate")}
               </span>
             )}
             {error && (
@@ -409,7 +411,7 @@ export default function DiagramCanvas({
         {renderError && (
           <div className="pointer-events-none absolute inset-x-0 bottom-16 flex justify-center">
             <p className="rounded-md border border-red-900/60 bg-red-950/80 px-3 py-1.5 text-xs text-red-300">
-              Error al renderizar: {renderError}
+              {t("canvas.renderFailed", { message: renderError })}
             </p>
           </div>
         )}
@@ -420,10 +422,10 @@ export default function DiagramCanvas({
           {hasProject ? (
             <div className="pointer-events-auto flex max-w-sm flex-col items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900/80 px-7 py-6 text-center shadow-xl backdrop-blur">
               <p className="text-sm font-medium text-zinc-200">
-                Proyecto listo para diagramar
+                {t("canvas.readyTitle")}
               </p>
               <p className="text-xs leading-relaxed text-zinc-400">
-                Puedes revisar primero qué archivos se enviarán al proveedor configurado o generar el diagrama directamente.
+                {t("canvas.readyDescription")}
               </p>
               <div className="mt-1 flex items-center gap-2">
                 <button
@@ -432,7 +434,7 @@ export default function DiagramCanvas({
                   className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800"
                 >
                   <FileSearch className="h-3.5 w-3.5" />
-                  Auditar archivos
+                  {t("canvas.auditFiles")}
                 </button>
                 <button
                   type="button"
@@ -440,13 +442,13 @@ export default function DiagramCanvas({
                   className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-400"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  Generar diagrama
+                  {t("canvas.generateDiagram")}
                 </button>
               </div>
             </div>
           ) : (
             <p className="max-w-sm text-center text-sm text-zinc-500">
-              Selecciona un proyecto en el panel izquierdo para ver o generar su diagrama de arquitectura.
+              {t("canvas.selectProjectHint")}
             </p>
           )}
         </div>
@@ -456,14 +458,14 @@ export default function DiagramCanvas({
       <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
         <div className="pointer-events-auto flex items-center gap-0.5 rounded-full border border-zinc-800 bg-zinc-900/90 p-1.5 shadow-xl backdrop-blur">
           <ToolbarButton
-            title={leftPanelOpen ? "Ocultar panel izquierdo" : "Mostrar panel izquierdo"}
+            title={leftPanelOpen ? t("canvas.hideLeftPanel") : t("canvas.showLeftPanel")}
             onClick={onToggleLeftPanel}
             disabled={!hasProject}
           >
             <PanelLeft className={`h-4 w-4 ${leftPanelOpen && hasProject ? "text-indigo-400" : ""}`} />
           </ToolbarButton>
           <div className="mx-1 h-5 w-px bg-zinc-800" />
-          <ToolbarButton title="Alejar (-)" onClick={zoomOut} disabled={!mermaidCode}>
+          <ToolbarButton title={t("canvas.zoomOut")} onClick={zoomOut} disabled={!mermaidCode}>
             <ZoomOut className="h-4 w-4" />
           </ToolbarButton>
           <span
@@ -473,28 +475,32 @@ export default function DiagramCanvas({
           >
             {zoomPct}%
           </span>
-          <ToolbarButton title="Acercar (+)" onClick={zoomIn} disabled={!mermaidCode}>
+          <ToolbarButton title={t("canvas.zoomIn")} onClick={zoomIn} disabled={!mermaidCode}>
             <ZoomIn className="h-4 w-4" />
           </ToolbarButton>
-          <ToolbarButton title="Ver mapa completo (0)" onClick={() => fit(true)} disabled={!mermaidCode}>
+          <ToolbarButton title={t("canvas.fitView")} onClick={() => fit(true)} disabled={!mermaidCode}>
             <Maximize className="h-4 w-4" />
           </ToolbarButton>
-          <ToolbarButton title="Buscar nodo (Ctrl+K)" onClick={onOpenSearch} disabled={!graph}>
+          <ToolbarButton title={t("canvas.searchNode")} onClick={onOpenSearch} disabled={!graph}>
             <Search className="h-4 w-4" />
           </ToolbarButton>
           <div className="mx-1 h-5 w-px bg-zinc-800" />
-          <ToolbarButton title="Exportar PNG" onClick={() => void exportPng()} disabled={!mermaidCode}>
+          <ToolbarButton title={t("canvas.exportPng")} onClick={() => void exportPng()} disabled={!mermaidCode}>
             <Download className="h-4 w-4" />
           </ToolbarButton>
-          <ToolbarButton title="Copiar .mmd" onClick={() => void copyMmd()} disabled={!mermaidCode}>
+          <ToolbarButton
+            title={copied ? t("canvas.mermaidCopied") : t("canvas.copyMermaid")}
+            onClick={() => void copyMmd()}
+            disabled={!mermaidCode}
+          >
             {copied ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
           </ToolbarButton>
           <div className="mx-1 h-5 w-px bg-zinc-800" />
-          <ToolbarButton title="Auditar archivos a enviar" onClick={onAudit} disabled={busy || !hasProject}>
+          <ToolbarButton title={t("canvas.auditFilesToSend")} onClick={onAudit} disabled={busy || !hasProject}>
             <FileSearch className="h-4 w-4" />
           </ToolbarButton>
           <ToolbarButton
-            title="Regenerar diagrama"
+            title={t("canvas.regenerateDiagram")}
             onClick={onRegenerate}
             disabled={busy || !hasProject}
           >
@@ -502,7 +508,7 @@ export default function DiagramCanvas({
           </ToolbarButton>
           <div className="mx-1 h-5 w-px bg-zinc-800" />
           <ToolbarButton
-            title={rightPanelOpen ? "Ocultar panel derecho" : "Mostrar resumen del proyecto"}
+            title={rightPanelOpen ? t("canvas.hideRightPanel") : t("canvas.showProjectSummary")}
             onClick={onToggleRightPanel}
             disabled={!graph}
           >

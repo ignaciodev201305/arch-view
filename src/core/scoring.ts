@@ -14,6 +14,12 @@ const NOISE_PATTERNS = [
   /(^|\/)docs?\//,
   /(^|\/)examples\//,
   /^example\//,
+  // Directorios de documentación/ejemplos/pruebas: no consumen presupuesto del mapa principal
+  /(^|\/)docs_src\//,
+  /(^|\/)samples?\//,
+  /(^|\/)benchmarks?\//,
+  /(^|\/)demos\//,
+  /(^|\/)tutorials?\//,
   // Directorios de salida/build
   /(^|\/)dist\//,
   /(^|\/)build\//,
@@ -140,7 +146,13 @@ const ARCH_KEYWORDS = [
  */
 function isNoise(path: string): boolean {
   const normalized = path.replace(/\\/g, '/');
-  return NOISE_PATTERNS.some(pattern => pattern.test(normalized));
+  if (NOISE_PATTERNS.some(pattern => pattern.test(normalized))) return true;
+  // demo/ y example/ en singular: ruido en cualquier nivel, salvo paquetes Java
+  // com.example.demo / com.example.example, que son nombres de paquete reales.
+  if (!/(^|\/)(demo|example)\//.test(normalized)) return false;
+  const lower = normalized.toLowerCase();
+  if (lower.includes('/com/example/') || lower.startsWith('com/example/')) return false;
+  return true;
 }
 
 /**
@@ -217,6 +229,25 @@ function scoreFile(entry: FileEntry): number {
   if (/^readme(\..*)?$/i.test(basename)) {
     score += 30;
   }
+
+  // Penalización fuerte: la documentación, los ejemplos y las pruebas no deben
+  // competir por el presupuesto de nodos del mapa arquitectónico principal.
+  const penalizedDirs = new Set([
+    'docs_src', 'docs', 'examples', 'example', 'samples', 'benchmarks',
+    'demo', 'demos', 'tutorials', '__tests__', 'tests', 'test',
+  ]);
+  const lowerPath = path.toLowerCase();
+  const isJavaExamplePkg =
+    lowerPath.includes('/com/example/') || lowerPath.startsWith('com/example/');
+  const inPenalizedDir = dirParts.some(dir => {
+    const segment = dir.toLowerCase();
+    if (!penalizedDirs.has(segment)) return false;
+    if (isJavaExamplePkg && (segment === 'demo' || segment === 'demos' || segment === 'example')) {
+      return false;
+    }
+    return true;
+  });
+  if (inPenalizedDir) score -= 1000;
 
   return Math.max(0, score);
 }

@@ -5,11 +5,11 @@ use std::sync::Mutex;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::models::{
-    AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, SequenceFlowRecord,
-    SubsystemWiki,
+    AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, ChatStateRecord,
+    SequenceFlowRecord, SubsystemWiki,
 };
 
 pub struct DbState {
@@ -189,7 +189,8 @@ pub fn init_db(path: &Path) -> Result<Connection, String> {
             role TEXT NOT NULL,
             content TEXT NOT NULL,
             trace_json TEXT,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            conversation_generation INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_project_chats_path_id
             ON project_chats (project_path, id);
@@ -197,10 +198,16 @@ pub fn init_db(path: &Path) -> Result<Connection, String> {
             project_path TEXT PRIMARY KEY,
             summary TEXT NOT NULL,
             summarized_until_id INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            conversation_generation INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS project_chat_generations (
+            project_path TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL
         );",
     )
     .map_err(|e| format!("no se pudieron crear las tablas: {e}"))?;
+    migrate_chat_generations(&conn)?;
     if path != Path::new(":memory:") {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -587,14 +594,81 @@ pub fn delete_sequence_flow(
     Ok(())
 }
 
+/// Añade `conversation_generation` a bases anteriores a la migración.
+/// Las filas existentes quedan en la generación 0, que es la generación
+/// implícita de un proyecto sin fila en `project_chat_generations`, así que
+/// el historial previo sigue visible sin reescribir datos.
+fn migrate_chat_generations(conn: &Connection) -> Result<(), String> {
+    for table in ["project_chats", "project_chat_memory"] {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| format!("error leyendo esquema de {table}: {e}"))?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("error leyendo esquema de {table}: {e}"))?;
+        let mut has_column = false;
+        for column in columns {
+            if column.map_err(|e| format!("error leyendo esquema de {table}: {e}"))?
+                == "conversation_generation"
+            {
+                has_column = true;
+            }
+        }
+        drop(stmt);
+        if !has_column {
+            conn.execute(
+                &format!(
+                    "ALTER TABLE {table} \
+                     ADD COLUMN conversation_generation INTEGER NOT NULL DEFAULT 0"
+                ),
+                [],
+            )
+            .map_err(|e| format!("error migrando la generación de chat en {table}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Generación actual de la conversación de un proyecto (0 si nunca se borró).
+pub fn chat_generation(conn: &Connection, project_path: &str) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT generation FROM project_chat_generations WHERE project_path = ?1",
+        params![project_path],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|opt| opt.unwrap_or(0))
+    .map_err(|e| format!("error leyendo la generación de chat ({project_path}): {e}"))
+}
+
+/// Estado completo del chat bajo una única posesión del lock de la conexión
+/// (el llamante retiene el `Mutex` de `DbState` durante toda la lectura): la
+/// generación devuelta es la misma contra la que se filtran mensajes y
+/// memoria, así que una respuesta jamás mezcla lecturas a ambos lados de un
+/// borrado.
+pub fn chat_state(conn: &Connection, project_path: &str) -> Result<ChatStateRecord, String> {
+    let generation = chat_generation(conn, project_path)?;
+    let messages = list_chat_messages(conn, project_path)?;
+    let memory = get_chat_memory(conn, project_path)?;
+    Ok(ChatStateRecord {
+        generation,
+        messages,
+        memory,
+    })
+}
+
 pub fn list_chat_messages(
     conn: &Connection,
     project_path: &str,
 ) -> Result<Vec<ChatMessageRecord>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, project_path, role, content, trace_json, created_at \
-             FROM project_chats WHERE project_path = ?1 ORDER BY id ASC",
+            "SELECT id, project_path, role, content, trace_json, created_at, \
+             conversation_generation \
+             FROM project_chats WHERE project_path = ?1 \
+             AND conversation_generation = COALESCE((SELECT generation \
+               FROM project_chat_generations WHERE project_path = ?1), 0) \
+             ORDER BY id ASC",
         )
         .map_err(|e| format!("error preparando historial de chat ({project_path}): {e}"))?;
     let rows = stmt
@@ -606,6 +680,7 @@ pub fn list_chat_messages(
                 content: row.get(3)?,
                 trace_json: row.get(4)?,
                 created_at: row.get(5)?,
+                conversation_generation: row.get(6)?,
             })
         })
         .map_err(|e| format!("error leyendo historial de chat ({project_path}): {e}"))?;
@@ -618,6 +693,10 @@ pub fn list_chat_messages(
     Ok(messages)
 }
 
+/// Inserta un mensaje solo si `conversation_generation` sigue siendo la
+/// generación actual del proyecto. Devuelve `None` (sin escribir) cuando una
+/// limpieza posterior ya invalidó la generación del llamante. La comprobación
+/// y la inserción son una sola sentencia, atómica frente a `clear`.
 pub fn append_chat_message(
     conn: &Connection,
     project_path: &str,
@@ -625,36 +704,87 @@ pub fn append_chat_message(
     content: &str,
     trace_json: Option<&str>,
     created_at: i64,
-) -> Result<ChatMessageRecord, String> {
-    conn.execute(
-        "INSERT INTO project_chats (project_path, role, content, trace_json, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![project_path, role, content, trace_json, created_at],
-    )
-    .map_err(|e| format!("error guardando mensaje de chat ({project_path}): {e}"))?;
+    conversation_generation: i64,
+) -> Result<Option<ChatMessageRecord>, String> {
+    let inserted = conn
+        .execute(
+            "INSERT INTO project_chats \
+             (project_path, role, content, trace_json, created_at, conversation_generation) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 \
+             WHERE COALESCE((SELECT generation FROM project_chat_generations \
+               WHERE project_path = ?1), 0) = ?6",
+            params![
+                project_path,
+                role,
+                content,
+                trace_json,
+                created_at,
+                conversation_generation,
+            ],
+        )
+        .map_err(|e| format!("error guardando mensaje de chat ({project_path}): {e}"))?;
+    if inserted == 0 {
+        return Ok(None);
+    }
     let id = conn.last_insert_rowid();
-    Ok(ChatMessageRecord {
+    Ok(Some(ChatMessageRecord {
         id,
         project_path: project_path.to_string(),
         role: role.to_string(),
         content: content.to_string(),
         trace_json: trace_json.map(String::from),
         created_at,
-    })
+        conversation_generation,
+    }))
 }
 
-pub fn clear_chat_messages(conn: &Connection, project_path: &str) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM project_chats WHERE project_path = ?1",
-        params![project_path],
-    )
-    .map_err(|e| format!("error limpiando historial de chat ({project_path}): {e}"))?;
-    conn.execute(
-        "DELETE FROM project_chat_memory WHERE project_path = ?1",
-        params![project_path],
-    )
-    .map_err(|e| format!("error limpiando memoria de chat ({project_path}): {e}"))?;
-    Ok(())
+/// Borra mensajes y memoria e invalida las escrituras pendientes en una sola
+/// transacción: incrementa la generación del proyecto antes de borrar, así
+/// ningún mensaje o memoria tardío (generación anterior) puede reaparecer.
+/// Devuelve la nueva generación, que el frontend debe adoptar.
+pub fn clear_chat_messages(conn: &Connection, project_path: &str) -> Result<i64, String> {
+    // API transaccional de rusqlite: si el cuerpo falla, el Drop de la
+    // transacción hace ROLLBACK; si COMMIT falla, commit() consume la
+    // transacción y su Drop también revierte (drop_behavior = Rollback).
+    // La conexión única de DbState nunca queda atrapada en una transacción
+    // abierta: además se fuerza un ROLLBACK explícito tras un COMMIT fallido.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| format!("error iniciando la limpieza de chat ({project_path}): {e}"))?;
+    let result = (|| -> Result<i64, String> {
+        tx.execute(
+            "INSERT INTO project_chat_generations (project_path, generation) \
+             VALUES (?1, 1) \
+             ON CONFLICT(project_path) DO UPDATE SET generation = generation + 1",
+            params![project_path],
+        )
+        .map_err(|e| format!("error invalidando la conversación ({project_path}): {e}"))?;
+        tx.execute(
+            "DELETE FROM project_chats WHERE project_path = ?1",
+            params![project_path],
+        )
+        .map_err(|e| format!("error limpiando historial de chat ({project_path}): {e}"))?;
+        tx.execute(
+            "DELETE FROM project_chat_memory WHERE project_path = ?1",
+            params![project_path],
+        )
+        .map_err(|e| format!("error limpiando memoria de chat ({project_path}): {e}"))?;
+        chat_generation(&tx, project_path)
+    })();
+    match result {
+        Ok(generation) => match tx.commit() {
+            Ok(()) => Ok(generation),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(format!(
+                    "error confirmando la limpieza de chat ({project_path}): {e}"
+                ))
+            }
+        },
+        Err(e) => {
+            let _ = tx.rollback();
+            Err(e)
+        }
+    }
 }
 
 pub fn get_chat_memory(
@@ -662,8 +792,11 @@ pub fn get_chat_memory(
     project_path: &str,
 ) -> Result<Option<ChatMemoryRecord>, String> {
     conn.query_row(
-        "SELECT project_path, summary, summarized_until_id, updated_at \
-         FROM project_chat_memory WHERE project_path = ?1",
+        "SELECT project_path, summary, summarized_until_id, updated_at, \
+         conversation_generation \
+         FROM project_chat_memory WHERE project_path = ?1 \
+         AND conversation_generation = COALESCE((SELECT generation \
+           FROM project_chat_generations WHERE project_path = ?1), 0)",
         params![project_path],
         |row| {
             Ok(ChatMemoryRecord {
@@ -671,6 +804,7 @@ pub fn get_chat_memory(
                 summary: row.get(1)?,
                 summarized_until_id: row.get(2)?,
                 updated_at: row.get(3)?,
+                conversation_generation: row.get(4)?,
             })
         },
     )
@@ -678,23 +812,68 @@ pub fn get_chat_memory(
     .map_err(|e| format!("error leyendo memoria de chat ({project_path}): {e}"))
 }
 
-pub fn set_chat_memory(conn: &Connection, item: &ChatMemoryRecord) -> Result<(), String> {
-    conn.execute(
-        "INSERT INTO project_chat_memory (project_path, summary, summarized_until_id, updated_at) \
-         VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT(project_path) DO UPDATE SET \
-           summary = excluded.summary, \
-           summarized_until_id = excluded.summarized_until_id, \
-           updated_at = excluded.updated_at",
-        params![
-            item.project_path,
-            item.summary,
-            item.summarized_until_id,
-            item.updated_at,
-        ],
-    )
-    .map_err(|e| format!("error guardando memoria de chat ({}): {e}", item.project_path))?;
-    Ok(())
+/// Guarda la memoria solo si su generación sigue siendo la actual; la
+/// comprobación y la escritura ocurren en la misma transacción inmediata que
+/// usa `clear`, así una compactación tardía no resucita el resumen borrado.
+/// Devuelve si la memoria quedó guardada.
+pub fn set_chat_memory(conn: &Connection, item: &ChatMemoryRecord) -> Result<bool, String> {
+    // Misma disciplina transaccional que clear_chat_messages: rollback
+    // garantizado ante cualquier fallo, incluido el COMMIT.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|e| {
+        format!(
+            "error iniciando el guardado de memoria de chat ({}): {e}",
+            item.project_path
+        )
+    })?;
+    let result = (|| -> Result<bool, String> {
+        if chat_generation(&tx, &item.project_path)? != item.conversation_generation {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO project_chat_memory \
+             (project_path, summary, summarized_until_id, updated_at, conversation_generation) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(project_path) DO UPDATE SET \
+               summary = excluded.summary, \
+               summarized_until_id = excluded.summarized_until_id, \
+               updated_at = excluded.updated_at, \
+               conversation_generation = excluded.conversation_generation",
+            params![
+                item.project_path,
+                item.summary,
+                item.summarized_until_id,
+                item.updated_at,
+                item.conversation_generation,
+            ],
+        )
+        .map_err(|e| {
+            format!(
+                "error guardando memoria de chat ({}): {e}",
+                item.project_path
+            )
+        })?;
+        Ok(true)
+    })();
+    match result {
+        Ok(false) => {
+            let _ = tx.rollback();
+            Ok(false)
+        }
+        Ok(true) => match tx.commit() {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(format!(
+                    "error confirmando la memoria de chat ({}): {e}",
+                    item.project_path
+                ))
+            }
+        },
+        Err(e) => {
+            let _ = tx.rollback();
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1047,7 +1226,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = init_db(&dir.path().join("cache.db")).unwrap();
 
-        let m1 = append_chat_message(&conn, "/p/a", "user", "hola", None, 100).unwrap();
+        let m1 = append_chat_message(&conn, "/p/a", "user", "hola", None, 100, 0)
+            .unwrap()
+            .unwrap();
         let m2 = append_chat_message(
             &conn,
             "/p/a",
@@ -1055,14 +1236,18 @@ mod tests {
             "respuesta",
             Some("{\"rounds\":1}"),
             101,
+            0,
         )
+        .unwrap()
         .unwrap();
-        let other = append_chat_message(&conn, "/p/b", "user", "otro", None, 102).unwrap();
+        let other = append_chat_message(&conn, "/p/b", "user", "otro", None, 102, 0)
+            .unwrap()
+            .unwrap();
 
         let list_a = list_chat_messages(&conn, "/p/a").unwrap();
         assert_eq!(list_a, vec![m1, m2]);
 
-        clear_chat_messages(&conn, "/p/a").unwrap();
+        assert_eq!(clear_chat_messages(&conn, "/p/a").unwrap(), 1);
         assert!(list_chat_messages(&conn, "/p/a").unwrap().is_empty());
         assert_eq!(list_chat_messages(&conn, "/p/b").unwrap(), vec![other]);
     }
@@ -1077,11 +1262,214 @@ mod tests {
             summary: "- Entrada en src/main.ts".to_string(),
             summarized_until_id: 4,
             updated_at: 200,
+            conversation_generation: 0,
         };
-        set_chat_memory(&conn, &mem).unwrap();
+        assert!(set_chat_memory(&conn, &mem).unwrap());
         assert_eq!(get_chat_memory(&conn, "/p/a").unwrap(), Some(mem));
 
         clear_chat_messages(&conn, "/p/a").unwrap();
         assert_eq!(get_chat_memory(&conn, "/p/a").unwrap(), None);
+    }
+
+    #[test]
+    fn chat_late_writes_after_clear_are_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        // Trabajo en curso de la generación 0: un turno y su compactación.
+        append_chat_message(&conn, "/p/a", "user", "pregunta", None, 100, 0)
+            .unwrap()
+            .unwrap();
+        append_chat_message(&conn, "/p/b", "user", "de otro proyecto", None, 100, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chat_generation(&conn, "/p/a").unwrap(), 0);
+
+        // El borrado invalida la generación 0 en la misma transacción.
+        assert_eq!(clear_chat_messages(&conn, "/p/a").unwrap(), 1);
+        assert_eq!(chat_generation(&conn, "/p/a").unwrap(), 1);
+        assert_eq!(chat_generation(&conn, "/p/b").unwrap(), 0);
+
+        // La compactación tardía no resucita memoria ni mensajes...
+        let stale_mem = ChatMemoryRecord {
+            project_path: "/p/a".to_string(),
+            summary: "- resumen tardío".to_string(),
+            summarized_until_id: 1,
+            updated_at: 300,
+            conversation_generation: 0,
+        };
+        assert!(!set_chat_memory(&conn, &stale_mem).unwrap());
+        assert_eq!(
+            append_chat_message(&conn, "/p/a", "assistant", "respuesta tardía", None, 301, 0)
+                .unwrap(),
+            None
+        );
+        assert!(list_chat_messages(&conn, "/p/a").unwrap().is_empty());
+        assert_eq!(get_chat_memory(&conn, "/p/a").unwrap(), None);
+
+        // ...pero la generación nueva sí puede escribir, y el otro proyecto
+        // conserva su generación 0 intacta.
+        let fresh = append_chat_message(&conn, "/p/a", "user", "nueva", None, 302, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.conversation_generation, 1);
+        let fresh_mem = ChatMemoryRecord {
+            conversation_generation: 1,
+            ..stale_mem.clone()
+        };
+        assert!(set_chat_memory(&conn, &fresh_mem).unwrap());
+        assert_eq!(
+            get_chat_memory(&conn, "/p/a").unwrap(),
+            Some(fresh_mem.clone())
+        );
+        assert_eq!(list_chat_messages(&conn, "/p/a").unwrap(), vec![fresh]);
+        assert_eq!(list_chat_messages(&conn, "/p/b").unwrap().len(), 1);
+
+        // Un segundo borrado invalida también la generación 1.
+        assert_eq!(clear_chat_messages(&conn, "/p/a").unwrap(), 2);
+        assert_eq!(
+            append_chat_message(&conn, "/p/a", "user", "tardía", None, 400, 1).unwrap(),
+            None
+        );
+        assert!(!set_chat_memory(&conn, &fresh_mem).unwrap());
+        assert!(list_chat_messages(&conn, "/p/a").unwrap().is_empty());
+        assert_eq!(get_chat_memory(&conn, "/p/a").unwrap(), None);
+    }
+
+    #[test]
+    fn chat_legacy_database_rows_survive_generation_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cache.db");
+
+        // Base con el esquema anterior a la migración (sin columna de
+        // generación): el historial existente debe seguir cargando.
+        {
+            let legacy = Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE project_chats (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        project_path TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        trace_json TEXT,
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE project_chat_memory (
+                        project_path TEXT PRIMARY KEY,
+                        summary TEXT NOT NULL,
+                        summarized_until_id INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    INSERT INTO project_chats (project_path, role, content, trace_json, created_at)
+                    VALUES ('/p/a', 'user', 'hola histórica', NULL, 100);
+                    INSERT INTO project_chat_memory (project_path, summary, summarized_until_id, updated_at)
+                    VALUES ('/p/a', '- resumen histórico', 1, 200);",
+                )
+                .unwrap();
+        }
+
+        let conn = init_db(&db_path).unwrap();
+        assert_eq!(chat_generation(&conn, "/p/a").unwrap(), 0);
+        let history = list_chat_messages(&conn, "/p/a").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "hola histórica");
+        assert_eq!(history[0].conversation_generation, 0);
+        let mem = get_chat_memory(&conn, "/p/a").unwrap().unwrap();
+        assert_eq!(mem.summary, "- resumen histórico");
+        assert_eq!(mem.conversation_generation, 0);
+
+        // Reabrir no duplica ni pierde nada, y la generación 0 sigue escribiendo.
+        drop(conn);
+        let conn = init_db(&db_path).unwrap();
+        assert_eq!(list_chat_messages(&conn, "/p/a").unwrap().len(), 1);
+        assert!(
+            append_chat_message(&conn, "/p/a", "assistant", "respuesta", None, 101, 0)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(list_chat_messages(&conn, "/p/a").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn chat_state_snapshot_matches_current_generation_per_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        append_chat_message(&conn, "/p/a", "user", "hola", None, 100, 0)
+            .unwrap()
+            .unwrap();
+        append_chat_message(&conn, "/p/b", "user", "otro proyecto", None, 100, 0)
+            .unwrap()
+            .unwrap();
+        let mem = ChatMemoryRecord {
+            project_path: "/p/a".to_string(),
+            summary: "- resumen de A".to_string(),
+            summarized_until_id: 1,
+            updated_at: 200,
+            conversation_generation: 0,
+        };
+        assert!(set_chat_memory(&conn, &mem).unwrap());
+
+        let state_a = chat_state(&conn, "/p/a").unwrap();
+        assert_eq!(state_a.generation, 0);
+        assert_eq!(state_a.messages.len(), 1);
+        assert_eq!(state_a.memory, Some(mem));
+
+        assert_eq!(clear_chat_messages(&conn, "/p/a").unwrap(), 1);
+        let cleared_a = chat_state(&conn, "/p/a").unwrap();
+        assert_eq!(cleared_a.generation, 1);
+        assert!(cleared_a.messages.is_empty());
+        assert_eq!(cleared_a.memory, None);
+
+        let state_b = chat_state(&conn, "/p/b").unwrap();
+        assert_eq!(state_b.generation, 0);
+        assert_eq!(state_b.messages.len(), 1);
+
+        append_chat_message(&conn, "/p/a", "user", "nueva", None, 300, 1)
+            .unwrap()
+            .unwrap();
+        let fresh_a = chat_state(&conn, "/p/a").unwrap();
+        assert_eq!(fresh_a.generation, 1);
+        assert_eq!(fresh_a.messages.len(), 1);
+        assert_eq!(fresh_a.messages[0].content, "nueva");
+    }
+
+    #[test]
+    fn failed_commit_rolls_back_and_connection_stays_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+        // Una FK diferida hace fallar el COMMIT (no el INSERT), que es el
+        // fallo que antes podía dejar la conexión única atrapada.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent_lab (id INTEGER PRIMARY KEY);
+             CREATE TABLE child_lab (
+                 id INTEGER PRIMARY KEY,
+                 parent_id INTEGER REFERENCES parent_lab(id) DEFERRABLE INITIALLY DEFERRED
+             );",
+        )
+        .unwrap();
+
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+        tx.execute("INSERT INTO child_lab (id, parent_id) VALUES (1, 999)", [])
+            .unwrap();
+        assert!(tx.commit().is_err());
+        // Mismo refuerzo que clear_chat_messages/set_chat_memory.
+        let _ = conn.execute_batch("ROLLBACK");
+
+        assert!(conn.is_autocommit());
+        let children: i64 = conn
+            .query_row("SELECT COUNT(*) FROM child_lab", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(children, 0);
+
+        // La conexión sigue sirviendo las rutas de producción.
+        assert_eq!(clear_chat_messages(&conn, "/p/a").unwrap(), 1);
+        assert!(
+            append_chat_message(&conn, "/p/a", "user", "usable", None, 100, 1)
+                .unwrap()
+                .is_some()
+        );
     }
 }

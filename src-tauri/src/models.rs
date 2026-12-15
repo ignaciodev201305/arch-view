@@ -145,6 +145,10 @@ pub struct ChatMessageRecord {
     pub content: String,
     pub trace_json: Option<String>,
     pub created_at: i64,
+    // Generación de la conversación a la que pertenece el mensaje. Las filas
+    // anteriores a la migración se tratan como generación 0.
+    #[serde(default)]
+    pub conversation_generation: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,4 +158,18 @@ pub struct ChatMemoryRecord {
     pub summary: String,
     pub summarized_until_id: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub conversation_generation: i64,
+}
+
+/// Estado completo del chat de un proyecto en una sola lectura: la generación
+/// vigente y los mensajes y memoria que pertenecen a esa misma generación.
+/// El frontend lo adopta tal cual, sin combinar respuestas de lecturas
+/// separadas que podrían cruzar un borrado intermedio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStateRecord {
+    pub generation: i64,
+    pub messages: Vec<ChatMessageRecord>,
+    pub memory: Option<ChatMemoryRecord>,
 }

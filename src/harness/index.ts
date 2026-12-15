@@ -9,6 +9,7 @@ export { compactConversationMemory, runHarnessTurn } from './runner';
 export type {
   ChatMemoryRecord,
   ChatMessageRecord,
+  ChatStateRecord,
   CodeSearchHit,
   HarnessChatTransport,
   HarnessContext,

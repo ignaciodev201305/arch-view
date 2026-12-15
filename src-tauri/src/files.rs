@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::scanner::is_sensitive_path;
+use crate::scanner::{is_excluded_resolved_path, is_sensitive_path};
 
 const MAX_FILE_BYTES: usize = 512 * 1024;
 
@@ -26,11 +26,10 @@ fn resolve_inside(
     if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
         return None;
     }
-    if let Ok(canon_rel) = canonical.strip_prefix(canonical_root) {
-        let canon_posix = canon_rel.to_string_lossy().replace('\\', "/");
-        if is_sensitive_path(&canon_posix) {
-            return None;
-        }
+    // La exclusión se evalúa sobre el destino ya resuelto, no solo sobre
+    // la ruta aparente: un alias interno no elude la política del destino.
+    if is_excluded_resolved_path(canonical_root, &canonical) {
+        return None;
     }
     Some(canonical)
 }
@@ -38,13 +37,11 @@ fn resolve_inside(
 // --- Apertura confinada compartida (punto 6) ---
 //
 // Contrato: el llamador aporta la raíz ya canonizada y la ruta candidata ya
-// canonizada, tras aplicar su política de rutas (contención, exclusiones de
-// directorios gestionados y sensibilidad). Esta operación vuelve a comprobar
-// la contención y los directorios gestionados sobre esa candidata, abre el
-// objeto sin soltar la identidad del archivo abierto a un cambio posterior
-// del árbol y valida tipo y tamaño sobre el descriptor abierto. La política
-// de exclusión sobre el destino resuelto se aplica en los llamadores; el
-// punto 7 puede extenderla aquí apoyándose en la candidata canonizada.
+// canonizada. Esta operación vuelve a comprobar la contención, los
+// directorios gestionados y la exclusión sobre el destino resuelto
+// (sensibilidad, segmento ignorado y `.gitignore`/`.ignore` del proyecto),
+// abre el objeto sin soltar la identidad del archivo abierto a un cambio
+// posterior del árbol y valida tipo y tamaño sobre el descriptor abierto.
 
 #[cfg(all(
     unix,
@@ -245,10 +242,23 @@ pub(crate) fn open_confined_file(
     managed_dirs: &[PathBuf],
     max_bytes: u64,
 ) -> Option<File> {
+    open_confined_file_inner(canonical_root, canonical, managed_dirs, max_bytes, true)
+}
+
+fn open_confined_file_inner(
+    canonical_root: &Path,
+    canonical: &Path,
+    managed_dirs: &[PathBuf],
+    max_bytes: u64,
+    check_exclusions: bool,
+) -> Option<File> {
     if canonical == canonical_root || !canonical.starts_with(canonical_root) {
         return None;
     }
     if crate::cache::path_is_in_managed_dirs(canonical, managed_dirs) {
+        return None;
+    }
+    if check_exclusions && is_excluded_resolved_path(canonical_root, canonical) {
         return None;
     }
 
@@ -315,6 +325,20 @@ pub(crate) fn read_confined_file(
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
     let file = open_confined_file(canonical_root, canonical, managed_dirs, max_bytes)?;
+    read_confined_from_open_file(file, max_bytes)
+}
+
+/// Variante para llamadores del walker (`search_project_code_with_exclusions`)
+/// que ya validaron las exclusiones sobre `rel` y sobre el destino resuelto,
+/// evitando reconstruir el matcher de `.gitignore` una segunda vez por archivo.
+pub(crate) fn read_confined_file_prechecked(
+    canonical_root: &Path,
+    canonical: &Path,
+    managed_dirs: &[PathBuf],
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let file =
+        open_confined_file_inner(canonical_root, canonical, managed_dirs, max_bytes, false)?;
     read_confined_from_open_file(file, max_bytes)
 }
 
@@ -753,5 +777,78 @@ mod tests {
 
         let files = read_project_files_impl(&proj, &["fifo.txt".to_string()]).unwrap();
         assert!(files.is_empty(), "{files:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_excludes_excluded_targets_direct_and_via_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join(".gitignore"), "ignored.txt\n");
+        write(&proj.join(".env"), "EnvMarkerSynthetic\n");
+        write(
+            &proj.join("node_modules/pkg/data.txt"),
+            "NodeMarkerSynthetic\n",
+        );
+        write(&proj.join("ignored.txt"), "IgnoredMarkerSynthetic\n");
+        write(&proj.join("src/real.rs"), "fn main() {}\n");
+        std::os::unix::fs::symlink(proj.join(".env"), proj.join("src/alias-env.txt")).unwrap();
+        std::os::unix::fs::symlink(
+            proj.join("node_modules/pkg/data.txt"),
+            proj.join("src/alias-node.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            proj.join("ignored.txt"),
+            proj.join("src/alias-ignored.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            proj.join("src/real.rs"),
+            proj.join("src/alias-real.rs"),
+        )
+        .unwrap();
+
+        // La operación confinada compartida rechaza el destino excluido.
+        let canonical_root = proj.canonicalize().unwrap();
+        for target in [".env", "ignored.txt", "node_modules/pkg/data.txt"] {
+            let canonical = proj.join(target).canonicalize().unwrap();
+            assert!(
+                read_confined_file(&canonical_root, &canonical, &[], 1024).is_none(),
+                "{target} debe rechazarse en la operación confinada"
+            );
+        }
+
+        let requested: Vec<String> = [
+            ".env",
+            "src/alias-env.txt",
+            "ignored.txt",
+            "src/alias-ignored.txt",
+            "node_modules/pkg/data.txt",
+            "src/alias-node.txt",
+            "src/real.rs",
+            "src/alias-real.rs",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let files = read_project_files_impl(&proj, &requested).unwrap();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(
+            files.get("src/real.rs").map(String::as_str),
+            Some("fn main() {}\n")
+        );
+        assert_eq!(
+            files.get("src/alias-real.rs").map(String::as_str),
+            Some("fn main() {}\n")
+        );
+        assert!(
+            !files
+                .values()
+                .any(|v| v.contains("EnvMarkerSynthetic")
+                    || v.contains("NodeMarkerSynthetic")
+                    || v.contains("IgnoredMarkerSynthetic")),
+            "{files:?}"
+        );
     }
 }

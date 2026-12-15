@@ -93,6 +93,66 @@ fn is_gitignore_file(rel_path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Indica si el destino resuelto queda excluido por una regla de
+/// `.gitignore`/`.ignore` del proyecto. Se evalúa el destino por prefijos,
+/// de la raíz al archivo, igual que el recorrido con `WalkBuilder`: si un
+/// directorio ancestro queda ignorado, el destino queda excluido aunque
+/// una regla posterior re-incluya el archivo. Para cada prefijo decide el
+/// matcher más profundo aplicable (en el mismo nivel, `.ignore` prevalece
+/// sobre `.gitignore`).
+pub(crate) fn is_resolved_gitignored(canonical_root: &Path, canonical: &Path) -> bool {
+    let Ok(rel) = canonical.strip_prefix(canonical_root) else {
+        return false;
+    };
+    let components: Vec<_> = rel.components().collect();
+    let mut prefix = canonical_root.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        let is_dir = idx + 1 < components.len();
+        let mut decision: Option<bool> = None;
+        let mut dir = prefix.parent();
+        while let Some(current) = dir {
+            for name in [".ignore", ".gitignore"] {
+                let candidate = current.join(name);
+                if candidate.is_file() {
+                    let (matcher, _) = ignore::gitignore::Gitignore::new(&candidate);
+                    let matched = matcher.matched(&prefix, is_dir);
+                    if matched.is_ignore() {
+                        decision = Some(true);
+                        break;
+                    }
+                    if matched.is_whitelist() {
+                        decision = Some(false);
+                        break;
+                    }
+                }
+            }
+            if decision.is_some() || current == canonical_root {
+                break;
+            }
+            dir = current.parent();
+        }
+        if decision == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Política de exclusión sobre el destino efectivo de una ruta ya resuelta
+/// (symlinks/alias incluidos): sensibilidad, segmento ignorado y reglas
+/// `.gitignore`/`.ignore` del proyecto. Escaneo, búsqueda y lectura
+/// comparten este criterio para que un objeto excluido lo quede tanto por
+/// su nombre directo como a través de un alias interno.
+pub(crate) fn is_excluded_resolved_path(canonical_root: &Path, canonical: &Path) -> bool {
+    let Some(rel) = to_posix_rel(canonical_root, canonical) else {
+        return true;
+    };
+    is_sensitive_path(&rel)
+        || is_ignored_segment(&rel)
+        || is_resolved_gitignored(canonical_root, canonical)
+}
+
 fn mtime_secs(path: &Path) -> i64 {
     std::fs::metadata(path)
         .ok()
@@ -226,15 +286,23 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
         if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
             continue;
         }
-        if is_gitignore_file(&rel) {
+        // La exclusión también se aplica al destino resuelto: un alias
+        // interno hacia un archivo sensible, bajo un segmento ignorado,
+        // ignorado por `.gitignore` o el propio `.gitignore` no entra.
+        // Para archivos normales (ruta resuelta == ruta recorrida), WalkBuilder
+        // ya aplicó `.gitignore`/`.ignore`, así que solo reconstruimos el
+        // matcher cuando el destino difiere (p. ej. un alias/symlink).
+        let canon_rel = to_posix_rel(&canonical_root, &canonical);
+        let resolved_differs = canon_rel.as_deref() != Some(rel.as_str());
+        if is_gitignore_file(&rel)
+            || canon_rel.as_deref().is_some_and(is_gitignore_file)
+            || canon_rel.as_deref().is_some_and(is_ignored_segment)
+            || (resolved_differs && is_resolved_gitignored(&canonical_root, &canonical))
+        {
             continue;
         }
         total_files_scanned += 1;
-        let canon_rel_sensitive = canonical
-            .strip_prefix(&canonical_root)
-            .ok()
-            .map(|p| is_sensitive_path(&p.to_string_lossy().replace('\\', "/")))
-            .unwrap_or(false);
+        let canon_rel_sensitive = canon_rel.as_deref().is_some_and(is_sensitive_path);
         if is_sensitive_path(&rel) || canon_rel_sensitive {
             excluded_sensitive_count += 1;
             continue;
@@ -615,26 +683,25 @@ pub fn search_project_code_with_exclusions(
         if file_type.is_dir() {
             continue;
         }
-        if file_type.is_symlink() {
-            let Ok(target) = entry.path().canonicalize() else {
-                continue;
-            };
-            if !target.starts_with(&canonical_root) {
-                continue;
-            }
-            if let Some(target_rel) = to_posix_rel(&canonical_root, &target) {
-                if is_sensitive_path(&target_rel) {
-                    continue;
-                }
-            }
-        }
         let Ok(canonical) = entry.path().canonicalize() else {
             continue;
         };
+        if !canonical.starts_with(&canonical_root) {
+            continue;
+        }
+        // Misma exclusión sobre el destino resuelto que en escaneo y lectura:
+        // para archivos normales (ruta resuelta == ruta recorrida), WalkBuilder
+        // ya filtró `.gitignore`/`.ignore` y ya validamos `rel`; solo evaluamos
+        // la política completa sobre el destino cuando difiere (p. ej. alias).
+        let canon_rel = to_posix_rel(&canonical_root, &canonical);
+        let resolved_differs = canon_rel.as_deref() != Some(rel.as_str());
+        if resolved_differs && is_excluded_resolved_path(&canonical_root, &canonical) {
+            continue;
+        }
         if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
             continue;
         }
-        let Some(bytes) = crate::files::read_confined_file(
+        let Some(bytes) = crate::files::read_confined_file_prechecked(
             &canonical_root,
             &canonical,
             managed_dirs,
@@ -1178,5 +1245,123 @@ mod tests {
         let scan2 = compute_tree_hash_and_scan(&proj2).unwrap();
         assert_eq!(scan2.readme, None);
         assert_eq!(scan2.readme_path, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_to_excluded_targets_is_excluded_in_scan_search_and_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join(".gitignore"), "ignored.txt\n");
+        write(&proj.join(".env"), "EnvPolicyNeedleSynthetic\n");
+        write(
+            &proj.join("node_modules/pkg/data.txt"),
+            "NodePolicyNeedleSynthetic\n",
+        );
+        write(&proj.join("ignored.txt"), "IgnoredPolicyNeedleSynthetic\n");
+        write(&proj.join("src/real.txt"), "RealPolicyNeedleSynthetic\n");
+        std::os::unix::fs::symlink(proj.join(".env"), proj.join("src/alias-env.txt")).unwrap();
+        std::os::unix::fs::symlink(
+            proj.join("node_modules/pkg/data.txt"),
+            proj.join("src/alias-node.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            proj.join("ignored.txt"),
+            proj.join("src/alias-ignored.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            proj.join("src/real.txt"),
+            proj.join("src/alias-real.txt"),
+        )
+        .unwrap();
+
+        // Escaneo: el destino excluido no aparece directo ni por alias.
+        let scan = compute_tree_hash_and_scan(&proj).unwrap();
+        let found = paths(&scan);
+        assert!(found.contains("src/real.txt"), "{found:?}");
+        assert!(found.contains("src/alias-real.txt"), "{found:?}");
+        for excluded in [
+            ".env",
+            "src/alias-env.txt",
+            "ignored.txt",
+            "src/alias-ignored.txt",
+            "src/alias-node.txt",
+        ] {
+            assert!(!found.contains(excluded), "{excluded} en {found:?}");
+        }
+        assert!(
+            !found.iter().any(|p| p.starts_with("node_modules")),
+            "{found:?}"
+        );
+
+        // Búsqueda: solo coinciden el archivo permitido y su alias interno.
+        let hits = search_project_code(&proj, "PolicyNeedleSynthetic", 30).unwrap();
+        let mut hit_paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        hit_paths.sort_unstable();
+        assert_eq!(
+            hit_paths,
+            vec!["src/alias-real.txt", "src/real.txt"],
+            "{hits:?}"
+        );
+
+        // Lectura explícita: misma política, directo y por alias.
+        let requested: Vec<String> = [
+            ".env",
+            "src/alias-env.txt",
+            "ignored.txt",
+            "src/alias-ignored.txt",
+            "node_modules/pkg/data.txt",
+            "src/alias-node.txt",
+            "src/real.txt",
+            "src/alias-real.txt",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let files = crate::files::read_project_files_impl(&proj, &requested).unwrap();
+        let keys: HashSet<&str> = files.keys().map(String::as_str).collect();
+        assert_eq!(keys, HashSet::from(["src/real.txt", "src/alias-real.txt"]));
+        assert!(
+            !files
+                .values()
+                .any(|v| v.contains("EnvPolicyNeedle")
+                    || v.contains("NodePolicyNeedle")
+                    || v.contains("IgnoredPolicyNeedle")),
+            "{files:?}"
+        );
+        assert_eq!(
+            files.get("src/alias-real.txt").map(String::as_str),
+            Some("RealPolicyNeedleSynthetic\n")
+        );
+    }
+
+    #[test]
+    fn resolved_gitignore_keeps_walker_semantics_for_whitelists() {
+        // Un archivo bajo un directorio ignorado no se re-incluye con `!`,
+        // igual que el recorrido directo; un `!` sobre el propio archivo sí.
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(
+            &proj.join(".gitignore"),
+            "ignored_dir/\n!ignored_dir/file.txt\n*.log\n!keep.log\n",
+        );
+        write(&proj.join("ignored_dir/file.txt"), "x\n");
+        write(&proj.join("trace.log"), "x\n");
+        write(&proj.join("keep.log"), "x\n");
+        let canonical_root = proj.canonicalize().unwrap();
+        for (target, expected) in [
+            ("ignored_dir/file.txt", true),
+            ("trace.log", true),
+            ("keep.log", false),
+        ] {
+            let canonical = proj.join(target).canonicalize().unwrap();
+            assert_eq!(
+                is_resolved_gitignored(&canonical_root, &canonical),
+                expected,
+                "{target}"
+            );
+        }
     }
 }

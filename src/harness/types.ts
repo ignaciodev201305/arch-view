@@ -36,6 +36,9 @@ export interface ChatMessageRecord {
   content: string;
   traceJson: string | null;
   createdAt: number;
+  // Generación de la conversación; los registros anteriores a la migración
+  // pueden no traerla y se tratan como generación 0.
+  conversationGeneration?: number;
 }
 
 export interface ChatMemoryRecord {
@@ -43,6 +46,17 @@ export interface ChatMemoryRecord {
   summary: string;
   summarizedUntilId: number;
   updatedAt: number;
+  conversationGeneration?: number;
+}
+
+/**
+ * Estado completo del chat devuelto por `chat_state_get` en una sola lectura:
+ * la generación vigente y mensajes/memoria de esa misma generación.
+ */
+export interface ChatStateRecord {
+  generation: number;
+  messages: ChatMessageRecord[];
+  memory: ChatMemoryRecord | null;
 }
 
 export interface HarnessHistoryItem {

@@ -13,8 +13,8 @@ use tauri::State;
 
 use cache::DbState;
 use models::{
-    AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, CodeSearchHit, ProjectScan,
-    ProjectSummary, SequenceFlowRecord, SubsystemWiki,
+    AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, ChatStateRecord, CodeSearchHit,
+    ProjectScan, ProjectSummary, SequenceFlowRecord, SubsystemWiki,
 };
 
 fn lock_conn<'a>(
@@ -322,15 +322,42 @@ fn chat_list(
 }
 
 #[tauri::command]
+fn chat_state_get(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<ChatStateRecord, String> {
+    // Una sola posesión del lock: generación, mensajes y memoria salen de la
+    // misma lectura, sin ventana entre lecturas separadas.
+    let conn = lock_conn(&state)?;
+    cache::chat_state(&conn, &project_path)
+}
+
+#[tauri::command]
+fn chat_generation_get(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<i64, String> {
+    let conn = lock_conn(&state)?;
+    cache::chat_generation(&conn, &project_path)
+}
+
+#[tauri::command]
 fn chat_append(
     project_path: String,
     role: String,
     content: String,
     trace_json: Option<String>,
     created_at: i64,
+    conversation_generation: Option<i64>,
     state: State<'_, DbState>,
-) -> Result<ChatMessageRecord, String> {
+) -> Result<Option<ChatMessageRecord>, String> {
     let conn = lock_conn(&state)?;
+    // Sin generación explícita se usa la actual (compatibilidad); con ella,
+    // una limpieza posterior hace que la escritura tardía se descarte.
+    let generation = match conversation_generation {
+        Some(generation) => generation,
+        None => cache::chat_generation(&conn, &project_path)?,
+    };
     cache::append_chat_message(
         &conn,
         &project_path,
@@ -338,11 +365,12 @@ fn chat_append(
         &content,
         trace_json.as_deref(),
         created_at,
+        generation,
     )
 }
 
 #[tauri::command]
-fn chat_clear(project_path: String, state: State<'_, DbState>) -> Result<(), String> {
+fn chat_clear(project_path: String, state: State<'_, DbState>) -> Result<i64, String> {
     let conn = lock_conn(&state)?;
     cache::clear_chat_messages(&conn, &project_path)
 }
@@ -357,7 +385,7 @@ fn chat_memory_get(
 }
 
 #[tauri::command]
-fn chat_memory_set(item: ChatMemoryRecord, state: State<'_, DbState>) -> Result<(), String> {
+fn chat_memory_set(item: ChatMemoryRecord, state: State<'_, DbState>) -> Result<bool, String> {
     let conn = lock_conn(&state)?;
     cache::set_chat_memory(&conn, &item)
 }
@@ -398,6 +426,8 @@ pub fn run() {
             sequence_flow_put,
             sequence_flow_delete,
             chat_list,
+            chat_state_get,
+            chat_generation_get,
             chat_append,
             chat_clear,
             chat_memory_get,

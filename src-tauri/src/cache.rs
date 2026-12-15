@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 #[cfg(unix)]
@@ -17,16 +17,92 @@ pub struct DbState {
     pub secret_path: PathBuf,
 }
 
-pub fn default_db_path() -> Result<PathBuf, String> {
+pub fn managed_data_dir() -> Result<PathBuf, String> {
     let base = dirs::data_local_dir()
         .ok_or_else(|| "no se pudo resolver el directorio de datos local".to_string())?;
-    Ok(base.join("diagram-projects").join("cache.db"))
+    Ok(base.join("diagram-projects"))
+}
+
+pub fn default_db_path() -> Result<PathBuf, String> {
+    Ok(managed_data_dir()?.join("cache.db"))
 }
 
 pub fn default_secret_path() -> Result<PathBuf, String> {
-    let base = dirs::data_local_dir()
-        .ok_or_else(|| "no se pudo resolver el directorio de datos local".to_string())?;
-    Ok(base.join("diagram-projects").join(".mistral_key"))
+    Ok(managed_data_dir()?.join(".mistral_key"))
+}
+
+/// Resuelve la ruta efectiva: limpia `.`/`..` y canonicaliza el prefijo existente más largo.
+pub fn resolve_effective_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let mut clean = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    let mut prefix = clean.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !prefix.exists() {
+        match (prefix.file_name(), prefix.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name.to_os_string());
+                prefix = parent;
+            }
+            _ => break,
+        }
+    }
+    let mut result = std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        result.push(part);
+    }
+    result
+}
+
+/// Directorios gestionados efectivos: unión deduplicada del directorio predeterminado
+/// y del directorio padre de `path` (p. ej. el almacén de claves o la base de datos).
+pub fn effective_managed_data_dirs_for_path(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = effective_managed_data_dirs();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let resolved = resolve_effective_path(parent);
+            if !dirs.iter().any(|existing| existing == &resolved) {
+                dirs.push(resolved);
+            }
+        }
+    }
+    dirs
+}
+
+/// Directorios gestionados efectivos derivados del almacén de claves configurado
+/// unidos con la ubicación predeterminada de la aplicación.
+pub fn effective_managed_data_dirs_for_secret(secret_path: &Path) -> Vec<PathBuf> {
+    effective_managed_data_dirs_for_path(secret_path)
+}
+
+/// Directorios gestionados efectivos según la ubicación predeterminada de la aplicación.
+pub fn effective_managed_data_dirs() -> Vec<PathBuf> {
+    match managed_data_dir() {
+        Ok(dir) => vec![resolve_effective_path(&dir)],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `true` si una ruta ya resuelta pertenece al directorio gestionado o a un subdirectorio.
+pub fn path_is_in_managed_dirs(candidate_effective: &Path, managed_dirs: &[PathBuf]) -> bool {
+    managed_dirs
+        .iter()
+        .any(|dir| candidate_effective == dir || candidate_effective.starts_with(dir))
 }
 
 pub fn read_api_key(secret_path: &Path) -> Result<Option<String>, String> {
@@ -1471,5 +1547,56 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn managed_data_dir_matches_default_db_and_secret_parents() {
+        let managed = managed_data_dir().unwrap();
+        assert_eq!(managed.file_name().unwrap(), "diagram-projects");
+        assert_eq!(default_db_path().unwrap().parent().unwrap(), managed);
+        assert_eq!(default_secret_path().unwrap().parent().unwrap(), managed);
+    }
+
+    #[test]
+    fn effective_dirs_for_synthetic_secret_resolve_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("app-data/diagram-projects");
+        std::fs::create_dir_all(&store).unwrap();
+        let secret_path = store.join(".mistral_key");
+
+        let dirs = effective_managed_data_dirs_for_secret(&secret_path);
+        let expected = resolve_effective_path(&store);
+        assert!(dirs.contains(&expected), "{dirs:?}");
+        if let Ok(default_dir) = managed_data_dir() {
+            assert!(
+                dirs.contains(&resolve_effective_path(&default_dir)),
+                "{dirs:?}"
+            );
+            // Deduplicación cuando el secreto vive en el directorio predeterminado.
+            let default_dirs =
+                effective_managed_data_dirs_for_secret(&default_dir.join(".mistral_key"));
+            assert_eq!(default_dirs.len(), 1, "{default_dirs:?}");
+        }
+        assert!(path_is_in_managed_dirs(
+            &expected.join(".openrouter_key"),
+            &dirs
+        ));
+        assert!(path_is_in_managed_dirs(&expected, &dirs));
+        assert!(!path_is_in_managed_dirs(
+            &resolve_effective_path(&dir.path().join("otro")),
+            &dirs
+        ));
+        // Un directorio gestionado aún inexistente también resuelve por prefijo.
+        let missing = dir.path().join("no-existe/diagram-projects");
+        let missing_secret = missing.join(".mistral_key");
+        let missing_dirs = effective_managed_data_dirs_for_secret(&missing_secret);
+        assert!(
+            missing_dirs.contains(&resolve_effective_path(&missing)),
+            "{missing_dirs:?}"
+        );
+        assert!(path_is_in_managed_dirs(
+            &resolve_effective_path(&missing.join("cache.db")),
+            &missing_dirs
+        ));
     }
 }

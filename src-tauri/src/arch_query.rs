@@ -148,7 +148,24 @@ fn diagram(conn: &Connection, path: &str) -> Result<crate::models::CachedDiagram
 /// Returns a warning when the cached project cannot be verified or has changed.
 pub fn cache_freshness_warning(conn: &Connection, path: &str) -> Option<String> {
     let cached = diagram(conn, path).ok()?;
-    match crate::scanner::compute_tree_hash_and_scan(Path::new(&cached.project_path)) {
+    let project_effective = cache::resolve_effective_path(Path::new(&cached.project_path));
+    let mut managed_dirs = cache::effective_managed_data_dirs();
+    if let Some(db_path) = conn.path().filter(|p| !p.is_empty()) {
+        if let Some(db_parent) = Path::new(db_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            let resolved = cache::resolve_effective_path(db_parent);
+            // Only treat a custom DB parent as a managed store when it is not a strict
+            // ancestor of the project itself (e.g. a shared temp/home directory).
+            let is_strict_ancestor =
+                project_effective.starts_with(&resolved) && project_effective != resolved;
+            if !is_strict_ancestor && !managed_dirs.iter().any(|existing| existing == &resolved) {
+                managed_dirs.push(resolved);
+            }
+        }
+    }
+    match crate::scanner::compute_tree_hash_and_scan_with_exclusions(
+        Path::new(&cached.project_path),
+        &managed_dirs,
+    ) {
         Ok(scan) if scan.tree_hash != cached.tree_hash => {
             Some("⚠️ Caché desactualizada: el código cambió desde la última generación.".into())
         }
@@ -495,5 +512,45 @@ mod tests {
             .unwrap()
             .contains("No se pudo comprobar"));
         assert!(get_architecture_map(&conn, path, "markdown").is_ok());
+    }
+
+    #[test]
+    fn cache_freshness_excludes_managed_db_dir_inside_project_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_dir = temp.path().join("demo");
+        let store_dir = project_dir.join("app-data/diagram-projects");
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(project_dir.join("src/api.rs"), "pub fn run() {}\n").unwrap();
+
+        let db = store_dir.join("cache.db");
+        let managed = cache::effective_managed_data_dirs_for_path(&db);
+        let scan = crate::scanner::compute_tree_hash_and_scan_with_exclusions(
+            &project_dir,
+            &managed,
+        )
+        .unwrap();
+        let conn = cache::init_db(&db).unwrap();
+        let path = project_dir.to_str().unwrap();
+        cache::put_diagram(
+            &conn,
+            &CachedDiagram {
+                project_path: path.into(),
+                tree_hash: scan.tree_hash,
+                model: "test-model".into(),
+                graph_json: r#"{"nodes":[],"edges":[],"groups":[]}"#.into(),
+                mermaid_code: "graph TD".into(),
+                explanation: "ok".into(),
+                source_paths_json: "[]".into(),
+                updated_at: 42,
+            },
+        )
+        .unwrap();
+        // Adding a file inside the managed DB directory must not invalidate CLI freshness.
+        std::fs::write(store_dir.join("notes.txt"), "SYNTHETIC-STORE-DATA\n").unwrap();
+        drop(conn);
+
+        let ro = open_readonly(&db).unwrap();
+        assert!(cache_freshness_warning(&ro, path).is_none());
     }
 }

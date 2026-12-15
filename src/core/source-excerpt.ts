@@ -289,6 +289,23 @@ function extractWindow(
  * - Prefijos de tokens (sk-..., ghp_..., gho_..., AKIA[0-9A-Z]{16}, xox[baprs]-..., Bearer <token_largo>)
  * - Asignaciones de secretos (api_key, apikey, secret, password, passwd, token, private_key seguidos de = o : con string literal ≥ 12 chars)
  */
+/**
+ * Sustitución que conserva los saltos de línea del fragmento reemplazado, para
+ * que los números de línea posteriores no cambien tras la redacción.
+ */
+function preservingLineBreaks(match: string, replacement: string): string {
+  const breaks = match.split('\n').length - 1;
+  return breaks > 0 ? `${replacement}${'\n'.repeat(breaks)}` : replacement;
+}
+
+/**
+ * Cuenta los marcadores dejados por una redacción sobre texto completo. Se usa
+ * para atribuir el conteo solo al fragmento finalmente emitido.
+ */
+export function countRedactionMarkers(text: string): number {
+  return text.split('[REDACTED_SECRET]').length - 1;
+}
+
 export function redactSecrets(text: string): { text: string; redactedCount: number } {
   let redactedCount = 0;
   let result = text;
@@ -296,9 +313,16 @@ export function redactSecrets(text: string): { text: string; redactedCount: numb
   // 1. Bloques PEM / PGP (claves privadas)
   const pemRegex =
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----/g;
-  result = result.replace(pemRegex, () => {
+  result = result.replace(pemRegex, (match) => {
     redactedCount++;
-    return '[REDACTED_SECRET]';
+    return preservingLineBreaks(match, '[REDACTED_SECRET]');
+  });
+
+  // 1b. Bloque PEM sin cierre: todo lo que sigue al BEGIN se trata como sensible.
+  const unterminatedPemRegex = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*$/g;
+  result = result.replace(unterminatedPemRegex, (match) => {
+    redactedCount++;
+    return preservingLineBreaks(match, '[REDACTED_SECRET]');
   });
 
   // 2. Prefijos de tokens conocidos
@@ -339,34 +363,38 @@ export function redactSecrets(text: string): { text: string; redactedCount: numb
 
   // Bearer <token_largo> (Authorization headers)
   const bearerRegex = /\bBearer\s+[a-zA-Z0-9\-._~+/]+=*\b/g;
-  result = result.replace(bearerRegex, () => {
+  result = result.replace(bearerRegex, (match) => {
     redactedCount++;
-    return 'Bearer [REDACTED_SECRET]';
+    return preservingLineBreaks(match, 'Bearer [REDACTED_SECRET]');
   });
 
   // 3. Asignaciones de secretos (incluye claves JSON entrecomilladas y nombres compuestos como db_password, aws_secret_access_key, refresh_token)
   const secretKeyCore =
     '(?:[a-zA-Z0-9_-]*[_-])?(?:api[_-]?key|apikey|secret(?:[_-]?access[_-]?key)?|password|passwd|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|token)';
 
-  // key = "value", "key": "value", 'key': 'value' (valor >= 12 chars)
-  const assignmentRegex = new RegExp(
-    `(["']?)(${secretKeyCore})\\1\\s*[:=]\\s*["']([^"']{12,})["']`,
-    'gi'
-  );
-  result = result.replace(assignmentRegex, (_match, quote, key) => {
-    redactedCount++;
-    return `${quote}${key}${quote}: "[REDACTED_SECRET]"`;
-  });
+  // Ambas asignaciones exigen `:` o `=`; sin esos caracteres no hay coincidencia
+  // posible y se evita el coste cuadrático del patrón sobre líneas muy largas.
+  if (result.includes(':') || result.includes('=')) {
+    // key = "value", "key": "value", 'key': 'value' (valor >= 12 chars)
+    const assignmentRegex = new RegExp(
+      `(["']?)(${secretKeyCore})\\1\\s*[:=]\\s*["']([^"']{12,})["']`,
+      'gi'
+    );
+    result = result.replace(assignmentRegex, (match, quote, key) => {
+      redactedCount++;
+      return preservingLineBreaks(match, `${quote}${key}${quote}: "[REDACTED_SECRET]"`);
+    });
 
-  // Asignaciones sin comillas: DATABASE_PASSWORD=hunter2secret123 (valor >= 12 chars)
-  const bareAssignmentRegex = new RegExp(
-    `\\b(${secretKeyCore})\\s*[:=]\\s*([a-zA-Z0-9\\-._~+/]{12,})\\b`,
-    'gi'
-  );
-  result = result.replace(bareAssignmentRegex, (_match, key) => {
-    redactedCount++;
-    return `${key}: [REDACTED_SECRET]`;
-  });
+    // Asignaciones sin comillas: DATABASE_PASSWORD=hunter2secret123 (valor >= 12 chars)
+    const bareAssignmentRegex = new RegExp(
+      `\\b(${secretKeyCore})\\s*[:=]\\s*([a-zA-Z0-9\\-._~+/]{12,})\\b`,
+      'gi'
+    );
+    result = result.replace(bareAssignmentRegex, (match, key) => {
+      redactedCount++;
+      return preservingLineBreaks(match, `${key}: [REDACTED_SECRET]`);
+    });
+  }
 
   return { text: result, redactedCount };
 }
@@ -408,10 +436,16 @@ export function buildExcerpts(
     const content = files[path];
     if (!content) continue;
 
-    const lines = content.split('\n');
+    // Redactar el texto completo antes de seleccionar ventanas: los patrones
+    // multilínea necesitan sus delimitadores, que el recorte podría perder.
+    // La redacción conserva el número de líneas, así que los índices coinciden.
+    const { text: redactedFullContent } = redactSecrets(content);
+    const lines = redactedFullContent.split('\n');
     const language = getLanguage(path);
 
-    // Encontrar líneas de interés
+    // Encontrar líneas de interés sobre el contenido original: la selección
+    // de ventanas no cambia y los índices coinciden gracias a la redacción
+    // que preserva líneas.
     const entryLines = findEntrypointLines(content, language);
     const callLines = findCallSiteLines(content);
     const importLines = findInitialImportLines(content);
@@ -438,9 +472,9 @@ export function buildExcerpts(
       }).join('\n\n');
     }
 
-    // Redactar secretos en el contenido del archivo
-    const { text: redactedContent, redactedCount } = redactSecrets(fileContent);
-    totalRedactedCount += redactedCount;
+    // El contenido ya viene redactado del texto completo; el conteo solo
+    // atribuye los marcadores que efectivamente se emiten.
+    const redactedContent = fileContent;
 
     const fileHeader = `=== FILE: ${path} ===`;
     const estimatedFileSize = fileHeader.length + redactedContent.length + path.length + 50;
@@ -450,6 +484,7 @@ export function buildExcerpts(
       const availableForContent = perFileBudget - fileHeader.length - 50;
       if (availableForContent > 500) {
         const truncated = redactedContent.slice(0, availableForContent);
+        totalRedactedCount += countRedactionMarkers(truncated);
         parts.push(fileHeader);
         parts.push(truncated + '\n[... truncated due to budget]');
         parts.push('');
@@ -464,6 +499,7 @@ export function buildExcerpts(
       }
     }
 
+    totalRedactedCount += countRedactionMarkers(redactedContent);
     parts.push(fileHeader);
     parts.push(redactedContent);
     parts.push('');

@@ -1,4 +1,4 @@
-import { redactSecrets } from '../core/source-excerpt';
+import { countRedactionMarkers, redactSecrets } from '../core/source-excerpt';
 import type {
   CodeSearchHit,
   HarnessContext,
@@ -158,10 +158,13 @@ export async function executeHarnessTool(
           : 15;
 
       const hits = await executors.searchCode(query, maxResults);
+      // La búsqueda en Rust ya sustituye los fragmentos de bloques multilínea
+      // por el marcador; aquí se cubren los patrones de una sola línea. El
+      // conteo incluye ambos tipos de marcador presentes en la salida.
       let redactedCount = 0;
       const safeHits = hits.map((hit) => {
-        const { text, redactedCount: count } = redactSecrets(hit.text);
-        redactedCount += count;
+        const { text } = redactSecrets(hit.text);
+        redactedCount += countRedactionMarkers(text);
         return { path: hit.path, line: hit.line, text };
       });
 
@@ -212,7 +215,11 @@ export async function executeHarnessTool(
         };
       }
 
-      const lines = content.split('\n');
+      // Redactar el archivo completo antes de recortar el rango: un corte
+      // dentro de un bloque multilínea perdería sus delimitadores. La
+      // redacción conserva las líneas, así que la numeración no cambia.
+      const { text: redactedContent } = redactSecrets(content);
+      const lines = redactedContent.split('\n');
       const startLine =
         typeof rawArgs.start_line === 'number' && Number.isFinite(rawArgs.start_line)
           ? Math.max(1, Math.floor(rawArgs.start_line))
@@ -228,7 +235,8 @@ export async function executeHarnessTool(
         .map((line, i) => `${startLine + i}: ${line}`)
         .join('\n');
 
-      const { text: safeSlice, redactedCount } = redactSecrets(slice);
+      const safeSlice = slice;
+      const redactedCount = countRedactionMarkers(safeSlice);
       // Limita el contenido devuelto para no saturar el contexto del modelo.
       const truncated = safeSlice.length > MAX_READ_CHARS;
       const safeContent = truncated ? safeSlice.slice(0, MAX_READ_CHARS) : safeSlice;

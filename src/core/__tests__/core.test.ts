@@ -626,6 +626,26 @@ src/app.ts -> src/router.ts, src/middleware.ts`;
     expect(typeof result.redactedSecretCount).toBe('number');
     expect(result.totalChars).toBeGreaterThan(0);
   });
+
+  it('should exclude PEM body fragments from windows that start inside the block', () => {
+    const bodyLines = Array.from({ length: 39 }, (_, i) => `SYNTHETICBODY${String(i).padStart(2, '0')}`);
+    const content = [
+      `import { boot } from './boot';`,
+      '-----BEGIN RSA PRIVATE KEY-----',
+      ...bodyLines,
+      '-----END RSA PRIVATE KEY-----',
+      'boot();',
+    ].join('\n');
+    const result = buildExcerpts({ 'src/key.ts': content }, ['src/key.ts'], '');
+    // La segunda ventana empieza en la línea 23 (base 1), dentro del bloque:
+    // sin redactar el texto completo, esos fragmentos se filtrarían.
+    expect(result.sourceFilesText).toContain('[excerpt continues at line 23;');
+    expect(result.sourceFilesText).not.toContain('SYNTHETICBODY');
+    expect(result.sourceFilesText).not.toContain('BEGIN RSA PRIVATE KEY');
+    expect(result.sourceFilesText).toContain('[REDACTED_SECRET]');
+    expect(result.sourceFilesText).toContain('boot();');
+    expect(result.redactedSecretCount).toBeGreaterThan(0);
+  });
 });
 
 describe('redactSecrets (Mejora 3 core)', () => {
@@ -709,6 +729,55 @@ MIIEowIBAAKCAQEA...
     const { text: redacted, redactedCount } = redactSecrets(text);
     expect(redactedCount).toBe(0);
     expect(redacted).toContain('short');
+  });
+
+  it('should preserve line positions when redacting a PEM block', () => {
+    const text = [
+      'antes',
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'SYNTHETICBODYLINE',
+      '-----END RSA PRIVATE KEY-----',
+      'despues',
+    ].join('\n');
+    const { text: redacted, redactedCount } = redactSecrets(text);
+    const lines = redacted.split('\n');
+    expect(redactedCount).toBe(1);
+    expect(lines).toHaveLength(5);
+    expect(lines[0]).toBe('antes');
+    expect(lines[1]).toContain('[REDACTED_SECRET]');
+    expect(lines[2]).toBe('');
+    expect(lines[4]).toBe('despues');
+    expect(redacted).not.toContain('SYNTHETICBODYLINE');
+  });
+
+  it('should redact an unterminated PEM block through the end of the text', () => {
+    const text = 'ok\n-----BEGIN PRIVATE KEY-----\nSYNTHETICBODYLINE\n';
+    const { text: redacted, redactedCount } = redactSecrets(text);
+    expect(redactedCount).toBe(1);
+    expect(redacted.split('\n')[0]).toBe('ok');
+    expect(redacted).toContain('[REDACTED_SECRET]');
+    expect(redacted).not.toContain('SYNTHETICBODYLINE');
+  });
+
+  it('should preserve line positions for multiline Bearer and bare secret assignments', () => {
+    const text = [
+      'linea1',
+      'Authorization: Bearer',
+      'syntheticBearerValue123456',
+      'linea4',
+      'api_key =',
+      'syntheticBareSecretValue1234',
+      'linea7',
+    ].join('\n');
+    const { text: redacted, redactedCount } = redactSecrets(text);
+    const lines = redacted.split('\n');
+    expect(redactedCount).toBe(2);
+    expect(lines).toHaveLength(7);
+    expect(lines[0]).toBe('linea1');
+    expect(lines[3]).toBe('linea4');
+    expect(lines[6]).toBe('linea7');
+    expect(redacted).not.toContain('syntheticBearerValue123456');
+    expect(redacted).not.toContain('syntheticBareSecretValue1234');
   });
 
   it('should handle multiple secrets in one text', () => {

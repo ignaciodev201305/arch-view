@@ -512,6 +512,98 @@ export function buildExcerpts(
   return { sourceFilesText, totalChars, includedPaths, redactedSecretCount: totalRedactedCount };
 }
 
+export const MAX_CUSTOM_INSTRUCTIONS_CHARS = 1000;
+
+/**
+ * Devuelve las instrucciones personalizadas tal como se incluirán en el
+ * prompt: recortadas (trim) y truncadas a MAX_CUSTOM_INSTRUCTIONS_CHARS.
+ * Es la única definición de "instrucciones incluidas": la comparten la
+ * construcción del prompt y la vista previa de auditoría.
+ */
+export function effectiveCustomInstructions(customInstructions?: string | null): string {
+  const trimmed = customInstructions?.trim() ?? '';
+  if (!trimmed) return '';
+  return trimmed.length > MAX_CUSTOM_INSTRUCTIONS_CHARS
+    ? trimmed.slice(0, MAX_CUSTOM_INSTRUCTIONS_CHARS)
+    : trimmed;
+}
+
+export interface AuditFingerprintInput {
+  projectPath: string;
+  treeHash: string;
+  provider: string;
+  model: string;
+  customInstructions: string;
+  systemPrompt: string;
+  userPrompt: string;
+  excerptFiles: string[];
+  referenceFiles: string[];
+  coreModules: string[];
+  payloadTree: string;
+  payloadReadme: string;
+  payloadIndex: string;
+  payloadExcerpts: string;
+}
+
+/**
+ * Huella determinista (FNV-1a de 64 bits sobre la codificación canónica del
+ * snapshot) para detectar cualquier cambio posterior a la aprobación.
+ * No es un hash criptográfico: solo vincula la vista previa con el envío.
+ */
+export function computeAuditFingerprint(input: AuditFingerprintInput): string {
+  const canonical = JSON.stringify([
+    input.projectPath,
+    input.treeHash,
+    input.provider,
+    input.model,
+    input.customInstructions,
+    input.systemPrompt,
+    input.userPrompt,
+    input.excerptFiles,
+    input.referenceFiles,
+    input.coreModules,
+    input.payloadTree,
+    input.payloadReadme,
+    input.payloadIndex,
+    input.payloadExcerpts,
+  ]);
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (const byte of new TextEncoder().encode(canonical)) {
+    hash ^= BigInt(byte);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+export interface AuditApprovalCurrent {
+  projectPath: string;
+  provider: string;
+  model: string;
+  /** Instrucciones vigentes en bruto; se comparan tras aplicar el recorte efectivo. */
+  customInstructions?: string | null;
+  treeHash?: string;
+}
+
+/**
+ * Verdadero solo si el proyecto, el proveedor, el modelo, las instrucciones
+ * incluidas y (si se aporta) el hash del árbol siguen siendo los aprobados.
+ */
+export function isAuditApprovalCurrent(
+  preview: AuditPreview,
+  current: AuditApprovalCurrent
+): boolean {
+  if (preview.projectPath !== current.projectPath) return false;
+  if (preview.provider !== current.provider) return false;
+  if (preview.model !== current.model) return false;
+  if (preview.customInstructions !== effectiveCustomInstructions(current.customInstructions)) {
+    return false;
+  }
+  if (current.treeHash !== undefined && preview.treeHash !== current.treeHash) return false;
+  return true;
+}
+
 /**
  * Construye vista previa de auditoría con todos los campos del nuevo AuditPreview
  */
@@ -527,13 +619,52 @@ export function buildAuditPreview(
     payloadReadme?: string;
     payloadIndex?: string;
     payloadExcerpts?: string;
+    provider?: AuditPreview['provider'];
+    model?: string;
+    customInstructions?: string;
+    systemPrompt?: string;
+    userPrompt?: string;
   }
 ): AuditPreview {
   const estimatedTokens = Math.ceil(estimatedChars / 4); // aproximación grosera
 
+  const provider = extra?.provider ?? 'mistral';
+  const model = extra?.model ?? '';
+  const customInstructions = effectiveCustomInstructions(extra?.customInstructions);
+  const systemPrompt = extra?.systemPrompt ?? '';
+  const userPrompt = extra?.userPrompt ?? '';
+  const payloadTree = extra?.payloadTree ?? '';
+  const payloadReadme = extra?.payloadReadme ?? '';
+  const payloadIndex = extra?.payloadIndex ?? '';
+  const payloadExcerpts = extra?.payloadExcerpts ?? '';
+
+  const fingerprint = computeAuditFingerprint({
+    projectPath: scan.projectPath,
+    treeHash: scan.treeHash,
+    provider,
+    model,
+    customInstructions,
+    systemPrompt,
+    userPrompt,
+    excerptFiles: excerptPaths,
+    referenceFiles: referencePaths,
+    coreModules,
+    payloadTree,
+    payloadReadme,
+    payloadIndex,
+    payloadExcerpts,
+  });
+
   return {
+    projectPath: scan.projectPath,
     projectName: scan.projectName,
     treeHash: scan.treeHash,
+    provider,
+    model,
+    customInstructions,
+    systemPrompt,
+    userPrompt,
+    fingerprint,
     excerptFiles: excerptPaths,
     referenceFiles: referencePaths,
     excludedSensitiveCount: scan.excludedSensitiveCount,
@@ -541,9 +672,9 @@ export function buildAuditPreview(
     estimatedChars,
     estimatedTokens,
     coreModules,
-    payloadTree: extra?.payloadTree ?? '',
-    payloadReadme: extra?.payloadReadme ?? '',
-    payloadIndex: extra?.payloadIndex ?? '',
-    payloadExcerpts: extra?.payloadExcerpts ?? '',
+    payloadTree,
+    payloadReadme,
+    payloadIndex,
+    payloadExcerpts,
   };
 }

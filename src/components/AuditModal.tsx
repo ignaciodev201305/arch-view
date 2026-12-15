@@ -1,6 +1,17 @@
 import { useEffect, useState } from "react";
-import { FileCode2, FileText, KeyRound, ShieldAlert, X, Zap } from "lucide-react";
+import {
+  Bot,
+  Cpu,
+  FileCode2,
+  FileText,
+  KeyRound,
+  ScrollText,
+  ShieldAlert,
+  X,
+  Zap,
+} from "lucide-react";
 import type { AuditPreview } from "../types";
+import { providerDisplayName } from "../core/mistral-client";
 
 interface AuditModalProps {
   open: boolean;
@@ -10,7 +21,7 @@ interface AuditModalProps {
   onClose: () => void;
 }
 
-type AuditTab = "resumen" | "excerpts" | "indice" | "arbol" | "readme";
+type AuditTab = "resumen" | "excerpts" | "indice" | "arbol" | "readme" | "prompt";
 
 const TABS: { id: AuditTab; label: string }[] = [
   { id: "resumen", label: "Resumen" },
@@ -18,6 +29,7 @@ const TABS: { id: AuditTab; label: string }[] = [
   { id: "indice", label: "Índice" },
   { id: "arbol", label: "Árbol" },
   { id: "readme", label: "README" },
+  { id: "prompt", label: "Prompt exacto" },
 ];
 
 function FileList({ title, files, icon }: { title: string; files: string[]; icon: React.ReactNode }) {
@@ -80,7 +92,8 @@ export default function AuditModal({ open, preview, busy, onConfirm, onClose }: 
           <div>
             <h2 className="text-sm font-semibold text-zinc-100">Auditoría de envío</h2>
             <p className="mt-0.5 text-xs text-zinc-500">
-              Esto es exactamente lo que se enviará a Mistral para «{preview.projectName}».
+              Esto es exactamente lo que se enviará a {providerDisplayName(preview.provider)}
+              {preview.model ? ` (${preview.model})` : ""} para «{preview.projectName}».
             </p>
           </div>
           <button
@@ -112,6 +125,40 @@ export default function AuditModal({ open, preview, busy, onConfirm, onClose }: 
         <div className="flex-1 overflow-y-auto px-5 py-4">
           {tab === "resumen" && (
             <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-2">
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2.5">
+                  <div className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                    <Bot className="h-3 w-3 text-indigo-400" /> Proveedor
+                  </div>
+                  <p className="mt-1 text-sm font-semibold text-zinc-100">
+                    {providerDisplayName(preview.provider)}
+                  </p>
+                  <p className="font-mono text-[11px] text-zinc-500">{preview.provider}</p>
+                </div>
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2.5">
+                  <div className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                    <Cpu className="h-3 w-3 text-indigo-400" /> Modelo
+                  </div>
+                  <p className="mt-1 break-all font-mono text-sm font-semibold text-zinc-100">
+                    {preview.model || "—"}
+                  </p>
+                </div>
+              </div>
+
+              <div>
+                <h3 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                  <ScrollText className="h-3.5 w-3.5" />
+                  Instrucciones personalizadas incluidas
+                </h3>
+                {preview.customInstructions ? (
+                  <pre className="whitespace-pre-wrap break-words rounded-md border border-zinc-800/80 bg-zinc-900/40 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-300">
+                    {preview.customInstructions}
+                  </pre>
+                ) : (
+                  <p className="text-xs text-zinc-600">Sin instrucciones personalizadas.</p>
+                )}
+              </div>
+
               <FileList
                 title="Excerpts enviados completos"
                 files={preview.excerptFiles}
@@ -182,6 +229,22 @@ export default function AuditModal({ open, preview, busy, onConfirm, onClose }: 
           {tab === "indice" && <PayloadBlock text={preview.payloadIndex} />}
           {tab === "arbol" && <PayloadBlock text={preview.payloadTree} />}
           {tab === "readme" && <PayloadBlock text={preview.payloadReadme} />}
+          {tab === "prompt" && (
+            <div className="space-y-3">
+              <div>
+                <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Prompt de sistema
+                </h3>
+                <PayloadBlock text={preview.systemPrompt} />
+              </div>
+              <div>
+                <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Prompt de usuario
+                </h3>
+                <PayloadBlock text={preview.userPrompt} />
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-5 py-3.5">

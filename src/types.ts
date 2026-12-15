@@ -134,8 +134,19 @@ export interface SequenceFlowRecord {
 }
 
 export interface AuditPreview {
+  projectPath: string;
   projectName: string;
   treeHash: string;
+  provider: AiProvider;
+  model: string;
+  /** Instrucciones personalizadas efectivamente incluidas en el prompt (recortadas). */
+  customInstructions: string;
+  /** Prompt de sistema exacto que se enviará. */
+  systemPrompt: string;
+  /** Prompt de usuario exacto que se enviará (construido desde los payloads). */
+  userPrompt: string;
+  /** Huella determinista del snapshot aprobado (proyecto, proveedor, modelo y contenido). */
+  fingerprint: string;
   excerptFiles: string[];
   referenceFiles: string[];
   excludedSensitiveCount: number;

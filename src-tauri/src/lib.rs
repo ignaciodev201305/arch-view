@@ -38,18 +38,49 @@ fn config_set(state: State<'_, DbState>, config: AppConfig) -> Result<AppConfig,
     cache::set_config(&conn, &state.secret_path, &config)
 }
 
+/// Resuelve el proveedor efectivo: el solicitado manda; sin solicitud (o con
+/// una vacía) se usa el configurado, normalizado a uno de los dos soportados.
+/// Un proveedor explícito desconocido es error, nunca un desvío silencioso.
+fn resolve_provider(requested: Option<&str>, configured: &str) -> Result<String, String> {
+    match requested.map(str::trim) {
+        Some("mistral") => Ok("mistral".to_string()),
+        Some("openrouter") => Ok("openrouter".to_string()),
+        Some("") | None => Ok(normalize_configured_provider(configured)),
+        Some(other) => Err(format!("Proveedor no soportado: {other}")),
+    }
+}
+
+fn normalize_configured_provider(configured: &str) -> String {
+    if configured == "openrouter" {
+        "openrouter".to_string()
+    } else {
+        "mistral".to_string()
+    }
+}
+
+fn provider_endpoint(provider: &str) -> &'static str {
+    if provider == "openrouter" {
+        "https://openrouter.ai/api/v1/chat/completions"
+    } else {
+        "https://api.mistral.ai/v1/chat/completions"
+    }
+}
+
 #[tauri::command]
 async fn mistral_chat(
     body: serde_json::Value,
     provider: Option<String>,
     state: State<'_, DbState>,
 ) -> Result<serde_json::Value, String> {
-    let provider = match provider.as_deref() {
-        Some("mistral") => "mistral".to_string(),
-        Some("openrouter") => "openrouter".to_string(),
+    // El proveedor explícito de la solicitud aprobada manda y se usa su clave
+    // (secret_path_for_provider). Solo sin proveedor se lee la configuración,
+    // por compatibilidad con llamantes internos que aún no lo pasan.
+    let provider = match provider.as_deref().map(str::trim) {
+        Some(p) if !p.is_empty() => resolve_provider(Some(p), "mistral")?,
         _ => {
             let conn = state.conn.lock().map_err(|e| format!("db lock: {e}"))?;
-            cache::get_config(&conn, &state.secret_path)?.provider
+            let configured = cache::get_config(&conn, &state.secret_path)?.provider;
+            resolve_provider(None, &configured)?
         }
     };
     let secret_path = cache::secret_path_for_provider(&state.secret_path, &provider);
@@ -60,11 +91,7 @@ async fn mistral_chat(
         return Err("Falta la API key. Configúrala en Ajustes.".to_string());
     }
 
-    let endpoint = if provider == "openrouter" {
-        "https://openrouter.ai/api/v1/chat/completions"
-    } else {
-        "https://api.mistral.ai/v1/chat/completions"
-    };
+    let endpoint = provider_endpoint(&provider);
 
     tauri::async_runtime::spawn_blocking(move || {
         let auth = format!("Bearer {trimmed}");
@@ -467,4 +494,65 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_provider_wins_over_configured() {
+        // Solicitud aprobada para OpenRouter aunque la config diga Mistral, y viceversa.
+        assert_eq!(
+            resolve_provider(Some("openrouter"), "mistral").unwrap(),
+            "openrouter"
+        );
+        assert_eq!(
+            resolve_provider(Some("mistral"), "openrouter").unwrap(),
+            "mistral"
+        );
+        assert_eq!(
+            resolve_provider(Some(" openrouter "), "mistral").unwrap(),
+            "openrouter"
+        );
+    }
+
+    #[test]
+    fn missing_provider_falls_back_to_configured() {
+        // Compatibilidad: llamantes internos sin proveedor usan la configuración.
+        assert_eq!(resolve_provider(None, "openrouter").unwrap(), "openrouter");
+        assert_eq!(resolve_provider(None, "mistral").unwrap(), "mistral");
+        assert_eq!(resolve_provider(Some(""), "openrouter").unwrap(), "openrouter");
+        assert_eq!(resolve_provider(Some("  "), "mistral").unwrap(), "mistral");
+        // Una configuración desconocida ya guardada se normaliza a Mistral.
+        assert_eq!(resolve_provider(None, "otro").unwrap(), "mistral");
+    }
+
+    #[test]
+    fn unknown_explicit_provider_is_rejected() {
+        let err = resolve_provider(Some("deepseek"), "mistral").unwrap_err();
+        assert!(err.contains("deepseek"), "error inesperado: {err}");
+    }
+
+    #[test]
+    fn endpoint_matches_resolved_provider() {
+        assert_eq!(
+            provider_endpoint("openrouter"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            provider_endpoint("mistral"),
+            "https://api.mistral.ai/v1/chat/completions"
+        );
+        // Cada proveedor resuelto usa su propia ruta de clave.
+        let base = std::path::Path::new("/datos/.mistral_key");
+        assert_eq!(
+            cache::secret_path_for_provider(base, "openrouter"),
+            std::path::PathBuf::from("/datos/.openrouter_key")
+        );
+        assert_eq!(
+            cache::secret_path_for_provider(base, "mistral"),
+            std::path::PathBuf::from("/datos/.mistral_key")
+        );
+    }
 }

@@ -1,7 +1,30 @@
-import type { ArchitectureGraph, GenerationStage } from '../types';
+import type { AiProvider, ArchitectureGraph, GenerationStage } from '../types';
 import { ArchitectureGraphSchema } from './graph-schema';
+import { effectiveCustomInstructions } from './source-excerpt';
 
-const MISTRAL_API_URL = 'https://api.mistral.ai/v1/chat/completions';
+export const MISTRAL_API_URL = 'https://api.mistral.ai/v1/chat/completions';
+export const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
+
+/** Normaliza un valor cualquiera al proveedor soportado (mistral por defecto). */
+export function normalizeAiProvider(value: unknown): AiProvider {
+  return value === 'openrouter' ? 'openrouter' : 'mistral';
+}
+
+/** Nombre visible del proveedor para la interfaz y los mensajes. */
+export function providerDisplayName(provider: AiProvider): string {
+  return provider === 'openrouter' ? 'OpenRouter' : 'Mistral';
+}
+
+/** Modelo por defecto de cada proveedor (los mismos que ofrece Ajustes). */
+export function defaultModelForProvider(provider: AiProvider): string {
+  return provider === 'openrouter' ? 'anthropic/claude-sonnet-4' : 'mistral-large-latest';
+}
+
+/** Modelo efectivo: el configurado si no está vacío; si no, el del proveedor. */
+export function resolveModelForProvider(provider: AiProvider, model?: string | null): string {
+  const trimmed = model?.trim() ?? '';
+  return trimmed || defaultModelForProvider(provider);
+}
 
 /**
  * Construye el JSON Schema para response_format
@@ -65,9 +88,9 @@ function buildJsonSchema(): object {
 }
 
 /**
- * Construye el prompt del sistema
+ * Construye el prompt del sistema de la solicitud de arquitectura
  */
-function buildSystemPrompt(): string {
+export function buildArchitectureSystemPrompt(): string {
   return `Eres un arquitecto de software experto. Tu tarea es analizar el código fuente de un proyecto y generar un grafo arquitectónico en JSON estricto.
 
 REGLAS CRÍTICAS:
@@ -106,13 +129,9 @@ export function buildUserPrompt(params: {
 
   prompt += `=== ARCHIVOS FUENTE (EXCERPTS + SOURCE INDEX) ===\n${sourceFilesText}\n\n`;
 
-  const trimmedCustomInstructions = customInstructions?.trim();
-  if (trimmedCustomInstructions) {
-    const truncatedCustomInstructions =
-      trimmedCustomInstructions.length > 1000
-        ? trimmedCustomInstructions.slice(0, 1000)
-        : trimmedCustomInstructions;
-    prompt += `=== INSTRUCCIONES PERSONALIZADAS DEL USUARIO ===\n${truncatedCustomInstructions}\n\n`;
+  const includedCustomInstructions = effectiveCustomInstructions(customInstructions);
+  if (includedCustomInstructions) {
+    prompt += `=== INSTRUCCIONES PERSONALIZADAS DEL USUARIO ===\n${includedCustomInstructions}\n\n`;
     prompt += `Nota: respeta siempre las reglas del schema y usa solo rutas reales del árbol proporcionado.\n\n`;
   }
 
@@ -143,7 +162,10 @@ function stripJsonFences(text: string): string {
 }
 
 /**
- * Llama a la API de Mistral (usa json_schema y cae a json_object si el modelo rechaza strict schema)
+ * Llama a la API del proveedor (usa json_schema y cae a json_object si el
+ * modelo rechaza strict schema). Con el proxy de Tauri el proveedor se pasa
+ * siempre explícito a Rust; sin proveedor (`undefined`) Rust aplica el de la
+ * configuración guardada, solo por compatibilidad con llamantes internos.
  */
 export async function callMistralApi(
   apiKey: string,
@@ -151,7 +173,8 @@ export async function callMistralApi(
   systemPrompt: string,
   userPrompt: string,
   jsonSchema: object,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  provider?: AiProvider
 ): Promise<string> {
   const buildBody = (responseFormat: object) => ({
     model,
@@ -180,7 +203,10 @@ export async function callMistralApi(
           return;
         }
         signal?.addEventListener('abort', onAbort, { once: true });
-        invoke<{ status: number; body: string }>('mistral_chat', { body: payload })
+        invoke<{ status: number; body: string }>('mistral_chat', {
+          body: payload,
+          provider: provider ?? null,
+        })
           .then((v) => {
             signal?.removeEventListener('abort', onAbort);
             resolve(v);
@@ -195,15 +221,18 @@ export async function callMistralApi(
         ? { ok: true, status: res.status, data: JSON.parse(res.body) }
         : { ok: false, status: res.status, errorText: res.body };
     }
-    const response = await fetch(MISTRAL_API_URL, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey.trim()}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    const response = await fetch(
+      provider === 'openrouter' ? OPENROUTER_API_URL : MISTRAL_API_URL,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey.trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal,
+      }
+    );
     if (response.ok) {
       return { ok: true, status: response.status, data: await response.json() };
     }
@@ -221,7 +250,9 @@ export async function callMistralApi(
   }
 
   if (!res.ok) {
-    throw new Error(`Mistral API error (${res.status}): ${res.errorText ?? ''}`);
+    throw new Error(
+      `${providerDisplayName(normalizeAiProvider(provider))} API error (${res.status}): ${res.errorText ?? ''}`
+    );
   }
 
   const content = res.data?.choices?.[0]?.message?.content;
@@ -248,14 +279,34 @@ export async function generateArchitectureGraph(params: {
   readme: string | null;
   sourceFilesText: string;
   customInstructions?: string;
+  /** Proveedor explícito para el proxy de Tauri (sin él, Rust usa el configurado). */
+  provider?: AiProvider;
+  /** Prompt de sistema exacto ya aprobado; si falta, se construye el habitual. */
+  systemPrompt?: string;
+  /** Prompt de usuario exacto ya aprobado; si falta, se construye desde los campos. */
+  userPrompt?: string;
   knownPaths: Set<string>;
   onStage?: (stage: GenerationStage, detail?: string) => void;
   signal?: AbortSignal;
 }): Promise<ArchitectureGraph> {
-  const { apiKey, model, projectName, treeText, readme, sourceFilesText, customInstructions, knownPaths, onStage, signal } = params;
+  const {
+    apiKey,
+    model,
+    projectName,
+    treeText,
+    readme,
+    sourceFilesText,
+    customInstructions,
+    provider,
+    knownPaths,
+    onStage,
+    signal,
+  } = params;
 
-  const systemPrompt = buildSystemPrompt();
-  const userPrompt = buildUserPrompt({ projectName, treeText, readme, sourceFilesText, customInstructions });
+  const systemPrompt = params.systemPrompt ?? buildArchitectureSystemPrompt();
+  const userPrompt =
+    params.userPrompt ??
+    buildUserPrompt({ projectName, treeText, readme, sourceFilesText, customInstructions });
   const jsonSchema = buildJsonSchema();
 
   let lastGraph: unknown = null;
@@ -265,7 +316,7 @@ export async function generateArchitectureGraph(params: {
     onStage?.('generating', `Attempt ${attempt}/3`);
 
     try {
-      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal);
+      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal, provider);
 
       onStage?.('validating');
 
@@ -294,7 +345,7 @@ export async function generateArchitectureGraph(params: {
       const repairPrompt = `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastGraph, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map(e => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido.`;
 
       // Reintentar con feedback
-      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal);
+      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal, provider);
 
       try {
         parsed = JSON.parse(repairResponse);
@@ -436,11 +487,24 @@ export async function generateSubsystemWiki(params: {
   treeText: string;
   sourceFilesText: string;
   knownPaths: Set<string>;
+  /** Proveedor explícito para el proxy de Tauri (sin él, Rust usa el configurado). */
+  provider?: AiProvider;
   onStage?: (stage: GenerationStage, detail?: string) => void;
   signal?: AbortSignal;
 }): Promise<{ markdown: string; graph: ArchitectureGraph }> {
-  const { apiKey, model, projectName, groupLabel, focusPaths, treeText, sourceFilesText, knownPaths, onStage, signal } =
-    params;
+  const {
+    apiKey,
+    model,
+    projectName,
+    groupLabel,
+    focusPaths,
+    treeText,
+    sourceFilesText,
+    knownPaths,
+    provider,
+    onStage,
+    signal,
+  } = params;
 
   const systemPrompt = buildSubsystemWikiSystemPrompt();
   const userPrompt = buildSubsystemWikiUserPrompt({
@@ -459,7 +523,7 @@ export async function generateSubsystemWiki(params: {
     onStage?.('generating', `Attempt ${attempt}/3`);
 
     try {
-      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal);
+      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal, provider);
 
       onStage?.('validating');
 
@@ -484,7 +548,7 @@ export async function generateSubsystemWiki(params: {
 
       const repairPrompt = `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastResponse, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido { markdown, graph }.`;
 
-      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal);
+      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal, provider);
 
       try {
         parsed = JSON.parse(repairResponse);

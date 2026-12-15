@@ -423,7 +423,7 @@ export default function DiagramCanvas({
                 Proyecto listo para diagramar
               </p>
               <p className="text-xs leading-relaxed text-zinc-400">
-                Puedes revisar primero qué archivos se enviarán a Mistral o generar el diagrama directamente.
+                Puedes revisar primero qué archivos se enviarán al proveedor configurado o generar el diagrama directamente.
               </p>
               <div className="mt-1 flex items-center gap-2">
                 <button

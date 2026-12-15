@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type {
+  AiProvider,
   ArchitectureGraph,
   FileEntry,
   GenerationStage,
@@ -376,6 +377,8 @@ export async function generateSequenceDiagram(params: {
   treeText: string;
   sourceFilesText: string;
   knownPaths: Set<string>;
+  /** Proveedor explícito para el proxy de Tauri (sin él, Rust usa el configurado). */
+  provider?: AiProvider;
   onStage?: (stage: GenerationStage, detail?: string) => void;
   signal?: AbortSignal;
 }): Promise<SequenceDiagram> {
@@ -388,6 +391,7 @@ export async function generateSequenceDiagram(params: {
     treeText,
     sourceFilesText,
     knownPaths,
+    provider,
     onStage,
     signal,
   } = params;
@@ -409,7 +413,7 @@ export async function generateSequenceDiagram(params: {
     onStage?.('generating', `Attempt ${attempt}/3`);
 
     try {
-      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal);
+      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal, provider);
 
       onStage?.('validating');
 
@@ -433,7 +437,7 @@ export async function generateSequenceDiagram(params: {
 
       const repairPrompt = `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastSequence, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido.`;
 
-      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal);
+      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal, provider);
 
       let repaired: unknown;
       try {

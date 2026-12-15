@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AiProvider,
   AppConfig,
   ArchitectureGraph,
   AuditPreview,
@@ -14,16 +15,23 @@ import type {
 } from "../types";
 import { SelectionTracker, type SelectionToken } from "./selection-guard";
 import {
+  buildArchitectureSystemPrompt,
   buildAuditPreview,
   buildExcerpts,
   buildSourceIndex,
+  buildUserPrompt,
   compileGraphToMermaid,
   compileSequenceToMermaid,
+  effectiveCustomInstructions,
   generateArchitectureGraph,
   generateSequenceDiagram,
   generateSubsystemWiki,
+  isAuditApprovalCurrent,
+  normalizeAiProvider,
   normalizeFlowKey,
+  providerDisplayName,
   redactSecrets,
+  resolveModelForProvider,
   selectCandidatePathsForIndex,
   selectFilesForContext,
   selectFilesForFlow,
@@ -57,6 +65,13 @@ interface PreparedContext {
   totalChars: number;
   readme: string | null;
   preview: AuditPreview;
+  /** Snapshot único aprobado: la vista previa y el envío inicial salen de aquí. */
+  projectPath: string;
+  provider: AiProvider;
+  model: string;
+  customInstructions: string;
+  systemPrompt: string;
+  userPrompt: string;
 }
 
 export interface UseDiagramResult {
@@ -209,9 +224,25 @@ export function useDiagram(): UseDiagramResult {
   const saveConfig = useCallback(
     async (next: AppConfig) => {
       const prevRootDir = configRef.current?.rootDir;
+      const prevProvider = configRef.current?.provider;
+      const prevModel = configRef.current?.model;
       const saved = await invoke<AppConfig>("config_set", { config: next });
       configRef.current = saved;
       setConfig(saved);
+      if (
+        saved.rootDir === prevRootDir &&
+        prevProvider !== undefined &&
+        (normalizeAiProvider(saved.provider) !== normalizeAiProvider(prevProvider) ||
+          saved.model !== prevModel)
+      ) {
+        // El destino aprobado ya no vale: se exige una auditoría actualizada.
+        preparedRef.current = null;
+        setAuditPreview(null);
+        setAuditOpen(false);
+        setError(
+          "El proveedor o el modelo cambió desde la última revisión. Revisa la vista previa actualizada antes de generar."
+        );
+      }
       if (saved.rootDir !== prevRootDir) {
         selectionRef.current.clear();
         abortRef.current?.abort();
@@ -302,7 +333,11 @@ export function useDiagram(): UseDiagramResult {
     const token = selectionRef.current.token();
     if (!isCurrent(token)) throw staleSelectionError();
     const cfg = configRef.current;
-    if (!cfg?.hasApiKey) throw new Error("Falta la API key de Mistral (ajustes).");
+    const provider = normalizeAiProvider(cfg?.provider);
+    if (!cfg?.hasApiKey) {
+      throw new Error(`Falta la API key de ${providerDisplayName(provider)} (ajustes).`);
+    }
+    const model = resolveModelForProvider(provider, cfg.model);
 
     let scanResult = scanRef.current;
     if (!scanResult || scanResult.projectPath !== project.path) {
@@ -356,6 +391,19 @@ export function useDiagram(): UseDiagramResult {
       : { text: "", redactedCount: 0 };
     const redactedSecretCount = excerpts.redactedSecretCount + redactedReadme.redactedCount;
 
+    // Snapshot único: los prompts aprobados se construyen una sola vez desde
+    // las piezas preparadas y alimentan tanto la vista previa como el envío.
+    const systemPrompt = buildArchitectureSystemPrompt();
+    const customInstructions = effectiveCustomInstructions(instructionsRef.current);
+    const readmeText = scanResult.readme ? redactedReadme.text : null;
+    const userPrompt = buildUserPrompt({
+      projectName: scanResult.projectName,
+      treeText: selection.treeText,
+      readme: readmeText,
+      sourceFilesText: excerpts.sourceFilesText,
+      customInstructions,
+    });
+
     const preview = buildAuditPreview(
       scanResult,
       selection.excerptPaths,
@@ -368,6 +416,11 @@ export function useDiagram(): UseDiagramResult {
         payloadReadme: redactedReadme.text,
         payloadIndex: finalIndex.indexText,
         payloadExcerpts: excerpts.sourceFilesText,
+        provider,
+        model,
+        customInstructions,
+        systemPrompt,
+        userPrompt,
       },
     );
 
@@ -381,8 +434,14 @@ export function useDiagram(): UseDiagramResult {
       coreModules: finalIndex.coreModules,
       sourceFilesText: excerpts.sourceFilesText,
       totalChars: excerpts.totalChars,
-      readme: scanResult.readme ? redactedReadme.text : null,
+      readme: readmeText,
       preview,
+      projectPath: project.path,
+      provider,
+      model,
+      customInstructions,
+      systemPrompt,
+      userPrompt,
     };
     if (!isCurrent(token)) throw staleSelectionError();
     preparedRef.current = prepared;
@@ -394,14 +453,15 @@ export function useDiagram(): UseDiagramResult {
     const cfg = configRef.current;
     const project = selectedProject;
     if (!cfg || !project) return;
+    const provider = normalizeAiProvider(cfg.provider);
     if (!cfg.hasApiKey) {
-      setError("Falta la API key de Mistral. Configúrala en ajustes.");
+      setError(`Falta la API key de ${providerDisplayName(provider)}. Configúrala en ajustes.`);
       setStatus("error");
       return;
     }
-
-    const activeInstructions =
-      overrideInstructions !== undefined ? overrideInstructions : instructionsRef.current;
+    if (overrideInstructions !== undefined) {
+      instructionsRef.current = overrideInstructions;
+    }
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -412,23 +472,50 @@ export function useDiagram(): UseDiagramResult {
 
     try {
       let prepared = preparedRef.current;
-      if (!prepared || prepared.scan.projectPath !== project.path) {
+      if (prepared && prepared.projectPath === project.path) {
+        // Hay una aprobación previa: solo se envía si el snapshot sigue
+        // vigente (proyecto, proveedor, modelo, instrucciones y árbol).
+        const approvalCurrent = isAuditApprovalCurrent(prepared.preview, {
+          projectPath: project.path,
+          provider,
+          model: resolveModelForProvider(provider, cfg.model),
+          customInstructions: instructionsRef.current,
+          treeHash: scanRef.current?.treeHash,
+        });
+        if (!approvalCurrent) {
+          preparedRef.current = null;
+          setAuditPreview(null);
+          prepared = await prepare();
+          if (controller.signal.aborted || !isCurrent(token)) return;
+          setError(
+            "La configuración o el contenido cambió desde la última revisión. Confirma la vista previa actualizada para enviar."
+          );
+          setStatus(cached ? "ready" : "idle");
+          setStageDetail("");
+          setAuditOpen(true);
+          return;
+        }
+      } else {
         prepared = await prepare();
       }
       if (controller.signal.aborted || !isCurrent(token)) return;
 
       setStatus("generating");
-      setStageDetail("Generando arquitectura con Mistral…");
-      // La API key nunca sale de Rust; mistral_chat actúa como proxy.
+      setStageDetail(`Generando arquitectura con ${providerDisplayName(prepared.provider)}…`);
+      // La API key nunca sale de Rust; mistral_chat actúa como proxy y recibe
+      // el proveedor aprobado. El envío inicial usa los prompts del snapshot.
       const graphResult = await generateArchitectureGraph({
         apiKey: "__TAURI_PROXY__",
-        model: cfg.model || "mistral-large-latest",
+        provider: prepared.provider,
+        model: prepared.model,
+        systemPrompt: prepared.systemPrompt,
+        userPrompt: prepared.userPrompt,
         projectName: prepared.scan.projectName,
         treeText: prepared.treeText,
         readme: prepared.readme,
         sourceFilesText: prepared.sourceFilesText,
         knownPaths: new Set(prepared.scan.files.map((f) => f.path)),
-        customInstructions: activeInstructions,
+        customInstructions: prepared.customInstructions,
         signal: controller.signal,
         onStage: (stage, detail) => {
           if (!isCurrent(token)) return;
@@ -445,7 +532,7 @@ export function useDiagram(): UseDiagramResult {
       const item: CachedDiagram = {
         projectPath: project.path,
         treeHash: prepared.scan.treeHash,
-        model: cfg.model || "mistral-large-latest",
+        model: prepared.model,
         explanation: graphResult.explanation,
         graphJson: JSON.stringify(graphResult),
         mermaidCode: mermaid,
@@ -571,11 +658,15 @@ export function useDiagram(): UseDiagramResult {
         }
       }
 
+      const wikiProvider = normalizeAiProvider(cfg?.provider);
       if (!cfg?.hasApiKey) {
-        setError("Falta la API key de Mistral. Configúrala en ajustes.");
+        setError(
+          `Falta la API key de ${providerDisplayName(wikiProvider)}. Configúrala en ajustes.`
+        );
         setStatus("error");
         return;
       }
+      const wikiModel = resolveModelForProvider(wikiProvider, cfg.model);
 
       abortRef.current?.abort();
       const controller = new AbortController();
@@ -618,7 +709,8 @@ export function useDiagram(): UseDiagramResult {
 
         const result = await generateSubsystemWiki({
           apiKey: "__TAURI_PROXY__",
-          model: cfg.model || "mistral-large-latest",
+          provider: wikiProvider,
+          model: wikiModel,
           projectName: scanResult.projectName,
           groupLabel,
           focusPaths: filesToRead,
@@ -639,7 +731,7 @@ export function useDiagram(): UseDiagramResult {
           projectPath: project.path,
           groupId,
           treeHash: scanResult.treeHash,
-          model: cfg.model || "mistral-large-latest",
+          model: wikiModel,
           markdown: result.markdown,
           graphJson: JSON.stringify(result.graph),
           mermaidCode: subMermaid,
@@ -753,11 +845,15 @@ export function useDiagram(): UseDiagramResult {
         }
       }
 
+      const flowProvider = normalizeAiProvider(cfg?.provider);
       if (!cfg?.hasApiKey) {
-        setError("Falta la API key de Mistral. Configúrala en ajustes.");
+        setError(
+          `Falta la API key de ${providerDisplayName(flowProvider)}. Configúrala en ajustes.`
+        );
         setStatus("error");
         return;
       }
+      const flowModel = resolveModelForProvider(flowProvider, cfg.model);
 
       abortRef.current?.abort();
       const controller = new AbortController();
@@ -788,10 +884,13 @@ export function useDiagram(): UseDiagramResult {
           : "";
 
         setStatus("generating");
-        setStageDetail("Trazando diagrama de secuencia con Mistral…");
+        setStageDetail(
+          `Trazando diagrama de secuencia con ${providerDisplayName(flowProvider)}…`
+        );
         const sequence = await generateSequenceDiagram({
           apiKey: "__TAURI_PROXY__",
-          model: cfg.model || "mistral-large-latest",
+          provider: flowProvider,
+          model: flowModel,
           projectName: scanResult.projectName,
           query: trimmedQuery,
           graphSummary,
@@ -813,7 +912,7 @@ export function useDiagram(): UseDiagramResult {
           flowKey,
           query: trimmedQuery,
           treeHash: scanResult.treeHash,
-          model: cfg.model || "mistral-large-latest",
+          model: flowModel,
           sequenceJson: JSON.stringify(sequence),
           mermaidCode: seqMermaid,
           updatedAt: Date.now(),

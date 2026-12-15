@@ -115,8 +115,9 @@ export default function App() {
               <div className="flex items-center justify-center gap-2 border-b border-amber-900/40 bg-amber-950/30 px-4 py-2">
                 <KeyRound className="h-3.5 w-3.5 text-amber-400" />
                 <p className="text-xs text-amber-300">
-                  Falta la API key de Mistral — los diagramas cacheados siguen
-                  disponibles.
+                  Falta la API key de{" "}
+                  {d.config?.provider === "openrouter" ? "OpenRouter" : "Mistral"} — los
+                  diagramas cacheados siguen disponibles.
                 </p>
                 <button
                   type="button"

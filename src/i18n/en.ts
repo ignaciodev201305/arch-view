@@ -213,6 +213,27 @@ export const en: Dictionary = {
   'sequence.openInEditor': 'Open in editor',
   'sequence.participantsCount': 'Participants ({count})',
   'sequence.stepsCount': 'Steps ({count})',
+  // health (structural diagnosis)
+  'health.toggle': 'Health',
+  'health.title': 'Structural health',
+  'health.cycle': 'Cycle',
+  'health.godModule': 'God module',
+  'health.orphan': 'Orphan',
+  'health.cycle_one': '1 cycle',
+  'health.cycle_other': '{count} cycles',
+  'health.godModule_one': '1 god module',
+  'health.godModule_other': '{count} god modules',
+  'health.orphan_one': '1 orphan',
+  'health.orphan_other': '{count} orphans',
+  'health.findings_one': '1 finding',
+  'health.findings_other': '{count} findings',
+  'health.godDetail': 'in {fanIn} · out {fanOut} · degree {degree}',
+  'health.focusFinding': 'Focus {label}',
+  'health.noFindings': 'No structural issues found.',
+  'health.infoToggle': 'What each indicator means',
+  'health.infoCycle': 'Circular dependency (A → B → A). Makes testing and refactoring harder.',
+  'health.infoGodModule': 'High coupling (≥ 6 connections). Concentrates too many responsibilities.',
+  'health.infoOrphan': 'Isolated node with no incoming or outgoing connections in the graph.',
 };
 
 export default en;

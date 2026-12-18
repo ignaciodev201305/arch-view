@@ -213,6 +213,27 @@ export const es: Dictionary = {
   'sequence.openInEditor': 'Abrir en editor',
   'sequence.participantsCount': 'Participantes ({count})',
   'sequence.stepsCount': 'Pasos ({count})',
+  // health (diagnóstico estructural)
+  'health.toggle': 'Salud',
+  'health.title': 'Salud estructural',
+  'health.cycle': 'Ciclo',
+  'health.godModule': 'Módulo god',
+  'health.orphan': 'Huérfano',
+  'health.cycle_one': '1 ciclo',
+  'health.cycle_other': '{count} ciclos',
+  'health.godModule_one': '1 módulo god',
+  'health.godModule_other': '{count} módulos god',
+  'health.orphan_one': '1 huérfano',
+  'health.orphan_other': '{count} huérfanos',
+  'health.findings_one': '1 hallazgo',
+  'health.findings_other': '{count} hallazgos',
+  'health.godDetail': 'entradas {fanIn} · salidas {fanOut} · grado {degree}',
+  'health.focusFinding': 'Enfocar {label}',
+  'health.noFindings': 'Sin problemas estructurales.',
+  'health.infoToggle': 'Qué significa cada indicador',
+  'health.infoCycle': 'Dependencia circular (A → B → A). Dificulta pruebas y refactors.',
+  'health.infoGodModule': 'Alto acoplamiento (≥ 6 conexiones). Concentra demasiadas responsabilidades.',
+  'health.infoOrphan': 'Nodo aislado sin conexiones entrantes ni salientes en el grafo.',
 };
 
 export default es;

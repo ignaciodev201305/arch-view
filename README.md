@@ -14,10 +14,11 @@
 - **Interactive side panel**: project summary, per-project custom instructions, a discreet button to copy structured context to the clipboard, code preview with Shiki, and direct file opening in your editor (`code`, `cursor`, etc.).
 - **Drill-down / per-subsystem Mini-Wiki**: sub-diagram plus Markdown documentation cached in SQLite.
 - **Sequence Diagram mode ("Trace flow")**: step through the flow of a specific process.
+- **Structural health mode**: deterministic diagnosis over the cached graph (no LLM) — circular dependencies via Tarjan strongly connected components, god modules by high coupling degree, and orphan nodes — shown directly on the React Flow canvas with badges and a clickable findings card that focuses each node or cycle group; localized EN/ES.
 - **Local agent chat (`src/harness/`)**: **Ask** tab in the right panel with read-only local tools (`search_code`, `read_file`, `get_references`), quick provider/model picker (**Mistral AI** / **OpenRouter**) inside the chat itself, a 3-turn window with compact memory persisted in SQLite, clickable citations to the editor, and a **Trace** drawer with local metrics (tools, latency, files read, redacted secrets, and tokens).
 - **Pre-send privacy audit**: `AuditModal` with tabs showing the exact payload and automatic secret redaction (`redactSecrets`). SQLite cache with automatic invalidation via `tree_hash`.
 - **Quick search `Ctrl+K`** with automatic zoom to the node, PNG export, and `.mmd` code copy.
-- **Coding-agent integration (`arch-view-cli`, MCP, and Skill)**: read-only Rust binary on top of the SQLite cache (`~/.local/share/diagram-projects/cache.db`) exposing CLI subcommands (`projects`, `map`, `component`, `wiki`, `flows`), a JSON-RPC 2.0 MCP server over `stdio` (`arch-view-cli mcp`), and the ready-to-use skill at [`skills/arch-view/SKILL.md`](skills/arch-view/SKILL.md).
+- **Coding-agent integration (`arch-view-cli`, MCP, and Skill)**: read-only Rust binary on top of the SQLite cache (`~/.local/share/diagram-projects/cache.db`) exposing CLI subcommands (`projects`, `map`, `component`, `wiki`, `flows`, `health`), a JSON-RPC 2.0 MCP server over `stdio` (`arch-view-cli mcp`) with six tools — including `arch_health` for the same deterministic structural health report (`--god-threshold`, default 10) — and the ready-to-use skill at [`skills/arch-view/SKILL.md`](skills/arch-view/SKILL.md).
 
 ## Requirements
 
@@ -41,8 +42,8 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libappindicator3-dev librsvg
 npm install
 npm run tauri dev    # development
 npm run tauri build  # build binary/installer
-npm test             # 174 Vitest tests
-cd src-tauri && cargo test  # 78 Rust tests
+npm test             # 208 Vitest tests
+cd src-tauri && cargo test  # 85 Rust tests
 ```
 
 ## CLI, MCP, and Skill for agents
@@ -62,7 +63,8 @@ arch-view-cli map . [--format markdown|mermaid|json]
 arch-view-cli component <path_or_name> .
 arch-view-cli wiki [group_id] .
 arch-view-cli flows [flow_key] . [--format markdown|mermaid]
-arch-view-cli mcp    # JSON-RPC 2.0 MCP server over stdio
+arch-view-cli health [path] [--format markdown|json] [--god-threshold N]
+arch-view-cli mcp    # JSON-RPC 2.0 MCP server over stdio (6 tools, incl. arch_health)
 ```
 
 To have your coding agents use the CLI automatically, link the included skill:
@@ -82,7 +84,8 @@ src/
 │                            #   SubsystemWikiPanel, SequenceFlowPanel
 ├── core/                    # Logic: source-index, graph-schema (Zod),
 │                            #   mermaid-compiler, mistral-client,
-│                            #   sequence-diagram, scoring, agent-context, etc.
+│                            #   sequence-diagram, scoring, agent-context,
+│                            #   arch-health, etc.
 ├── harness/                 # Local mini-agent: runner, tools, types, and compact memory
 ├── hooks/                   # use-diagram, use-project-chat, use-viewport
 └── types.ts

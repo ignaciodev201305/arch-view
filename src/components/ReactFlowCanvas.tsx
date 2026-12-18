@@ -28,7 +28,10 @@ import {
   type ArchComponentNodeData,
   type ArchFlowLayoutResult,
   type ArchGroupNodeData,
+  type ArchHealthReport,
+  type ArchNodeHealthKind,
 } from "../core";
+import { useI18n, type MessageKey } from "../i18n";
 import type { ArchitectureGraph, NodeShape } from "../types";
 
 type FlowNode = ArchFlowLayoutResult["nodes"][number];
@@ -91,17 +94,48 @@ function ArchGroupNode({ data }: NodeProps<GroupNode>) {
   );
 }
 
+const HEALTH_NODE_STYLE: Record<
+  ArchNodeHealthKind,
+  { border: string; badgeBg: string; badgeText: string; badgeKey: MessageKey }
+> = {
+  cycle: {
+    border: "#ef4444",
+    badgeBg: "rgba(239, 68, 68, 0.18)",
+    badgeText: "#fca5a5",
+    badgeKey: "health.cycle",
+  },
+  "god-module": {
+    border: "#f59e0b",
+    badgeBg: "rgba(245, 158, 11, 0.18)",
+    badgeText: "#fcd34d",
+    badgeKey: "health.godModule",
+  },
+  orphan: {
+    border: "#64748b",
+    badgeBg: "rgba(100, 116, 139, 0.22)",
+    badgeText: "#cbd5e1",
+    badgeKey: "health.orphan",
+  },
+};
+
 function ArchComponentNode({ data, selected }: NodeProps<ComponentNode>) {
+  const { t } = useI18n();
   const color = data.colorIndex >= 0 ? accentFor(data.colorIndex) : "#a1a1aa";
   const Icon = SHAPE_ICONS[data.node.shape] ?? Box;
+  const health = data.healthKind ? HEALTH_NODE_STYLE[data.healthKind] : null;
   return (
     <div
       className="h-full w-full rounded-lg border bg-zinc-900/95 transition-colors duration-150 hover:bg-zinc-900"
       style={{
-        borderColor: selected ? "#6366f1" : `${color}66`,
+        borderColor: selected ? "#6366f1" : health ? health.border : `${color}66`,
+        borderStyle: data.healthKind === "orphan" ? "dashed" : undefined,
         boxShadow: selected
           ? "0 0 0 2px rgba(99, 102, 241, 0.45), 0 8px 24px rgba(0, 0, 0, 0.45)"
-          : "0 4px 14px rgba(0, 0, 0, 0.35)",
+          : health && data.healthKind === "cycle"
+            ? "0 0 0 2px rgba(239, 68, 68, 0.35), 0 4px 14px rgba(0, 0, 0, 0.35)"
+            : health && data.healthKind === "god-module"
+              ? "0 0 0 2px rgba(245, 158, 11, 0.3), 0 4px 14px rgba(0, 0, 0, 0.35)"
+              : "0 4px 14px rgba(0, 0, 0, 0.35)",
       }}
     >
       <Handle
@@ -112,7 +146,10 @@ function ArchComponentNode({ data, selected }: NodeProps<ComponentNode>) {
       <div className="flex h-full items-center gap-2.5 px-3">
         <div
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md"
-          style={{ backgroundColor: `${color}1f`, color }}
+          style={{
+            backgroundColor: health ? health.badgeBg : `${color}1f`,
+            color: health ? health.badgeText : color,
+          }}
         >
           <Icon className="h-4 w-4" />
         </div>
@@ -124,6 +161,14 @@ function ArchComponentNode({ data, selected }: NodeProps<ComponentNode>) {
             {data.node.path ?? "—"}
           </p>
         </div>
+        {health && (
+          <span
+            className="shrink-0 rounded-full px-1.5 py-px text-[9px] font-semibold uppercase tracking-wide"
+            style={{ backgroundColor: health.badgeBg, color: health.badgeText }}
+          >
+            {t(health.badgeKey)}
+          </span>
+        )}
       </div>
       <Handle
         type="source"
@@ -160,6 +205,10 @@ export interface ReactFlowCanvasProps {
   onNodeSelect: (id: string | null) => void;
   flowApiRef?: { current: ReactFlowInstance | null };
   onZoomChange?: (zoom: number) => void;
+  /** Vista de diagnóstico activa: resalta hallazgos y atenúa el resto. */
+  healthMode?: boolean;
+  /** Informe de salud del grafo; sin él la vista de salud no resalta nada. */
+  healthReport?: ArchHealthReport | null;
 }
 
 function FlowCanvasInner({
@@ -169,6 +218,8 @@ function FlowCanvasInner({
   onNodeSelect,
   flowApiRef,
   onZoomChange,
+  healthMode = false,
+  healthReport = null,
 }: ReactFlowCanvasProps) {
   const { fitView } = useReactFlow();
   const [layout, setLayout] = useState<ArchFlowLayoutResult>({ nodes: [], edges: [] });
@@ -212,90 +263,128 @@ function FlowCanvasInner({
   // Resaltado interactivo: seleccionado + vecinos + aristas incidentes;
   // las aristas inactivas quedan detrás de las tarjetas (zIndex) y en grafos
   // densos (>18 aristas) los labels solo aparecen al seleccionar o en hover.
+  // Con la vista de salud activa se suman los hallazgos (ciclo > selección/hover
+  // > god module) y el resto se atenúa.
   const { displayNodes, displayEdges } = useMemo(() => {
     const hideIdleLabels = layout.edges.length > 18;
-    const withNodeZ = (node: FlowNode): FlowNode => ({
-      ...node,
-      zIndex: node.type === "archNode" ? 10 : -1,
-    });
 
-    if (!selectedNodeId) {
-      return {
-        displayNodes: layout.nodes.map(withNodeZ),
-        displayEdges: layout.edges.map((edge) => {
-          const hovered = edge.id === hoveredEdgeId;
-          const showLabel = !hideIdleLabels || hovered;
-          return {
-            ...edge,
-            label: showLabel ? edge.label : undefined,
-            zIndex: hovered ? 20 : 0,
-            animated: hovered,
-            style: {
-              stroke: hovered ? "#818cf8" : "#52525b",
-              strokeWidth: hovered ? 2.2 : 1.5,
-              strokeDasharray: edge.data?.edge.style === "dashed" ? "6 4" : undefined,
-              opacity: hovered ? 1 : hideIdleLabels ? 0.45 : 0.75,
-            },
-            markerEnd: {
-              type: MarkerType.ArrowClosed,
-              color: hovered ? "#818cf8" : "#52525b",
-              width: 16,
-              height: 16,
-            },
-            ...(showLabel ? edgeLabelOptions(hovered) : {}),
-          };
-        }),
-      };
+    const healthKindByNode = new Map<string, ArchNodeHealthKind>();
+    const cycleEdgeKeys = new Set<string>();
+    const godNodeIds = new Set<string>();
+    if (healthMode && healthReport) {
+      for (const id of healthReport.cycleNodeIds) healthKindByNode.set(id, "cycle");
+      for (const id of healthReport.godModuleNodeIds) {
+        godNodeIds.add(id);
+        if (!healthKindByNode.has(id)) healthKindByNode.set(id, "god-module");
+      }
+      for (const id of healthReport.orphanNodeIds) {
+        if (!healthKindByNode.has(id)) healthKindByNode.set(id, "orphan");
+      }
+      for (const edge of healthReport.cycleEdges) {
+        cycleEdgeKeys.add(`${edge.from}->${edge.to}`);
+      }
     }
+    const affectedNodeIds = new Set(healthKindByNode.keys());
 
     const connectedNodeIds = new Set<string>();
     const incidentEdgeIds = new Set<string>();
-    for (const edge of layout.edges) {
-      if (edge.source === selectedNodeId || edge.target === selectedNodeId) {
-        incidentEdgeIds.add(edge.id);
-        connectedNodeIds.add(
-          edge.source === selectedNodeId ? edge.target : edge.source,
-        );
+    if (selectedNodeId) {
+      for (const edge of layout.edges) {
+        if (edge.source === selectedNodeId || edge.target === selectedNodeId) {
+          incidentEdgeIds.add(edge.id);
+          connectedNodeIds.add(
+            edge.source === selectedNodeId ? edge.target : edge.source,
+          );
+        }
       }
     }
 
     const nodes: FlowNode[] = layout.nodes.map((node) => {
-      const base = withNodeZ(node);
+      const base: FlowNode = {
+        ...node,
+        zIndex: node.type === "archNode" ? 10 : -1,
+      };
       if (base.type !== "archNode") return base;
-      if (base.id === selectedNodeId) return { ...base, selected: true };
-      if (connectedNodeIds.has(base.id)) {
-        return { ...base, selected: false, style: { ...base.style, opacity: 1 } };
-      }
-      return { ...base, selected: false, style: { ...base.style, opacity: 0.25 } };
+
+      const healthKind = healthKindByNode.get(base.id);
+      const withHealth: FlowNode =
+        healthKind && base.type === "archNode"
+          ? { ...base, data: { ...base.data, healthKind } }
+          : base;
+
+      if (!selectedNodeId && !healthMode) return withHealth;
+      if (base.id === selectedNodeId) return { ...withHealth, selected: true };
+      const emphasized =
+        connectedNodeIds.has(base.id) ||
+        (healthMode && affectedNodeIds.has(base.id));
+      return {
+        ...withHealth,
+        selected: false,
+        style: { ...withHealth.style, opacity: emphasized ? 1 : 0.25 },
+      };
     });
 
     const edges: FlowEdge[] = layout.edges.map((edge) => {
-      const incident = incidentEdgeIds.has(edge.id);
       const hovered = edge.id === hoveredEdgeId;
-      const active = incident || hovered;
+      const active = incidentEdgeIds.has(edge.id) || hovered;
+      const isCycleEdge =
+        healthMode &&
+        cycleEdgeKeys.has(`${edge.data?.edge.from ?? edge.source}->${edge.data?.edge.to ?? edge.target}`);
+      const isGodEdge =
+        healthMode && (godNodeIds.has(edge.source) || godNodeIds.has(edge.target));
+
+      let stroke = "#52525b";
+      let strokeWidth = 1.5;
+      let opacity = hideIdleLabels ? 0.45 : 0.75;
+      if (selectedNodeId) {
+        stroke = "#3f3f46";
+        opacity = 0.15;
+      }
+      if (healthMode && !isCycleEdge && !active) {
+        stroke = isGodEdge ? "#f59e0b" : "#3f3f46";
+        strokeWidth = isGodEdge ? 2 : 1.5;
+        opacity = isGodEdge ? 0.9 : 0.15;
+      }
+      if (active) {
+        stroke = "#818cf8";
+        strokeWidth = selectedNodeId ? 2.5 : 2.2;
+        opacity = 1;
+      }
+      if (isCycleEdge) {
+        stroke = "#ef4444";
+        strokeWidth = 2.5;
+        opacity = 1;
+      }
+
+      const showLabel =
+        isCycleEdge ||
+        active ||
+        (!hideIdleLabels && !(healthMode && !isGodEdge) && !selectedNodeId) ||
+        (isGodEdge && !hideIdleLabels);
+
       return {
         ...edge,
-        label: active ? edge.label : undefined,
-        zIndex: active ? 20 : 0,
-        animated: active,
+        label: showLabel ? edge.label : undefined,
+        zIndex: isCycleEdge || active ? 20 : 0,
+        animated: isCycleEdge || active,
         style: {
-          stroke: active ? "#818cf8" : "#3f3f46",
-          strokeWidth: active ? 2.5 : 1.5,
+          stroke,
+          strokeWidth,
           strokeDasharray: edge.data?.edge.style === "dashed" ? "6 4" : undefined,
-          opacity: active ? 1 : 0.15,
+          opacity,
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
-          color: active ? "#818cf8" : "#52525b",
+          color: stroke === "#52525b" ? "#52525b" : stroke,
           width: 16,
           height: 16,
         },
-        ...(active ? edgeLabelOptions(true) : {}),
+        ...(showLabel ? edgeLabelOptions(isCycleEdge || active) : {}),
       };
     });
 
     return { displayNodes: nodes, displayEdges: edges };
-  }, [layout, selectedNodeId, hoveredEdgeId]);
+  }, [layout, selectedNodeId, hoveredEdgeId, healthMode, healthReport]);
 
   return (
     <ReactFlow

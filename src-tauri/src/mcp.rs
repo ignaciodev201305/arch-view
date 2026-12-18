@@ -225,6 +225,32 @@ fn tools_list() -> Value {
                 "additionalProperties": false,
             },
         },
+        {
+            "name": "arch_health",
+            "description": "Informe determinista de salud estructural del grafo cacheado (sin LLM): dependencias circulares, god modules por alto acoplamiento y nodos huérfanos, con el aviso de frescura de la caché. Úsala antes de refactorizar o al auditar deuda estructural.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Ruta del proyecto tal como la devuelve list_projects.",
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "json"],
+                        "default": "markdown",
+                        "description": "Formato de salida (por defecto: markdown).",
+                    },
+                    "god_threshold": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Grado total mínimo (fan_in + fan_out) para marcar un god module (por defecto: 10).",
+                    },
+                },
+                "required": ["project_path"],
+                "additionalProperties": false,
+            },
+        },
     ])
 }
 
@@ -262,6 +288,28 @@ fn optional_format<'a>(
     default: &'a str,
 ) -> Result<&'a str, ToolCallError> {
     Ok(optional_str(arguments, tool, key)?.unwrap_or(default))
+}
+
+fn optional_usize(
+    arguments: &Value,
+    tool: &str,
+    key: &str,
+) -> Result<Option<usize>, ToolCallError> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => match number
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+        {
+            Some(value) if value >= 1 => Ok(Some(value)),
+            _ => Err(ToolCallError::Failed(format!(
+                "{tool}: el argumento '{key}' debe ser un entero mayor o igual que 1"
+            ))),
+        },
+        Some(_) => Err(ToolCallError::Failed(format!(
+            "{tool}: el argumento '{key}' debe ser un número entero"
+        ))),
+    }
 }
 
 fn map_tool_result(result: Result<String, String>) -> Result<Value, ToolCallError> {
@@ -329,6 +377,25 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
                 flow_key,
                 format,
             ))
+        }
+        "arch_health" => {
+            let project_path = required_str(arguments, name, "project_path")?;
+            let format = optional_format(arguments, name, "format", "markdown")?;
+            match optional_usize(arguments, name, "god_threshold")? {
+                Some(threshold) => {
+                    map_tool_result(crate::arch_query::get_arch_health_with_threshold(
+                        conn,
+                        project_path,
+                        format,
+                        threshold,
+                    ))
+                }
+                None => map_tool_result(crate::arch_query::get_arch_health(
+                    conn,
+                    project_path,
+                    format,
+                )),
+            }
         }
         other => Err(ToolCallError::UnknownTool(other.to_string())),
     }
@@ -450,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_returns_five_tools_with_valid_schemas() {
+    fn tools_list_returns_six_tools_with_valid_schemas() {
         let (_dir, conn) = temp_conn();
         let request = json!({
             "jsonrpc": "2.0",
@@ -478,6 +545,7 @@ mod tests {
                 "get_component_context",
                 "get_subsystem_wiki",
                 "get_sequence_flows",
+                "arch_health",
             ]
         );
 
@@ -538,6 +606,30 @@ mod tests {
                 .and_then(|properties| properties.get("format"))
                 .and_then(|format| format.get("enum")),
             Some(&json!(["markdown", "mermaid"]))
+        );
+
+        let arch_health = find_tool(tools, "arch_health");
+        assert_eq!(required_names(arch_health, "arch_health"), ["project_path"]);
+        assert_eq!(
+            arch_health
+                .get("inputSchema")
+                .and_then(|schema| schema.get("properties"))
+                .and_then(|properties| properties.get("format"))
+                .and_then(|format| format.get("enum")),
+            Some(&json!(["markdown", "json"]))
+        );
+        let god_threshold = arch_health
+            .get("inputSchema")
+            .and_then(|schema| schema.get("properties"))
+            .and_then(|properties| properties.get("god_threshold"))
+            .expect("arch_health debe declarar god_threshold");
+        assert_eq!(
+            god_threshold.get("type").and_then(Value::as_str),
+            Some("integer")
+        );
+        assert_eq!(
+            god_threshold.get("minimum").and_then(Value::as_i64),
+            Some(1)
         );
     }
 
@@ -664,5 +756,107 @@ mod tests {
             text.contains("project_path"),
             "el error debe nombrar el argumento que falta: {text}"
         );
+    }
+
+    fn seed_health_project(dir: &tempfile::TempDir, conn: &rusqlite::Connection) -> String {
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+        std::fs::write(project_dir.join("src/api.rs"), "pub fn run() {}\n").unwrap();
+        let path = project_dir.to_str().unwrap().to_string();
+        let graph = r#"{"groups":[],"nodes":[{"id":"a","label":"A","groupId":null,"path":"src/a.rs","summary":""},{"id":"b","label":"B","groupId":null,"path":"src/b.rs","summary":""},{"id":"x","label":"X","groupId":null,"path":"src/x.rs","summary":""}],"edges":[{"from":"a","to":"b","label":""},{"from":"b","to":"a","label":""}]}"#;
+        crate::cache::put_diagram(
+            conn,
+            &crate::models::CachedDiagram {
+                project_path: path.clone(),
+                tree_hash: crate::scanner::compute_tree_hash_and_scan(&project_dir)
+                    .unwrap()
+                    .tree_hash,
+                model: "test-model".into(),
+                explanation: "overview".into(),
+                graph_json: graph.into(),
+                mermaid_code: "graph TD".into(),
+                source_paths_json: "[]".into(),
+                updated_at: 42,
+            },
+        )
+        .unwrap();
+        path
+    }
+
+    fn call_arch_health(conn: &rusqlite::Connection, arguments: Value) -> Value {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "arch_health", "arguments": arguments },
+        })
+        .to_string();
+        parse_response(conn, &request)
+    }
+
+    fn tool_text(response: &Value) -> (bool, String) {
+        let result = response
+            .get("result")
+            .expect("tools/call debe devolver result");
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let text = result
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|content| content.first())
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        (is_error, text)
+    }
+
+    #[test]
+    fn tools_call_arch_health_markdown_json_and_errors() {
+        let (dir, conn) = temp_conn();
+        let path = seed_health_project(&dir, &conn);
+
+        // Markdown por defecto.
+        let response = call_arch_health(&conn, json!({ "project_path": path }));
+        let (is_error, text) = tool_text(&response);
+        assert!(!is_error, "{text}");
+        assert!(text.contains("# Salud estructural:"), "{text}");
+        assert!(text.contains("A → B; B → A"), "{text}");
+        assert!(text.contains("X (`x`)"), "{text}");
+
+        // JSON con umbral configurable: `a` y `b` tienen grado 2.
+        let response = call_arch_health(
+            &conn,
+            json!({ "project_path": path, "format": "json", "god_threshold": 2 }),
+        );
+        let (is_error, text) = tool_text(&response);
+        assert!(!is_error, "{text}");
+        let report: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["summary"]["cycles"], 1);
+        assert_eq!(report["summary"]["god_modules"], 2);
+        assert_eq!(report["summary"]["orphans"], 1);
+        assert_eq!(report["summary"]["god_threshold"], 2);
+        assert_eq!(report["cycles"][0]["node_ids"], json!(["a", "b"]));
+        assert_eq!(report["orphans"][0]["id"], "x");
+
+        // Formato desconocido: error de la tool, no del servidor JSON-RPC.
+        let response = call_arch_health(&conn, json!({ "project_path": path, "format": "yaml" }));
+        let (is_error, text) = tool_text(&response);
+        assert!(is_error);
+        assert!(text.contains("formato de salud desconocido"), "{text}");
+
+        // Umbral no entero y argumento requerido ausente.
+        let response =
+            call_arch_health(&conn, json!({ "project_path": path, "god_threshold": "2" }));
+        let (is_error, text) = tool_text(&response);
+        assert!(is_error);
+        assert!(text.contains("god_threshold"), "{text}");
+
+        let response = call_arch_health(&conn, json!({}));
+        let (is_error, text) = tool_text(&response);
+        assert!(is_error);
+        assert!(text.contains("project_path"), "{text}");
     }
 }

@@ -8,6 +8,7 @@ export * from './mistral-client';
 export * from './mermaid-compiler';
 export * from './mermaid-security';
 export * from './elk-layout';
+export * from './arch-health';
 
 export type { Locale } from '../i18n/types';
 

@@ -1,7 +1,8 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cache;
 
@@ -416,6 +417,413 @@ pub fn get_sequence_flows(
     }
 }
 
+/// Umbral por defecto de grado total (`fan_in + fan_out`, vecinos distintos)
+/// a partir del cual un nodo se marca como god module.
+pub const DEFAULT_GOD_MODULE_THRESHOLD: usize = 10;
+
+#[derive(Serialize)]
+struct NodeRef {
+    id: String,
+    label: String,
+}
+
+#[derive(Clone, Serialize)]
+struct NodeDegree {
+    id: String,
+    label: String,
+    path: Option<String>,
+    group_id: Option<String>,
+    fan_in: usize,
+    fan_out: usize,
+    degree: usize,
+}
+
+#[derive(Serialize)]
+struct EdgeRef {
+    from: String,
+    to: String,
+}
+
+#[derive(Serialize)]
+struct CycleComponent {
+    node_ids: Vec<String>,
+    nodes: Vec<NodeRef>,
+    self_loop: bool,
+    internal_edges: Vec<EdgeRef>,
+}
+
+#[derive(Serialize)]
+struct HealthSummary {
+    total_nodes: usize,
+    total_edges: usize,
+    cycles: usize,
+    god_modules: usize,
+    orphans: usize,
+    god_threshold: usize,
+}
+
+#[derive(Serialize)]
+struct ArchHealth {
+    project_path: String,
+    god_threshold: usize,
+    cache_freshness_warning: Option<String>,
+    summary: HealthSummary,
+    cycles: Vec<CycleComponent>,
+    god_modules: Vec<NodeDegree>,
+    orphans: Vec<NodeDegree>,
+}
+
+/// Componentes fuertemente conexos (Tarjan iterativo) de un grafo dirigido
+/// de adyacencia. Los vecinos se recorren en orden, así que el resultado es
+/// determinista para una misma adyacencia ordenada.
+fn tarjan_scc(adjacency: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct Frame {
+        v: usize,
+        next: usize,
+    }
+    let n = adjacency.len();
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut counter = 0usize;
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(counter);
+        lowlink[start] = counter;
+        counter += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        let mut frames = vec![Frame { v: start, next: 0 }];
+        while !frames.is_empty() {
+            let top = frames.len() - 1;
+            let v = frames[top].v;
+            if frames[top].next < adjacency[v].len() {
+                let w = adjacency[v][frames[top].next];
+                frames[top].next += 1;
+                match indices[w] {
+                    None => {
+                        indices[w] = Some(counter);
+                        lowlink[w] = counter;
+                        counter += 1;
+                        stack.push(w);
+                        on_stack[w] = true;
+                        frames.push(Frame { v: w, next: 0 });
+                    }
+                    Some(index_w) if on_stack[w] => {
+                        if index_w < lowlink[v] {
+                            lowlink[v] = index_w;
+                        }
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                frames.pop();
+                if lowlink[v] == indices[v].unwrap_or(usize::MAX) {
+                    let mut component = Vec::new();
+                    loop {
+                        let w = stack.pop().expect("la pila de Tarjan no puede vaciarse");
+                        on_stack[w] = false;
+                        component.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    components.push(component);
+                }
+                if let Some(parent) = frames.last() {
+                    let p = parent.v;
+                    if lowlink[v] < lowlink[p] {
+                        lowlink[p] = lowlink[v];
+                    }
+                }
+            }
+        }
+    }
+    components
+}
+
+/// Analiza el grafo y devuelve (ciclos, god modules, huérfanos) de forma
+/// determinista. `fan_in`/`fan_out` cuentan vecinos distintos en aristas con
+/// ambos extremos conocidos; el total de aristas del resumen es el bruto del
+/// grafo cacheado.
+fn analyze_health(
+    graph: &Graph,
+    god_threshold: usize,
+) -> (Vec<CycleComponent>, Vec<NodeDegree>, Vec<NodeDegree>) {
+    // Nodos únicos por id, ordenados por id: el índice de un nodo ordena como
+    // su id, lo que hace deterministas adyacencia, SCC y listados.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut nodes: Vec<&Node> = Vec::new();
+    for node in &graph.nodes {
+        if seen.insert(node.id.as_str()) {
+            nodes.push(node);
+        }
+    }
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    let index_of: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id.as_str(), i))
+        .collect();
+
+    let mut distinct_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for edge in &graph.edges {
+        if let (Some(&from), Some(&to)) = (
+            index_of.get(edge.from.as_str()),
+            index_of.get(edge.to.as_str()),
+        ) {
+            distinct_edges.insert((from, to));
+        }
+    }
+    let mut adjacency_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nodes.len()];
+    let mut fan_in = vec![0usize; nodes.len()];
+    for &(from, to) in &distinct_edges {
+        adjacency_sets[from].insert(to);
+        fan_in[to] += 1;
+    }
+    let adjacency: Vec<Vec<usize>> = adjacency_sets
+        .iter()
+        .map(|set| set.iter().copied().collect())
+        .collect();
+    let degrees: Vec<NodeDegree> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let fan_out = adjacency[i].len();
+            NodeDegree {
+                id: node.id.clone(),
+                label: node.label.clone(),
+                path: node.path.clone(),
+                group_id: node.group_id.clone(),
+                fan_in: fan_in[i],
+                fan_out,
+                degree: fan_in[i] + fan_out,
+            }
+        })
+        .collect();
+
+    let self_loop_nodes: HashSet<usize> = distinct_edges
+        .iter()
+        .filter(|(from, to)| from == to)
+        .map(|(from, _)| *from)
+        .collect();
+    let mut cycles: Vec<CycleComponent> = Vec::new();
+    for component in tarjan_scc(&adjacency) {
+        let is_self_loop = component.len() == 1 && self_loop_nodes.contains(&component[0]);
+        if component.len() <= 1 && !is_self_loop {
+            continue;
+        }
+        let mut sorted = component;
+        sorted.sort_unstable();
+        let member: HashSet<usize> = sorted.iter().copied().collect();
+        let internal_edges = distinct_edges
+            .iter()
+            .filter(|(from, to)| member.contains(from) && member.contains(to))
+            .map(|&(from, to)| EdgeRef {
+                from: nodes[from].id.clone(),
+                to: nodes[to].id.clone(),
+            })
+            .collect();
+        cycles.push(CycleComponent {
+            node_ids: sorted.iter().map(|&i| nodes[i].id.clone()).collect(),
+            nodes: sorted
+                .iter()
+                .map(|&i| NodeRef {
+                    id: nodes[i].id.clone(),
+                    label: nodes[i].label.clone(),
+                })
+                .collect(),
+            self_loop: is_self_loop,
+            internal_edges,
+        });
+    }
+    // Los SCC son disjuntos: ordenar por ids es un orden total determinista.
+    cycles.sort_by(|a, b| a.node_ids.cmp(&b.node_ids));
+
+    let mut god_modules: Vec<NodeDegree> = degrees
+        .iter()
+        .filter(|d| d.degree >= god_threshold)
+        .cloned()
+        .collect();
+    god_modules.sort_by(|a, b| {
+        b.degree
+            .cmp(&a.degree)
+            .then_with(|| b.fan_out.cmp(&a.fan_out))
+            .then_with(|| b.fan_in.cmp(&a.fan_in))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    // `degrees` ya está en orden de id porque `nodes` lo está.
+    let orphans: Vec<NodeDegree> = degrees
+        .iter()
+        .filter(|d| d.fan_in == 0 && d.fan_out == 0)
+        .cloned()
+        .collect();
+    (cycles, god_modules, orphans)
+}
+
+fn health_path_suffix(path: &Option<String>) -> String {
+    path.as_ref()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(" — `{p}`"))
+        .unwrap_or_default()
+}
+
+fn render_health_markdown(health: &ArchHealth) -> String {
+    let mut lines = vec![
+        format!("# Salud estructural: `{}`", health.project_path),
+        String::new(),
+        format!("- **Nodos:** {}", health.summary.total_nodes),
+        format!("- **Aristas:** {}", health.summary.total_edges),
+        format!("- **Ciclos:** {}", health.summary.cycles),
+        format!(
+            "- **God modules:** {} (grado ≥ {})",
+            health.summary.god_modules, health.god_threshold
+        ),
+        format!("- **Huérfanos:** {}", health.summary.orphans),
+    ];
+    if let Some(warning) = &health.cache_freshness_warning {
+        lines.push(format!("\n> {warning}"));
+    }
+    lines.push("\n## Dependencias circulares".into());
+    if health.cycles.is_empty() {
+        lines.push("- Sin ciclos detectados.".into());
+    } else {
+        for (i, cycle) in health.cycles.iter().enumerate() {
+            let label_of: HashMap<&str, &str> = cycle
+                .nodes
+                .iter()
+                .map(|n| (n.id.as_str(), n.label.as_str()))
+                .collect();
+            if cycle.self_loop {
+                let node = &cycle.nodes[0];
+                lines.push(format!(
+                    "{}. {} (`{}`) — auto-ciclo: {} → {}",
+                    i + 1,
+                    node.label,
+                    node.id,
+                    node.label,
+                    node.label
+                ));
+            } else {
+                let members: Vec<String> = cycle
+                    .nodes
+                    .iter()
+                    .map(|n| format!("{} (`{}`)", n.label, n.id))
+                    .collect();
+                let internal: Vec<String> = cycle
+                    .internal_edges
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{} → {}",
+                            label_of.get(e.from.as_str()).copied().unwrap_or(&e.from),
+                            label_of.get(e.to.as_str()).copied().unwrap_or(&e.to)
+                        )
+                    })
+                    .collect();
+                lines.push(format!(
+                    "{}. {} — aristas internas: {}",
+                    i + 1,
+                    members.join(", "),
+                    internal.join("; ")
+                ));
+            }
+        }
+    }
+    lines.push("\n## God modules (alto acoplamiento)".into());
+    if health.god_modules.is_empty() {
+        lines.push(format!(
+            "- Sin god modules: ningún nodo alcanza el grado ≥ {}.",
+            health.god_threshold
+        ));
+    } else {
+        for god in &health.god_modules {
+            lines.push(format!(
+                "- {} (`{}`): grado {} (fan_in {}, fan_out {}){}",
+                god.label,
+                god.id,
+                god.degree,
+                god.fan_in,
+                god.fan_out,
+                health_path_suffix(&god.path)
+            ));
+        }
+    }
+    lines.push("\n## Nodos huérfanos o aislados".into());
+    if health.orphans.is_empty() {
+        lines.push("- Sin nodos huérfanos.".into());
+    } else {
+        for orphan in &health.orphans {
+            lines.push(format!(
+                "- {} (`{}`){}",
+                orphan.label,
+                orphan.id,
+                health_path_suffix(&orphan.path)
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Salud estructural determinista (sin LLM) del grafo cacheado: dependencias
+/// circulares (SCC de Tarjan con más de un nodo, o auto-ciclos), god modules
+/// por grado total y nodos huérfanos, con el aviso de frescura de la caché.
+/// Formatos: `markdown` (defecto, también con `""`) y `json`.
+pub fn get_arch_health(conn: &Connection, path: &str, format: &str) -> Result<String, String> {
+    get_arch_health_with_threshold(conn, path, format, DEFAULT_GOD_MODULE_THRESHOLD)
+}
+
+/// Igual que [`get_arch_health`], pero con el umbral de grado de god module
+/// configurable (debe ser al menos 1).
+pub fn get_arch_health_with_threshold(
+    conn: &Connection,
+    path: &str,
+    format: &str,
+    god_threshold: usize,
+) -> Result<String, String> {
+    if god_threshold == 0 {
+        return Err("el umbral de god module debe ser al menos 1".into());
+    }
+    if !matches!(format, "" | "markdown" | "json") {
+        return Err(format!("formato de salud desconocido: {format}"));
+    }
+    let d = diagram(conn, path)?;
+    let graph = parse_graph(&d.graph_json)?;
+    let (cycles, god_modules, orphans) = analyze_health(&graph, god_threshold);
+    let summary = HealthSummary {
+        total_nodes: {
+            let mut seen = HashSet::new();
+            for node in &graph.nodes {
+                seen.insert(node.id.as_str());
+            }
+            seen.len()
+        },
+        total_edges: graph.edges.len(),
+        cycles: cycles.len(),
+        god_modules: god_modules.len(),
+        orphans: orphans.len(),
+        god_threshold,
+    };
+    let health = ArchHealth {
+        project_path: d.project_path,
+        god_threshold,
+        cache_freshness_warning: cache_freshness_warning(conn, path),
+        summary,
+        cycles,
+        god_modules,
+        orphans,
+    };
+    match format {
+        "json" => serde_json::to_string_pretty(&health)
+            .map_err(|e| format!("no se pudo serializar la salud estructural: {e}")),
+        _ => Ok(render_health_markdown(&health)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,5 +960,191 @@ mod tests {
 
         let ro = open_readonly(&db).unwrap();
         assert!(cache_freshness_warning(&ro, path).is_none());
+    }
+
+    fn health_graph(nodes: &[(&str, &str)], edges: &[(&str, &str)]) -> String {
+        let nodes_json: Vec<serde_json::Value> = nodes
+            .iter()
+            .map(|(id, label)| {
+                serde_json::json!({
+                    "id": id,
+                    "label": label,
+                    "groupId": "core",
+                    "path": format!("src/{id}.rs"),
+                    "summary": "",
+                })
+            })
+            .collect();
+        let edges_json: Vec<serde_json::Value> = edges
+            .iter()
+            .map(|(from, to)| serde_json::json!({ "from": from, "to": to, "label": "" }))
+            .collect();
+        serde_json::json!({
+            "groups": [{ "id": "core", "label": "Core" }],
+            "nodes": nodes_json,
+            "edges": edges_json,
+        })
+        .to_string()
+    }
+
+    fn seed_health_db(graph_json: &str) -> (tempfile::TempDir, Connection, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join("src")).unwrap();
+        std::fs::write(project_dir.join("src/api.rs"), "pub fn run() {}\n").unwrap();
+        let conn = cache::init_db(&dir.path().join("cache.db")).unwrap();
+        let path = project_dir.to_str().unwrap().to_string();
+        cache::put_diagram(
+            &conn,
+            &CachedDiagram {
+                project_path: path.clone(),
+                tree_hash: crate::scanner::compute_tree_hash_and_scan(&project_dir)
+                    .unwrap()
+                    .tree_hash,
+                model: "test-model".into(),
+                explanation: "overview".into(),
+                graph_json: graph_json.into(),
+                mermaid_code: "graph TD".into(),
+                source_paths_json: "[]".into(),
+                updated_at: 42,
+            },
+        )
+        .unwrap();
+        (dir, conn, path)
+    }
+
+    fn health_json(conn: &Connection, path: &str) -> serde_json::Value {
+        serde_json::from_str(&get_arch_health(conn, path, "json").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn health_clean_graph_has_no_findings() {
+        let graph = health_graph(
+            &[("a", "A"), ("b", "B"), ("c", "C"), ("d", "D")],
+            &[("a", "b"), ("b", "c"), ("c", "d")],
+        );
+        let (_dir, conn, path) = seed_health_db(&graph);
+        let report = health_json(&conn, &path);
+        let summary = &report["summary"];
+        assert_eq!(summary["total_nodes"], 4);
+        assert_eq!(summary["total_edges"], 3);
+        assert_eq!(summary["cycles"], 0);
+        assert_eq!(summary["god_modules"], 0);
+        assert_eq!(summary["orphans"], 0);
+        assert_eq!(summary["god_threshold"], DEFAULT_GOD_MODULE_THRESHOLD);
+        assert!(report["cycles"].as_array().unwrap().is_empty());
+        assert!(report["god_modules"].as_array().unwrap().is_empty());
+        assert!(report["orphans"].as_array().unwrap().is_empty());
+        assert_eq!(report["cache_freshness_warning"], serde_json::Value::Null);
+        let markdown = get_arch_health(&conn, &path, "markdown").unwrap();
+        assert!(markdown.contains("# Salud estructural:"));
+        assert!(markdown.contains("Sin ciclos detectados."));
+        assert!(markdown.contains("Sin god modules"));
+        assert!(markdown.contains("Sin nodos huérfanos."));
+        // Salida determinista: dos llamadas dan lo mismo.
+        assert_eq!(
+            get_arch_health(&conn, &path, "json").unwrap(),
+            get_arch_health(&conn, &path, "json").unwrap()
+        );
+    }
+
+    #[test]
+    fn health_simple_cycle_is_reported() {
+        let graph = health_graph(&[("a", "A"), ("b", "B")], &[("a", "b"), ("b", "a")]);
+        let (_dir, conn, path) = seed_health_db(&graph);
+        let report = health_json(&conn, &path);
+        assert_eq!(report["summary"]["cycles"], 1);
+        let cycles = report["cycles"].as_array().unwrap();
+        assert_eq!(cycles[0]["node_ids"], serde_json::json!(["a", "b"]));
+        assert_eq!(cycles[0]["self_loop"], false);
+        assert_eq!(cycles[0]["internal_edges"].as_array().unwrap().len(), 2);
+        let markdown = get_arch_health(&conn, &path, "").unwrap();
+        assert!(markdown.contains("## Dependencias circulares"));
+        assert!(markdown.contains("A (`a`), B (`b`)"));
+        assert!(markdown.contains("A → B; B → A"), "{markdown}");
+    }
+
+    #[test]
+    fn health_overlapping_and_self_cycles_are_grouped_deterministically() {
+        // Dos ciclos que comparten `b` forman un único SCC de tres nodos;
+        // `d` tiene un auto-ciclo. Nodos y aristas vienen desordenados.
+        let graph = health_graph(
+            &[("d", "D"), ("c", "C"), ("a", "A"), ("b", "B")],
+            &[("c", "b"), ("d", "d"), ("b", "c"), ("b", "a"), ("a", "b")],
+        );
+        let (_dir, conn, path) = seed_health_db(&graph);
+        let report = health_json(&conn, &path);
+        assert_eq!(report["summary"]["cycles"], 2);
+        let cycles = report["cycles"].as_array().unwrap();
+        assert_eq!(cycles[0]["node_ids"], serde_json::json!(["a", "b", "c"]));
+        assert_eq!(cycles[0]["self_loop"], false);
+        assert_eq!(cycles[1]["node_ids"], serde_json::json!(["d"]));
+        assert_eq!(cycles[1]["self_loop"], true);
+        // El auto-ciclo ya no es huérfano y el SCC tampoco.
+        assert!(report["orphans"].as_array().unwrap().is_empty());
+        let markdown = get_arch_health(&conn, &path, "markdown").unwrap();
+        assert!(markdown.contains("auto-ciclo"), "{markdown}");
+    }
+
+    #[test]
+    fn health_god_module_exceeds_default_threshold() {
+        let mut nodes: Vec<(String, String)> = vec![("hub".into(), "Hub".into())];
+        let mut edges: Vec<(String, String)> = Vec::new();
+        for i in 0..11 {
+            nodes.push((format!("n{i}"), format!("N{i}")));
+            edges.push(("hub".into(), format!("n{i}")));
+        }
+        let node_refs: Vec<(&str, &str)> = nodes
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let edge_refs: Vec<(&str, &str)> = edges
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let (_dir, conn, path) = seed_health_db(&health_graph(&node_refs, &edge_refs));
+        let report = health_json(&conn, &path);
+        assert_eq!(report["summary"]["total_nodes"], 12);
+        let gods = report["god_modules"].as_array().unwrap();
+        assert_eq!(gods.len(), 1);
+        assert_eq!(gods[0]["id"], "hub");
+        assert_eq!(gods[0]["fan_out"], 11);
+        assert_eq!(gods[0]["fan_in"], 0);
+        assert_eq!(gods[0]["degree"], 11);
+        let markdown = get_arch_health(&conn, &path, "markdown").unwrap();
+        assert!(markdown.contains("Hub (`hub`): grado 11 (fan_in 0, fan_out 11)"));
+        // Con un umbral configurable mayor, ya no es god module.
+        let raised = get_arch_health_with_threshold(&conn, &path, "json", 12).unwrap();
+        let raised: serde_json::Value = serde_json::from_str(&raised).unwrap();
+        assert_eq!(raised["summary"]["god_modules"], 0);
+        assert_eq!(raised["summary"]["god_threshold"], 12);
+        assert!(get_arch_health_with_threshold(&conn, &path, "json", 0).is_err());
+    }
+
+    #[test]
+    fn health_orphan_nodes_are_reported_sorted() {
+        let graph = health_graph(
+            &[("y", "Y"), ("a", "A"), ("x", "X"), ("b", "B")],
+            &[("a", "b")],
+        );
+        let (_dir, conn, path) = seed_health_db(&graph);
+        let report = health_json(&conn, &path);
+        assert_eq!(report["summary"]["orphans"], 2);
+        let orphans = report["orphans"].as_array().unwrap();
+        let ids: Vec<&str> = orphans.iter().map(|o| o["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["x", "y"]);
+        assert_eq!(orphans[0]["path"], "src/x.rs");
+        let markdown = get_arch_health(&conn, &path, "markdown").unwrap();
+        assert!(markdown.contains("## Nodos huérfanos o aislados"));
+        assert!(markdown.contains("X (`x`) — `src/x.rs`"));
+    }
+
+    #[test]
+    fn health_rejects_unknown_format_and_missing_project() {
+        let graph = health_graph(&[("a", "A")], &[]);
+        let (_dir, conn, path) = seed_health_db(&graph);
+        let err = get_arch_health(&conn, &path, "yaml").unwrap_err();
+        assert!(err.contains("formato de salud desconocido"), "{err}");
+        assert!(get_arch_health(&conn, "/sin/proyecto", "json").is_err());
     }
 }

@@ -15,10 +15,15 @@ export type ArchGroupNodeData = {
   nodeCount: number;
 };
 
+/** Clase de hallazgo de salud mostrada en el nodo (vista de diagnóstico). */
+export type ArchNodeHealthKind = 'cycle' | 'god-module' | 'orphan';
+
 export type ArchComponentNodeData = {
   node: ArchNode;
   groupId: string | null;
   colorIndex: number;
+  /** Hallazgo de salud asignado por el canvas; ausente en el layout base. */
+  healthKind?: ArchNodeHealthKind;
 };
 
 export type ArchEdgeData = {

@@ -12,10 +12,11 @@ Aplicación de escritorio **local y privada** para generar diagramas de arquitec
 - **Panel lateral interactivo**: resumen del proyecto, instrucciones personalizadas por proyecto, botón discreto para copiar contexto estructurado al portapapeles, vista previa de código con Shiki y apertura directa del archivo en tu editor (`code`, `cursor`, etc.).
 - **Drill-down / Mini-Wiki por subsistema**: sub-diagrama más documentación Markdown cacheada en SQLite.
 - **Modo Diagrama de Secuencia ("Trazar flujo")**: recorre paso a paso el flujo de un proceso concreto.
+- **Modo Salud estructural**: diagnóstico determinista sobre el grafo cacheado (sin LLM): dependencias circulares vía componentes fuertemente conexos de Tarjan, módulos god por alto grado de acoplamiento y nodos huérfanos, mostrados directamente en el canvas React Flow con insignias y una tarjeta de hallazgos clicable que enfoca cada nodo o grupo de ciclo; localizada EN/ES.
 - **Chat con agente local (`src/harness/`)**: pestaña **Preguntar** en el panel derecho con herramientas locales de solo lectura (`search_code`, `read_file`, `get_references`), selector rápido de proveedor/modelo (**Mistral AI** / **OpenRouter**) en el propio chat, ventana de 3 turnos con memoria compacta persistida en SQLite, citas clicables al editor y drawer **Traza** con métricas locales (herramientas, latencia, archivos leídos, secretos redactados y tokens).
 - **Auditoría previa de privacidad**: `AuditModal` con pestañas del payload exacto y redacción automática de secretos (`redactSecrets`). Caché SQLite con invalidación automática por `tree_hash`.
 - **Buscador rápido `Ctrl+K`** con zoom automático al nodo, exportación a PNG y copia del código `.mmd`.
-- **Integración con agentes de coding (`arch-view-cli`, MCP y Skill)**: binario Rust de solo lectura sobre la caché SQLite (`~/.local/share/diagram-projects/cache.db`) que expone subcomandos CLI (`projects`, `map`, `component`, `wiki`, `flows`), un servidor MCP JSON-RPC 2.0 sobre `stdio` (`arch-view-cli mcp`) y la skill lista en [`skills/arch-view/SKILL.md`](skills/arch-view/SKILL.md).
+- **Integración con agentes de coding (`arch-view-cli`, MCP y Skill)**: binario Rust de solo lectura sobre la caché SQLite (`~/.local/share/diagram-projects/cache.db`) que expone subcomandos CLI (`projects`, `map`, `component`, `wiki`, `flows`, `health`), un servidor MCP JSON-RPC 2.0 sobre `stdio` (`arch-view-cli mcp`) con seis herramientas, incluida `arch_health` para el mismo informe determinista de salud estructural (`--god-threshold`, por defecto 10), y la skill lista en [`skills/arch-view/SKILL.md`](skills/arch-view/SKILL.md).
 
 ## Requisitos
 
@@ -39,8 +40,8 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libappindicator3-dev librsvg
 npm install
 npm run tauri dev    # desarrollo
 npm run tauri build  # compilar binario/instalador
-npm test             # 174 tests Vitest
-cd src-tauri && cargo test  # 78 tests Rust
+npm test             # 208 tests Vitest
+cd src-tauri && cargo test  # 85 tests Rust
 ```
 
 ## CLI, MCP y Skill para agentes
@@ -60,7 +61,8 @@ arch-view-cli map . [--format markdown|mermaid|json]
 arch-view-cli component <ruta_o_nombre> .
 arch-view-cli wiki [group_id] .
 arch-view-cli flows [flow_key] . [--format markdown|mermaid]
-arch-view-cli mcp    # servidor MCP JSON-RPC 2.0 sobre stdio
+arch-view-cli health [ruta] [--format markdown|json] [--god-threshold N]
+arch-view-cli mcp    # servidor MCP JSON-RPC 2.0 sobre stdio (6 herramientas, incl. arch_health)
 ```
 
 Para que tus agentes de coding usen el CLI automáticamente, enlaza la skill incluida:
@@ -80,7 +82,8 @@ src/
 │                            #   SubsystemWikiPanel, SequenceFlowPanel
 ├── core/                    # Lógica: source-index, graph-schema (Zod),
 │                            #   mermaid-compiler, mistral-client,
-│                            #   sequence-diagram, scoring, agent-context, etc.
+│                            #   sequence-diagram, scoring, agent-context,
+│                            #   arch-health, etc.
 ├── harness/                 # Mini-agente local: runner, tools, types y memoria compacta
 ├── hooks/                   # use-diagram, use-project-chat, use-viewport
 └── types.ts

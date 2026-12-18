@@ -6,7 +6,7 @@ export type TranslationParams = Record<string, string | number>;
 
 /**
  * Claves de mensaje estables (namespaces: app, sidebar, canvas, audit,
- * settings, search, codeDrawer, summary, chat, wiki, sequence, common).
+ * settings, search, codeDrawer, summary, chat, wiki, sequence, health, common).
  * Fase 3 migra la UI a `t()` usando estas claves; `en` y `es` deben cubrir
  * exactamente el mismo conjunto (lo garantiza `Record<MessageKey, string>`).
  */
@@ -201,7 +201,27 @@ export type MessageKey =
   | 'sequence.externalActor'
   | 'sequence.openInEditor'
   | 'sequence.participantsCount'
-  | 'sequence.stepsCount';
+  | 'sequence.stepsCount'
+  | 'health.toggle'
+  | 'health.title'
+  | 'health.cycle'
+  | 'health.godModule'
+  | 'health.orphan'
+  | 'health.cycle_one'
+  | 'health.cycle_other'
+  | 'health.godModule_one'
+  | 'health.godModule_other'
+  | 'health.orphan_one'
+  | 'health.orphan_other'
+  | 'health.findings_one'
+  | 'health.findings_other'
+  | 'health.godDetail'
+  | 'health.focusFinding'
+  | 'health.noFindings'
+  | 'health.infoToggle'
+  | 'health.infoCycle'
+  | 'health.infoGodModule'
+  | 'health.infoOrphan';
 
 /** Diccionario plano clave → texto para un locale. */
 export type Dictionary = Record<MessageKey, string>;

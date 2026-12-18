@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import mermaid from "mermaid";
 import elkLayouts from "@mermaid-js/layout-elk";
 import {
@@ -6,19 +6,26 @@ import {
   Copy,
   Download,
   FileSearch,
+  HeartPulse,
+  Info,
   Loader2,
   Maximize,
   PanelLeft,
   PanelRight,
   RefreshCw,
   Search,
+  ShieldCheck,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import type { ReactFlowInstance } from "@xyflow/react";
 import type { ArchitectureGraph, GenerationStage } from "../types";
-import { sanitizeMermaidSvg } from "../core";
+import {
+  analyzeArchitectureHealth,
+  sanitizeMermaidSvg,
+  type ArchHealthReport,
+} from "../core";
 import { useViewport } from "../hooks/use-viewport";
 import { useI18n, type MessageKey } from "../i18n";
 import ReactFlowCanvas from "./ReactFlowCanvas";
@@ -140,6 +147,202 @@ function ToolbarButton({
   );
 }
 
+function healthCountLabel(
+  t: (key: MessageKey, params?: Record<string, string | number>) => string,
+  oneKey: MessageKey,
+  otherKey: MessageKey,
+  count: number,
+): string {
+  return count === 1 ? t(oneKey) : t(otherKey, { count });
+}
+
+function HealthLegendCard({
+  report,
+  labelById,
+  onFocusNode,
+  onClose,
+}: {
+  report: ArchHealthReport;
+  labelById: ReadonlyMap<string, string>;
+  onFocusNode: (nodeId: string) => void;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const [showInfo, setShowInfo] = useState(false);
+  const labelOf = (nodeId: string) => labelById.get(nodeId) ?? nodeId;
+  const { counts } = report;
+
+  const sectionHeading = (dotClass: string, text: string) => (
+    <p className="flex items-center gap-1.5 px-2 pt-2 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+      <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
+      {text}
+    </p>
+  );
+
+  const itemClass =
+    "w-full rounded-md px-2 py-1.5 text-left transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60";
+
+  return (
+    <div className="absolute left-3 top-3 z-30 flex max-h-[calc(100%-6rem)] w-[270px] flex-col rounded-xl border border-zinc-800 bg-zinc-900/95 shadow-xl backdrop-blur">
+      <div className="flex items-center gap-2 border-b border-zinc-800 px-3 py-2">
+        <HeartPulse className="h-4 w-4 shrink-0 text-rose-400" />
+        <p className="min-w-0 flex-1 truncate text-xs font-semibold text-zinc-100">
+          {t("health.title")}
+        </p>
+        <span className="shrink-0 text-[11px] tabular-nums text-zinc-500">
+          {healthCountLabel(t, "health.findings_one", "health.findings_other", counts.total)}
+        </span>
+        <button
+          type="button"
+          onClick={() => setShowInfo((prev) => !prev)}
+          title={t("health.infoToggle")}
+          aria-label={t("health.infoToggle")}
+          aria-expanded={showInfo}
+          className={`shrink-0 rounded p-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 ${
+            showInfo
+              ? "bg-zinc-800 text-indigo-300"
+              : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+          }`}
+        >
+          <Info className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onClose}
+          title={t("common.close")}
+          aria-label={t("common.close")}
+          className="shrink-0 rounded p-0.5 text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      {showInfo && (
+        <div className="space-y-2 border-b border-zinc-800 bg-zinc-950/70 px-3 py-2.5 text-[11px] leading-snug text-zinc-300">
+          <div className="flex items-start gap-2">
+            <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-red-500" />
+            <div>
+              <span className="font-semibold text-red-300">{t("health.cycle")}: </span>
+              <span className="text-zinc-400">{t("health.infoCycle")}</span>
+            </div>
+          </div>
+          <div className="flex items-start gap-2">
+            <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-amber-500" />
+            <div>
+              <span className="font-semibold text-amber-300">{t("health.godModule")}: </span>
+              <span className="text-zinc-400">{t("health.infoGodModule")}</span>
+            </div>
+          </div>
+          <div className="flex items-start gap-2">
+            <span className="mt-1 h-2 w-2 shrink-0 rounded-full bg-slate-400" />
+            <div>
+              <span className="font-semibold text-slate-300">{t("health.orphan")}: </span>
+              <span className="text-zinc-400">{t("health.infoOrphan")}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {counts.total === 0 ? (
+        <p className="flex items-center gap-2 px-3 py-3 text-xs text-emerald-300">
+          <ShieldCheck className="h-4 w-4 shrink-0" />
+          {t("health.noFindings")}
+        </p>
+      ) : (
+        <div className="min-h-0 overflow-y-auto px-1.5 pb-2">
+          {counts.cycles > 0 && (
+            <>
+              {sectionHeading(
+                "bg-red-500",
+                healthCountLabel(t, "health.cycle_one", "health.cycle_other", counts.cycles),
+              )}
+              {report.cycles.map((cycle) => {
+                const label = cycle.nodeIds.map(labelOf).join(" → ");
+                const firstId = cycle.nodeIds[0];
+                return (
+                  <button
+                    key={cycle.id}
+                    type="button"
+                    className={itemClass}
+                    title={t("health.focusFinding", { label })}
+                    onClick={() => firstId && onFocusNode(firstId)}
+                  >
+                    <span className="block truncate text-xs font-medium text-red-200">
+                      {label}
+                    </span>
+                    <span className="block text-[10px] uppercase tracking-wide text-zinc-500">
+                      {t("health.cycle")}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+
+          {counts.godModules > 0 && (
+            <>
+              {sectionHeading(
+                "bg-amber-500",
+                healthCountLabel(
+                  t,
+                  "health.godModule_one",
+                  "health.godModule_other",
+                  counts.godModules,
+                ),
+              )}
+              {report.godModules.map((god) => (
+                <button
+                  key={god.id}
+                  type="button"
+                  className={itemClass}
+                  title={t("health.focusFinding", { label: god.label })}
+                  onClick={() => onFocusNode(god.nodeId)}
+                >
+                  <span className="block truncate text-xs font-medium text-amber-200">
+                    {god.label}
+                  </span>
+                  <span className="block text-[10px] text-zinc-500">
+                    {t("health.godDetail", {
+                      fanIn: god.fanIn,
+                      fanOut: god.fanOut,
+                      degree: god.degree,
+                    })}
+                  </span>
+                </button>
+              ))}
+            </>
+          )}
+
+          {counts.orphans > 0 && (
+            <>
+              {sectionHeading(
+                "bg-slate-400",
+                healthCountLabel(t, "health.orphan_one", "health.orphan_other", counts.orphans),
+              )}
+              {report.orphans.map((orphan) => (
+                <button
+                  key={orphan.id}
+                  type="button"
+                  className={itemClass}
+                  title={t("health.focusFinding", { label: orphan.label })}
+                  onClick={() => onFocusNode(orphan.nodeId)}
+                >
+                  <span className="block truncate text-xs font-medium text-slate-200">
+                    {orphan.label}
+                  </span>
+                  <span className="block text-[10px] uppercase tracking-wide text-zinc-500">
+                    {t("health.orphan")}
+                  </span>
+                </button>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function DiagramCanvas({
   mermaidCode,
   graph,
@@ -168,6 +371,42 @@ export default function DiagramCanvas({
   const [flowZoom, setFlowZoom] = useState(1);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [healthMode, setHealthMode] = useState(false);
+  const [healthFocus, setHealthFocus] = useState<{ nodeId: string; seq: number } | null>(null);
+  const lastExternalFocusSeqRef = useRef(focusRequest?.seq ?? -1);
+
+  const healthReport = useMemo(
+    () => (graph ? analyzeArchitectureHealth(graph) : null),
+    [graph],
+  );
+  const labelById = useMemo(
+    () => new Map((graph?.nodes ?? []).map((node) => [node.id, node.label])),
+    [graph],
+  );
+
+  // Al cambiar de grafo se apaga la vista de salud; un foco externo nuevo
+  // (Ctrl+K / panel) sustituye al foco interno de la leyenda.
+  useEffect(() => {
+    setHealthMode(false);
+    setHealthFocus(null);
+  }, [graph]);
+
+  useEffect(() => {
+    if (focusRequest && focusRequest.seq !== lastExternalFocusSeqRef.current) {
+      lastExternalFocusSeqRef.current = focusRequest.seq;
+      setHealthFocus(null);
+    }
+  }, [focusRequest]);
+
+  const effectiveFocusRequest = healthFocus ?? focusRequest;
+
+  const focusHealthNode = useCallback(
+    (nodeId: string) => {
+      onNodeSelect(nodeId);
+      setHealthFocus((prev) => ({ nodeId, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [onNodeSelect],
+  );
 
   const busy = BUSY_STAGES.includes(status);
   // Grafo arquitectónico disponible → canvas React Flow; si no, renderer Mermaid.
@@ -432,11 +671,21 @@ export default function DiagramCanvas({
           <ReactFlowCanvas
             graph={graph}
             selectedNodeId={selectedNodeId}
-            focusRequest={focusRequest}
+            focusRequest={effectiveFocusRequest}
             onNodeSelect={onNodeSelect}
             flowApiRef={flowApiRef}
             onZoomChange={setFlowZoom}
+            healthMode={healthMode}
+            healthReport={healthReport}
           />
+          {healthMode && healthReport && (
+            <HealthLegendCard
+              report={healthReport}
+              labelById={labelById}
+              onFocusNode={focusHealthNode}
+              onClose={() => setHealthMode(false)}
+            />
+          )}
         </div>
       ) : (
         <div
@@ -547,6 +796,34 @@ export default function DiagramCanvas({
           <ToolbarButton title={t("canvas.searchNode")} onClick={onOpenSearch} disabled={!graph}>
             <Search className="h-4 w-4" />
           </ToolbarButton>
+          <button
+            type="button"
+            title={t("health.toggle")}
+            aria-pressed={healthMode}
+            disabled={!graph}
+            onClick={() => setHealthMode((v) => !v)}
+            className={`flex h-8 items-center justify-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 disabled:cursor-not-allowed disabled:opacity-40 ${
+              healthMode && graph
+                ? "bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
+                : "text-zinc-400 hover:bg-zinc-700/50 hover:text-zinc-100"
+            }`}
+          >
+            <HeartPulse className="h-4 w-4" />
+            <span>{t("health.toggle")}</span>
+            {healthReport && healthReport.counts.total > 0 && (
+              <span
+                className={`flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold tabular-nums ${
+                  healthReport.counts.cycles > 0
+                    ? "bg-red-500 text-white"
+                    : healthReport.counts.godModules > 0
+                      ? "bg-amber-500 text-zinc-950"
+                      : "bg-slate-500 text-white"
+                }`}
+              >
+                {healthReport.counts.total}
+              </span>
+            )}
+          </button>
           <div className="mx-1 h-5 w-px bg-zinc-800" />
           <ToolbarButton title={t("canvas.exportPng")} onClick={() => void exportPng()} disabled={!mermaidCode}>
             <Download className="h-4 w-4" />

@@ -1,5 +1,6 @@
 pub mod arch_query;
 pub mod cache;
+pub mod cache_maintenance;
 pub mod files;
 pub mod mcp;
 pub mod models;
@@ -12,6 +13,9 @@ use std::sync::Mutex;
 use tauri::State;
 
 use cache::DbState;
+use cache_maintenance::{
+    CacheDiffReport, CacheOperation, CacheStatusReport, SaveRequest, ValidationReport,
+};
 use models::{
     AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, ChatStateRecord, CodeSearchHit,
     ProjectScan, ProjectSummary, SequenceFlowRecord, SubsystemWiki,
@@ -207,23 +211,13 @@ fn list_projects(
 ) -> Result<Vec<ProjectSummary>, String> {
     let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
     let conn = lock_conn(&state)?;
-    scanner::list_projects_in_root_with_exclusions(
-        Path::new(&root_dir),
-        &conn,
-        &managed_dirs,
-    )
+    scanner::list_projects_in_root_with_exclusions(Path::new(&root_dir), &conn, &managed_dirs)
 }
 
 #[tauri::command]
-fn scan_project(
-    state: State<'_, DbState>,
-    project_path: String,
-) -> Result<ProjectScan, String> {
+fn scan_project(state: State<'_, DbState>, project_path: String) -> Result<ProjectScan, String> {
     let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
-    scanner::compute_tree_hash_and_scan_with_exclusions(
-        Path::new(&project_path),
-        &managed_dirs,
-    )
+    scanner::compute_tree_hash_and_scan_with_exclusions(Path::new(&project_path), &managed_dirs)
 }
 
 #[tauri::command]
@@ -287,9 +281,58 @@ fn cache_get(
 }
 
 #[tauri::command]
-fn cache_put(state: State<'_, DbState>, item: CachedDiagram) -> Result<(), String> {
+fn cache_put(state: State<'_, DbState>, item: CachedDiagram) -> Result<CachedDiagram, String> {
     let conn = lock_conn(&state)?;
-    cache::put_diagram(&conn, &item)
+    cache_maintenance::save_desktop_diagram(&conn, &item)
+}
+
+#[tauri::command]
+fn cache_status(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<CacheStatusReport, String> {
+    let conn = lock_conn(&state)?;
+    cache_maintenance::status(&conn, &project_path)
+}
+
+#[tauri::command]
+fn cache_diff(project_path: String, state: State<'_, DbState>) -> Result<CacheDiffReport, String> {
+    let conn = lock_conn(&state)?;
+    cache_maintenance::diff(&conn, &project_path)
+}
+
+#[tauri::command]
+fn cache_validate(
+    project_path: String,
+    request: SaveRequest,
+    include_mermaid: Option<bool>,
+    include_graph: Option<bool>,
+    state: State<'_, DbState>,
+) -> Result<ValidationReport, String> {
+    let conn = lock_conn(&state)?;
+    cache_maintenance::validate(
+        &conn,
+        &project_path,
+        &request,
+        include_mermaid.unwrap_or(false),
+        include_graph.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+fn cache_save(
+    project_path: String,
+    operation: String,
+    request: SaveRequest,
+    state: State<'_, DbState>,
+) -> Result<CachedDiagram, String> {
+    let conn = lock_conn(&state)?;
+    let operation = match operation.as_str() {
+        "create" => CacheOperation::Create,
+        "update" => CacheOperation::Update,
+        _ => return Err("operation debe ser create o update".into()),
+    };
+    cache_maintenance::save(&conn, &project_path, operation, &request)
 }
 
 #[tauri::command]
@@ -353,10 +396,7 @@ fn sequence_flow_delete(
 }
 
 #[tauri::command]
-fn instructions_get(
-    project_path: String,
-    state: State<'_, DbState>,
-) -> Result<String, String> {
+fn instructions_get(project_path: String, state: State<'_, DbState>) -> Result<String, String> {
     let conn = lock_conn(&state)?;
     cache::get_instructions(&conn, &project_path)
 }
@@ -392,10 +432,7 @@ fn chat_state_get(
 }
 
 #[tauri::command]
-fn chat_generation_get(
-    project_path: String,
-    state: State<'_, DbState>,
-) -> Result<i64, String> {
+fn chat_generation_get(project_path: String, state: State<'_, DbState>) -> Result<i64, String> {
     let conn = lock_conn(&state)?;
     cache::chat_generation(&conn, &project_path)
 }
@@ -475,6 +512,10 @@ pub fn run() {
             open_in_editor,
             cache_get,
             cache_put,
+            cache_status,
+            cache_diff,
+            cache_validate,
+            cache_save,
             instructions_get,
             instructions_set,
             subsystem_wiki_get,
@@ -522,7 +563,10 @@ mod tests {
         // Compatibilidad: llamantes internos sin proveedor usan la configuración.
         assert_eq!(resolve_provider(None, "openrouter").unwrap(), "openrouter");
         assert_eq!(resolve_provider(None, "mistral").unwrap(), "mistral");
-        assert_eq!(resolve_provider(Some(""), "openrouter").unwrap(), "openrouter");
+        assert_eq!(
+            resolve_provider(Some(""), "openrouter").unwrap(),
+            "openrouter"
+        );
         assert_eq!(resolve_provider(Some("  "), "mistral").unwrap(), "mistral");
         // Una configuración desconocida ya guardada se normaliza a Mistral.
         assert_eq!(resolve_provider(None, "otro").unwrap(), "mistral");

@@ -5,6 +5,8 @@ import type {
   AppConfig,
   ArchitectureGraph,
   AuditPreview,
+  CacheReview,
+  CacheStatusReport,
   CachedDiagram,
   GenerationStage,
   ProjectScan,
@@ -71,6 +73,8 @@ interface PreparedContext {
   provider: AiProvider;
   model: string;
   customInstructions: string;
+  /** Base and artifact token captured with the exact audited scan. */
+  review: CacheReview;
   systemPrompt: string;
   userPrompt: string;
   locale: Locale;
@@ -126,6 +130,18 @@ function isAbortError(err: unknown): boolean {
 
 function staleSelectionError(): DOMException {
   return new DOMException("La selección cambió durante la operación.", "AbortError");
+}
+
+function isRecordStale(
+  record: { treeHash: string; invalidated?: boolean; contentHash?: string },
+  scan: ProjectScan,
+): boolean {
+  if (record.invalidated) return true;
+  if (record.contentHash && scan.contentHash) {
+    return record.contentHash !== scan.contentHash;
+  }
+  // Legacy artifact without a reviewed content fingerprint.
+  return record.treeHash !== scan.treeHash;
 }
 
 function errorMessage(err: unknown): string {
@@ -320,7 +336,11 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       setCustomInstructions(savedInstructions);
       setCachedWikiGroupIds(wikiGroups);
       setSequenceFlows(flows);
-      const isStale = cachedItem !== null && cachedItem.treeHash !== scanResult.treeHash;
+      const isStale = cachedItem !== null && (
+        cachedItem.contentHash && scanResult.contentHash
+          ? cachedItem.contentHash !== scanResult.contentHash
+          : cachedItem.treeHash !== scanResult.treeHash
+      );
       setStale(isStale);
       if (cachedItem) {
         applyCached(cachedItem);
@@ -348,17 +368,30 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     }
     const model = resolveModelForProvider(provider, cfg.model);
 
-    let scanResult = scanRef.current;
-    if (!scanResult || scanResult.projectPath !== project.path) {
-      setStatus("scanning");
-      setStageDetail("Escaneando proyecto…");
-      scanResult = await invoke<ProjectScan>("scan_project", {
-        projectPath: project.path,
-      });
-      if (!isCurrent(token)) throw staleSelectionError();
-      scanRef.current = scanResult;
-      setScan(scanResult);
+    setStatus("scanning");
+    setStageDetail("Escaneando proyecto…");
+    const scanResult = await invoke<ProjectScan>("scan_project", {
+      projectPath: project.path,
+    });
+    if (!isCurrent(token)) throw staleSelectionError();
+    scanRef.current = scanResult;
+    setScan(scanResult);
+
+    // Capture the base and artifact fingerprint with the exact scan that will
+    // be audited. Do not reuse a potentially older project-selection row.
+    const maintenanceStatus = await invoke<CacheStatusReport>("cache_status", {
+      projectPath: project.path,
+    });
+    if (!isCurrent(token)) throw staleSelectionError();
+    if (maintenanceStatus.currentScanHash !== scanResult.scanHash) {
+      throw new Error("El proyecto cambió durante el escaneo. Repite la revisión antes de generar.");
     }
+    const review: CacheReview = {
+      ...maintenanceStatus.review,
+      expectedTreeHash: scanResult.treeHash,
+      expectedContentHash: scanResult.contentHash,
+      expectedScanHash: scanResult.scanHash,
+    };
 
     const allPaths = scanResult.files.map((f) => f.path);
 
@@ -450,6 +483,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       provider,
       model,
       customInstructions,
+      review,
       systemPrompt,
       userPrompt,
       locale,
@@ -484,17 +518,23 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     try {
       let prepared = preparedRef.current;
       if (prepared && prepared.projectPath === project.path) {
-        // Hay una aprobación previa: solo se envía si el snapshot sigue
-        // vigente (proyecto, proveedor, modelo, instrucciones y árbol).
+        // A new scan fingerprint requires a new audit before sending excerpts.
+        const current = await invoke<CacheStatusReport>("cache_status", {
+          projectPath: project.path,
+        });
+        if (controller.signal.aborted || !isCurrent(token)) return;
         const approvalCurrent =
           prepared.locale === locale &&
           isAuditApprovalCurrent(prepared.preview, {
-          projectPath: project.path,
-          provider,
-          model: resolveModelForProvider(provider, cfg.model),
-          customInstructions: instructionsRef.current,
-          treeHash: scanRef.current?.treeHash,
-        });
+            projectPath: project.path,
+            provider,
+            model: resolveModelForProvider(provider, cfg.model),
+            customInstructions: instructionsRef.current,
+            treeHash: current.currentTreeHash,
+          }) && prepared.review.expectedScanHash === current.currentScanHash &&
+          prepared.review.baseUpdatedAt === current.review.baseUpdatedAt &&
+          prepared.review.baseGraphHash === current.review.baseGraphHash &&
+          prepared.review.expectedArtifactsHash === current.review.expectedArtifactsHash;
         if (!approvalCurrent) {
           preparedRef.current = null;
           setAuditPreview(null);
@@ -546,14 +586,21 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       const item: CachedDiagram = {
         projectPath: project.path,
         treeHash: prepared.scan.treeHash,
+        contentHash: prepared.scan.contentHash,
+        scanHash: prepared.scan.scanHash,
         model: prepared.model,
         explanation: graphResult.explanation,
         graphJson: JSON.stringify(graphResult),
         mermaidCode: mermaid,
         sourcePathsJson: JSON.stringify(prepared.excerptPaths),
         updatedAt: Date.now(),
+        baseGeneration: prepared.review.baseGeneration,
+        baseUpdatedAt: prepared.review.baseUpdatedAt,
+        baseTreeHash: prepared.review.baseTreeHash,
+        baseGraphHash: prepared.review.baseGraphHash,
+        expectedArtifactsHash: prepared.review.expectedArtifactsHash,
       };
-      await invoke("cache_put", { item });
+      const saved = await invoke<CachedDiagram>("cache_put", { item });
 
       // La selección pudo cambiar durante el guardado: el caché ya quedó
       // asociado a project.path, pero el grafo no se publica si ya no
@@ -563,14 +610,14 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       setGraph(graphResult);
       setMermaidCode(mermaid);
       setExplanation(graphResult.explanation);
-      setCached(item);
+      setCached(saved);
       setStale(false);
       setStatus("ready");
       setStageDetail("");
       setProjects((prev) =>
         prev.map((p) =>
           p.path === project.path
-            ? { ...p, cacheStatus: "fresh", updatedAt: item.updatedAt }
+            ? { ...p, cacheStatus: "fresh", updatedAt: saved.updatedAt }
             : p,
         ),
       );
@@ -663,7 +710,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
               wiki: cachedWiki,
               graph: subGraph,
               mermaidCode: compileGraphToMermaid(subGraph),
-              stale: cachedWiki.treeHash !== scanResult.treeHash,
+              stale: isRecordStale(cachedWiki, scanResult),
             });
             return;
           } catch {
@@ -746,6 +793,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
           projectPath: project.path,
           groupId,
           treeHash: scanResult.treeHash,
+          contentHash: scanResult.contentHash,
           model: wikiModel,
           markdown: result.markdown,
           graphJson: JSON.stringify(result.graph),
@@ -800,14 +848,14 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       if (!record || !isCurrent(token)) return;
       try {
         const sequence = JSON.parse(record.sequenceJson) as SequenceDiagram;
-        const currentHash = scanRef.current?.treeHash ?? record.treeHash;
+        const currentScan = scanRef.current;
         setActiveSubsystem(null);
         setSelectedNodeId(null);
         setActiveSequence({
           record,
           sequence,
           mermaidCode: compileSequenceToMermaid(sequence),
-          stale: record.treeHash !== currentHash,
+          stale: currentScan ? isRecordStale(record, currentScan) : record.invalidated === true,
         });
       } catch {
         if (isCurrent(token)) setError("No se pudo abrir el flujo guardado.");
@@ -851,7 +899,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
               record: existing,
               sequence,
               mermaidCode: compileSequenceToMermaid(sequence),
-              stale: existing.treeHash !== scanResult.treeHash,
+              stale: isRecordStale(existing, scanResult),
             });
             return;
           } catch {
@@ -928,6 +976,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
           flowKey,
           query: trimmedQuery,
           treeHash: scanResult.treeHash,
+          contentHash: scanResult.contentHash,
           model: flowModel,
           sequenceJson: JSON.stringify(sequence),
           mermaidCode: seqMermaid,

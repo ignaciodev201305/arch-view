@@ -29,12 +29,20 @@ export interface FileEntry {
   path: string; // POSIX relative path from project root (e.g. "src/main.ts")
   size: number;
   isDir: boolean;
+  /** Nanoseconds since Unix epoch; used for optimistic write reviews. */
+  mtimeNs?: number;
+  /** SHA-256 of file content; never source text. */
+  contentHash?: string;
 }
 
 export interface ProjectScan {
   projectPath: string;
   projectName: string;
   treeHash: string;
+  /** Content-only project fingerprint used by new cache generations. */
+  contentHash?: string;
+  /** Content + precise metadata fingerprint used to detect concurrent edits. */
+  scanHash?: string;
   files: FileEntry[];
   readme: string | null;
   readmePath: string | null;
@@ -79,6 +87,31 @@ export interface ArchitectureGraph {
   edges: DiagramEdge[];
 }
 
+export interface CacheReview {
+  baseGeneration?: number;
+  baseUpdatedAt?: number;
+  baseTreeHash?: string;
+  baseGraphHash?: string;
+  expectedArtifactsHash?: string;
+  expectedTreeHash?: string;
+  expectedContentHash?: string;
+  expectedScanHash?: string;
+}
+
+export interface CacheStatusReport {
+  projectPath: string;
+  exists: boolean;
+  status: "fresh" | "stale" | "none";
+  updatedAt: number | null;
+  generation?: number;
+  currentTreeHash: string;
+  currentContentHash: string;
+  currentScanHash: string;
+  snapshotAvailable: boolean;
+  baselineRequired: boolean;
+  review: CacheReview;
+}
+
 export interface CachedDiagram {
   projectPath: string;
   treeHash: string;
@@ -88,6 +121,15 @@ export interface CachedDiagram {
   mermaidCode: string;
   sourcePathsJson: string;
   updatedAt: number;
+  generation?: number;
+  contentHash?: string;
+  scanHash?: string;
+  /** Optimistic review metadata captured with the cached base row. */
+  baseGeneration?: number;
+  baseUpdatedAt?: number;
+  baseTreeHash?: string;
+  baseGraphHash?: string;
+  expectedArtifactsHash?: string;
 }
 
 export interface SubsystemWiki {
@@ -99,6 +141,8 @@ export interface SubsystemWiki {
   graphJson: string;
   mermaidCode: string;
   updatedAt: number;
+  invalidated?: boolean;
+  contentHash?: string;
 }
 
 export interface SequenceParticipant {
@@ -131,6 +175,8 @@ export interface SequenceFlowRecord {
   sequenceJson: string;
   mermaidCode: string;
   updatedAt: number;
+  invalidated?: boolean;
+  contentHash?: string;
 }
 
 export interface AuditPreview {

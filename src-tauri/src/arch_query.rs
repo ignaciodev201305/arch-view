@@ -82,7 +82,7 @@ pub fn resolve_db_path() -> Result<PathBuf, String> {
 }
 
 // Canonicalize the longest existing prefix so paths beneath symlinks also resolve.
-fn normalize(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn normalize(path: &Path) -> Result<PathBuf, String> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -118,7 +118,7 @@ fn normalize(path: &Path) -> Result<PathBuf, String> {
     Ok(result)
 }
 
-fn project(conn: &Connection, path: &str) -> Result<String, String> {
+pub(crate) fn project(conn: &Connection, path: &str) -> Result<String, String> {
     let requested = normalize(Path::new(path))?;
     let mut stmt = conn
         .prepare("SELECT project_path FROM diagrams_cache")
@@ -149,28 +149,25 @@ fn diagram(conn: &Connection, path: &str) -> Result<crate::models::CachedDiagram
 /// Returns a warning when the cached project cannot be verified or has changed.
 pub fn cache_freshness_warning(conn: &Connection, path: &str) -> Option<String> {
     let cached = diagram(conn, path).ok()?;
-    let project_effective = cache::resolve_effective_path(Path::new(&cached.project_path));
-    let mut managed_dirs = cache::effective_managed_data_dirs();
-    if let Some(db_path) = conn.path().filter(|p| !p.is_empty()) {
-        if let Some(db_parent) = Path::new(db_path).parent().filter(|p| !p.as_os_str().is_empty()) {
-            let resolved = cache::resolve_effective_path(db_parent);
-            // Only treat a custom DB parent as a managed store when it is not a strict
-            // ancestor of the project itself (e.g. a shared temp/home directory).
-            let is_strict_ancestor =
-                project_effective.starts_with(&resolved) && project_effective != resolved;
-            if !is_strict_ancestor && !managed_dirs.iter().any(|existing| existing == &resolved) {
-                managed_dirs.push(resolved);
+    match crate::cache_maintenance::scan_project(conn, &cached.project_path) {
+        Ok(scan) => {
+            let changed = match cached.content_hash.as_deref() {
+                Some(hash) => scan.content_hash != hash,
+                None => scan.tree_hash != cached.tree_hash,
+            };
+            if changed {
+                if cached.generation.is_none() {
+                    Some("⚠️ Caché desactualizada y sin snapshot: usa $arch-view-cache para hacer una revisión inicial y establecer la línea base.".into())
+                } else {
+                    Some("⚠️ Caché desactualizada: el código cambió desde la última generación; usa $arch-view-cache para revisarla incrementalmente.".into())
+                }
+            } else {
+                // Keep normal read-only queries backwards compatible.  The
+                // explicit maintenance status/diff commands report the
+                // baseline requirement for a fresh legacy cache.
+                None
             }
         }
-    }
-    match crate::scanner::compute_tree_hash_and_scan_with_exclusions(
-        Path::new(&cached.project_path),
-        &managed_dirs,
-    ) {
-        Ok(scan) if scan.tree_hash != cached.tree_hash => {
-            Some("⚠️ Caché desactualizada: el código cambió desde la última generación.".into())
-        }
-        Ok(_) => None,
         Err(err) => Some(format!(
             "⚠️ No se pudo comprobar si la caché está actualizada: {err}"
         )),
@@ -332,25 +329,69 @@ pub fn get_component_context(
     Ok(lines.join("\n").trim_end().to_string())
 }
 
+const OBSOLETE_ARTIFACT: &str =
+    "⚠️ Artefacto desactualizado. Revisa sus evidencias antes de usarlo.";
+
+fn artifact_is_stale(
+    scan: Option<&crate::models::ProjectScan>,
+    invalidated: bool,
+    tree_hash: &str,
+    content_hash: Option<&str>,
+) -> bool {
+    invalidated
+        || scan.is_none_or(|scan| match content_hash {
+            Some(hash) => scan.content_hash != hash,
+            None => scan.tree_hash != tree_hash,
+        })
+}
+
+fn artifact_list_suffix(stale: bool) -> &'static str {
+    if stale {
+        " — ⚠️ desactualizado"
+    } else {
+        ""
+    }
+}
+
 pub fn get_subsystem_wiki(
     conn: &Connection,
     project_path: &str,
     group_id: Option<&str>,
 ) -> Result<String, String> {
     let path = project(conn, project_path)?;
+    let scan = crate::cache_maintenance::scan_project(conn, &path).ok();
     match group_id {
         None => {
             let mut lines = vec!["# Subsistemas con wiki".to_string()];
             for id in cache::list_subsystem_wikis(conn, &path)? {
-                lines.push(format!("- `{id}`"));
+                if let Some(wiki) = cache::get_subsystem_wiki(conn, &path, &id)? {
+                    let stale = artifact_is_stale(
+                        scan.as_ref(),
+                        wiki.invalidated,
+                        &wiki.tree_hash,
+                        wiki.content_hash.as_deref(),
+                    );
+                    lines.push(format!("- `{id}`{}", artifact_list_suffix(stale)));
+                }
             }
             Ok(lines.join("\n"))
         }
         Some(id) => {
             let wiki = cache::get_subsystem_wiki(conn, &path, id)?
                 .ok_or_else(|| format!("no existe la wiki del subsistema: {id}"))?;
+            let stale = artifact_is_stale(
+                scan.as_ref(),
+                wiki.invalidated,
+                &wiki.tree_hash,
+                wiki.content_hash.as_deref(),
+            );
+            let warning = if stale {
+                format!("> {OBSOLETE_ARTIFACT}\n\n")
+            } else {
+                String::new()
+            };
             Ok(format!(
-                "# Subsistema: {id}\n\n{}\n\n{}",
+                "# Subsistema: {id}\n\n{warning}{}\n\n{}",
                 wiki.markdown,
                 graph_details(&parse_graph(&wiki.graph_json)?)
             ))
@@ -368,13 +409,23 @@ pub fn get_sequence_flows(
         return Err(format!("formato de flujo desconocido: {format}"));
     }
     let path = project(conn, project_path)?;
+    let scan = crate::cache_maintenance::scan_project(conn, &path).ok();
     match flow_key {
         None => {
             let mut lines = vec!["# Flujos".to_string()];
             for f in cache::list_sequence_flows(conn, &path)? {
+                let stale = artifact_is_stale(
+                    scan.as_ref(),
+                    f.invalidated,
+                    &f.tree_hash,
+                    f.content_hash.as_deref(),
+                );
                 lines.push(format!(
-                    "- `{}` — {}; updated_at: {}",
-                    f.flow_key, f.query, f.updated_at
+                    "- `{}` — {}; updated_at: {}{}",
+                    f.flow_key,
+                    f.query,
+                    f.updated_at,
+                    artifact_list_suffix(stale)
                 ));
             }
             Ok(lines.join("\n"))
@@ -382,13 +433,28 @@ pub fn get_sequence_flows(
         Some(key) => {
             let f = cache::get_sequence_flow(conn, &path, key)?
                 .ok_or_else(|| format!("no existe el flujo: {key}"))?;
+            let stale = artifact_is_stale(
+                scan.as_ref(),
+                f.invalidated,
+                &f.tree_hash,
+                f.content_hash.as_deref(),
+            );
             if format == "mermaid" {
-                return Ok(f.mermaid_code);
+                return Ok(if stale {
+                    format!("{}\n%% {OBSOLETE_ARTIFACT}", f.mermaid_code.trim_end())
+                } else {
+                    f.mermaid_code
+                });
             }
+            let warning = if stale {
+                format!("> {OBSOLETE_ARTIFACT}\n\n")
+            } else {
+                String::new()
+            };
             let s: Sequence = serde_json::from_str(&f.sequence_json)
                 .map_err(|e| format!("secuencia JSON inválida: {e}"))?;
             let mut lines = vec![format!(
-                "# Flujo: {}\n\nConsulta: {}\n\n{}\n\n## Participantes",
+                "# Flujo: {}\n\n{warning}Consulta: {}\n\n{}\n\n## Participantes",
                 s.title, f.query, s.summary
             )];
             for p in &s.participants {
@@ -851,24 +917,29 @@ mod tests {
                 mermaid_code: "graph TD".into(),
                 source_paths_json: "[]".into(),
                 updated_at: 42,
+                ..Default::default()
             },
         )
         .unwrap();
+        let tree_hash = crate::scanner::compute_tree_hash_and_scan(&project_dir)
+            .unwrap()
+            .tree_hash;
         cache::put_subsystem_wiki(
             &conn,
             &SubsystemWiki {
                 project_path: path.into(),
                 group_id: "core".into(),
-                tree_hash: "h".into(),
+                tree_hash: tree_hash.clone(),
                 model: "m".into(),
                 markdown: "wiki body".into(),
                 graph_json: graph.into(),
                 mermaid_code: "graph TD".into(),
                 updated_at: 43,
+                ..Default::default()
             },
         )
         .unwrap();
-        cache::put_sequence_flow(&conn, &SequenceFlowRecord { project_path: path.into(), flow_key: "login".into(), query: "sign in".into(), tree_hash: "h".into(), model: "m".into(), sequence_json: r#"{"title":"Login","summary":"auth","participants":[{"id":"a","label":"API","path":"src/api.rs"},{"id":"b","label":"DB","path":null}],"steps":[{"from":"a","to":"b","message":"read","evidencePath":"src/api.rs"}]}"#.into(), mermaid_code: "sequenceDiagram".into(), updated_at: 44 }).unwrap();
+        cache::put_sequence_flow(&conn, &SequenceFlowRecord { project_path: path.into(), flow_key: "login".into(), query: "sign in".into(), tree_hash, model: "m".into(), sequence_json: r#"{"title":"Login","summary":"auth","participants":[{"id":"a","label":"API","path":"src/api.rs"},{"id":"b","label":"DB","path":null}],"steps":[{"from":"a","to":"b","message":"read","evidencePath":"src/api.rs"}]}"#.into(), mermaid_code: "sequenceDiagram".into(), updated_at: 44, ..Default::default() }).unwrap();
         drop(conn);
         let conn = open_readonly(&db).unwrap();
         assert!(conn.execute("DELETE FROM diagrams_cache", []).is_err());
@@ -933,11 +1004,9 @@ mod tests {
 
         let db = store_dir.join("cache.db");
         let managed = cache::effective_managed_data_dirs_for_path(&db);
-        let scan = crate::scanner::compute_tree_hash_and_scan_with_exclusions(
-            &project_dir,
-            &managed,
-        )
-        .unwrap();
+        let scan =
+            crate::scanner::compute_tree_hash_and_scan_with_exclusions(&project_dir, &managed)
+                .unwrap();
         let conn = cache::init_db(&db).unwrap();
         let path = project_dir.to_str().unwrap();
         cache::put_diagram(
@@ -951,6 +1020,7 @@ mod tests {
                 explanation: "ok".into(),
                 source_paths_json: "[]".into(),
                 updated_at: 42,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1007,6 +1077,7 @@ mod tests {
                 mermaid_code: "graph TD".into(),
                 source_paths_json: "[]".into(),
                 updated_at: 42,
+                ..Default::default()
             },
         )
         .unwrap();

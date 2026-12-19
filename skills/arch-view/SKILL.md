@@ -1,6 +1,6 @@
 ---
 name: arch-view
-description: Consulta la arquitectura cacheada de un proyecto antes de explorar su código.
+description: Query a project's cached architecture before exploring its source code. Read-only; use arch-view-cache to create or update the cache.
 ---
 
 Before reading many files, query the local cache with `arch-view-cli` from the project. If needed, set `ARCHVIEW_DB_PATH` to the path of `cache.db`.
@@ -13,3 +13,22 @@ Before reading many files, query the local cache with `arch-view-cli` from the p
 - `arch-view-cli health [path] [--format markdown|json] [--god-threshold N]`: deterministic structural health report from the cached graph (no LLM): circular dependencies (strongly connected components), god modules by coupling degree (`fan_in + fan_out`, default threshold 10), and orphan nodes, plus totals and any stale-cache warning. Call it before refactoring or when auditing structural debt, and again after regenerating the cache to compare. The MCP `arch_health` tool (`project_path`, optional `format` and `god_threshold`) returns the same report.
 
 The default path is the current directory; project subdirectories are also accepted. The cache may be stale: verify the relevant paths and relationships in the actual files before modifying them.
+
+## Cache freshness and maintenance
+
+This skill is **read-only**. Do not update the cache during normal architecture queries and do not call providers or API keys.
+
+If a command warns that the cache is stale, or you need to know exactly what changed, tell the user that `$arch-view-cache` can review and update it incrementally. For an explicit maintenance request, use that independent skill rather than adding write behavior here.
+
+For a read-only freshness summary you may run:
+
+```bash
+arch-view-cli cache status [path]
+arch-view-cli cache diff [path]
+```
+
+`status` reports `fresh`, `stale`, or `none`, the current/previous fingerprints, snapshot availability, change summary, affected artifact counts, and the review token used by the maintenance skill. `diff` reports changed files and potentially affected components/relationships/evidence/subsystems without returning all source code or the whole graph.
+
+A legacy cache without a snapshot has `baselineRequired: true`: its existing queries remain usable, but an initial review through `$arch-view-cache` is required before reliable incremental diffs. A stale legacy cache also displays a warning during normal queries.
+
+Wikis and sequence flows can be selectively marked as invalidated after a cache update. Their content is preserved for later regeneration, and `wiki` / `flows` (both CLI and MCP, including Mermaid comments `%% ⚠️`) flag obsolete or invalidated artifacts with a warning. MCP tools remain read-only.

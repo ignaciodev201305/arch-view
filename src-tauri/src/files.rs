@@ -337,8 +337,7 @@ pub(crate) fn read_confined_file_prechecked(
     managed_dirs: &[PathBuf],
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
-    let file =
-        open_confined_file_inner(canonical_root, canonical, managed_dirs, max_bytes, false)?;
+    let file = open_confined_file_inner(canonical_root, canonical, managed_dirs, max_bytes, false)?;
     read_confined_from_open_file(file, max_bytes)
 }
 
@@ -1008,12 +1007,9 @@ mod tests {
 
         let elsewhere = dir.path().join("otro/diagram-projects/.mistral_key");
         let managed = crate::cache::effective_managed_data_dirs_for_secret(&elsewhere);
-        let files = read_project_files_impl_with_exclusions(
-            &proj,
-            &["src/main.rs".to_string()],
-            &managed,
-        )
-        .unwrap();
+        let files =
+            read_project_files_impl_with_exclusions(&proj, &["src/main.rs".to_string()], &managed)
+                .unwrap();
         assert_eq!(
             files.get("src/main.rs").map(String::as_str),
             Some("fn main() {}\n")
@@ -1247,16 +1243,10 @@ mod tests {
             proj.join("src/alias-node.txt"),
         )
         .unwrap();
-        std::os::unix::fs::symlink(
-            proj.join("ignored.txt"),
-            proj.join("src/alias-ignored.txt"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            proj.join("src/real.rs"),
-            proj.join("src/alias-real.rs"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(proj.join("ignored.txt"), proj.join("src/alias-ignored.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(proj.join("src/real.rs"), proj.join("src/alias-real.rs"))
+            .unwrap();
 
         // La operación confinada compartida rechaza el destino excluido.
         let canonical_root = proj.canonicalize().unwrap();
@@ -1292,11 +1282,9 @@ mod tests {
             Some("fn main() {}\n")
         );
         assert!(
-            !files
-                .values()
-                .any(|v| v.contains("EnvMarkerSynthetic")
-                    || v.contains("NodeMarkerSynthetic")
-                    || v.contains("IgnoredMarkerSynthetic")),
+            !files.values().any(|v| v.contains("EnvMarkerSynthetic")
+                || v.contains("NodeMarkerSynthetic")
+                || v.contains("IgnoredMarkerSynthetic")),
             "{files:?}"
         );
     }

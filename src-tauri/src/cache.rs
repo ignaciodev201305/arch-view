@@ -1,6 +1,8 @@
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -8,8 +10,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::models::{
-    AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, ChatStateRecord,
-    SequenceFlowRecord, SubsystemWiki,
+    AppConfig, CacheGeneration, CacheReview, CachedDiagram, ChatMemoryRecord, ChatMessageRecord,
+    ChatStateRecord, SequenceFlowRecord, SubsystemWiki,
 };
 
 pub struct DbState {
@@ -202,22 +204,29 @@ pub fn migrate_api_key(conn: &Connection, secret_path: &Path) -> Result<(), Stri
 }
 
 pub fn init_db(path: &Path) -> Result<Connection, String> {
-    if path != Path::new(":memory:") {
+    init_db_internal(path, true)
+}
+
+/// Opens/creates a database for agent maintenance without reading or migrating
+/// provider credentials. The desktop uses `init_db`; both share the schema.
+pub fn init_db_for_maintenance(path: &Path) -> Result<Connection, String> {
+    init_db_internal(path, false)
+}
+
+fn init_db_internal(path: &Path, migrate_secrets: bool) -> Result<Connection, String> {
+    let conn = open_writable_cache(path)?;
+    ensure_schema(&conn)?;
+    if migrate_secrets && path != Path::new(":memory:") {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+                let secret_path = parent.join(".mistral_key");
+                migrate_api_key(&conn, &secret_path)?;
             }
         }
     }
-    let conn = Connection::open(path)
-        .map_err(|e| format!("no se pudo abrir la base de datos {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    if path != Path::new(":memory:") {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
+    Ok(conn)
+}
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS app_config (
             key TEXT PRIMARY KEY,
@@ -280,18 +289,65 @@ pub fn init_db(path: &Path) -> Result<Connection, String> {
         CREATE TABLE IF NOT EXISTS project_chat_generations (
             project_path TEXT PRIMARY KEY,
             generation INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cache_generations (
+            project_path TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL,
+            tree_hash TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            scan_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cache_snapshots (
+            project_path TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            PRIMARY KEY (project_path, generation, path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_cache_snapshots_current
+            ON cache_snapshots (project_path, generation, path);
+        CREATE TABLE IF NOT EXISTS cache_artifact_invalidations (
+            project_path TEXT NOT NULL,
+            artifact_type TEXT NOT NULL,
+            artifact_key TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            invalidated INTEGER NOT NULL DEFAULT 1,
+            content_hash TEXT,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (project_path, artifact_type, artifact_key)
         );",
     )
     .map_err(|e| format!("no se pudieron crear las tablas: {e}"))?;
-    migrate_chat_generations(&conn)?;
+    migrate_chat_generations(conn)?;
+    migrate_cache_artifact_reviews(conn)?;
+    Ok(())
+}
+
+/// Opens a writable cache without migrating rows or tables.
+pub fn open_writable_cache(path: &Path) -> Result<Connection, String> {
+    #[cfg(unix)]
+    let new_file = path != Path::new(":memory:") && !path.exists();
     if path != Path::new(":memory:") {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                let secret_path = parent.join(".mistral_key");
-                migrate_api_key(&conn, &secret_path)?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
             }
         }
     }
+    let conn = Connection::open(path)
+        .map_err(|e| format!("no se pudo abrir la base de datos {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    if new_file {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
+    conn.busy_timeout(Duration::from_secs(10))
+        .map_err(|e| format!("no se pudo configurar el timeout de SQLite: {e}"))?;
     Ok(conn)
 }
 
@@ -374,26 +430,197 @@ pub fn set_config(
 }
 
 pub fn get_diagram(conn: &Connection, project_path: &str) -> Result<Option<CachedDiagram>, String> {
-    conn.query_row(
-        "SELECT project_path, tree_hash, model, explanation, graph_json, \
+    let item = conn
+        .query_row(
+            "SELECT project_path, tree_hash, model, explanation, graph_json, \
          mermaid_code, source_paths_json, updated_at \
          FROM diagrams_cache WHERE project_path = ?1",
+            params![project_path],
+            |row| {
+                Ok(CachedDiagram {
+                    project_path: row.get(0)?,
+                    tree_hash: row.get(1)?,
+                    model: row.get(2)?,
+                    explanation: row.get(3)?,
+                    graph_json: row.get(4)?,
+                    mermaid_code: row.get(5)?,
+                    source_paths_json: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    generation: None,
+                    content_hash: None,
+                    scan_hash: None,
+                    base_generation: None,
+                    base_updated_at: None,
+                    base_tree_hash: None,
+                    base_graph_hash: None,
+                    expected_artifacts_hash: None,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("error leyendo diagrama cacheado ({project_path}): {e}"))?;
+    let Some(mut item) = item else {
+        return Ok(None);
+    };
+    if let Some(generation) = get_cache_generation(conn, project_path)? {
+        item.generation = Some(generation.generation);
+        item.content_hash = Some(generation.content_hash);
+        item.scan_hash = Some(generation.scan_hash);
+        // These are read-only hints for the desktop's next safe generation.
+        item.base_generation = Some(generation.generation);
+        item.base_updated_at = Some(item.updated_at);
+        item.base_tree_hash = Some(item.tree_hash.clone());
+        item.base_graph_hash = Some(crate::cache_maintenance::graph_hash(&item.graph_json));
+    }
+    if item.base_updated_at.is_none() {
+        item.base_updated_at = Some(item.updated_at);
+        item.base_tree_hash = Some(item.tree_hash.clone());
+        item.base_graph_hash = Some(crate::cache_maintenance::graph_hash(&item.graph_json));
+    }
+    item.expected_artifacts_hash = Some(artifact_fingerprint(conn, project_path)?);
+    Ok(Some(item))
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+    .map_err(|e| format!("error comprobando tabla {table}: {e}"))
+}
+
+/// Builds the optimistic review for the existing desktop generation flow.
+/// The frontend supplies the freshly scanned item; status supplies the base
+/// row and artifact fingerprint so concurrent agent writes are still rejected.
+pub fn models_review_for_desktop(item: &CachedDiagram) -> CacheReview {
+    CacheReview {
+        base_generation: item.base_generation,
+        base_updated_at: item.base_updated_at,
+        base_tree_hash: item.base_tree_hash.clone(),
+        base_graph_hash: item.base_graph_hash.clone(),
+        expected_artifacts_hash: item.expected_artifacts_hash.clone(),
+        expected_tree_hash: Some(item.tree_hash.clone()),
+        expected_content_hash: item.content_hash.clone(),
+        expected_scan_hash: item.scan_hash.clone(),
+    }
+}
+
+pub fn get_cache_generation(
+    conn: &Connection,
+    project_path: &str,
+) -> Result<Option<CacheGeneration>, String> {
+    if !table_exists(conn, "cache_generations")? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT project_path, generation, tree_hash, content_hash, scan_hash, created_at \
+         FROM cache_generations WHERE project_path = ?1",
         params![project_path],
         |row| {
-            Ok(CachedDiagram {
+            Ok(CacheGeneration {
                 project_path: row.get(0)?,
-                tree_hash: row.get(1)?,
-                model: row.get(2)?,
-                explanation: row.get(3)?,
-                graph_json: row.get(4)?,
-                mermaid_code: row.get(5)?,
-                source_paths_json: row.get(6)?,
-                updated_at: row.get(7)?,
+                generation: row.get(1)?,
+                tree_hash: row.get(2)?,
+                content_hash: row.get(3)?,
+                scan_hash: row.get(4)?,
+                created_at: row.get(5)?,
             })
         },
     )
     .optional()
-    .map_err(|e| format!("error leyendo diagrama cacheado ({project_path}): {e}"))
+    .map_err(|e| format!("error leyendo generación de caché ({project_path}): {e}"))
+}
+
+pub fn artifact_fingerprint(conn: &Connection, project_path: &str) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    if table_exists(conn, "subsystem_wikis")? {
+        for group_id in list_subsystem_wikis(conn, project_path)? {
+            if let Some(wiki) = get_subsystem_wiki(conn, project_path, &group_id)? {
+                for value in [
+                    wiki.group_id,
+                    wiki.tree_hash,
+                    wiki.model,
+                    wiki.markdown,
+                    wiki.graph_json,
+                    wiki.mermaid_code,
+                    wiki.updated_at.to_string(),
+                    wiki.invalidated.to_string(),
+                    wiki.content_hash.unwrap_or_default(),
+                ] {
+                    hasher.update(value.as_bytes());
+                    hasher.update([0]);
+                }
+            }
+        }
+    }
+    if table_exists(conn, "sequence_flows")? {
+        for flow in list_sequence_flows(conn, project_path)? {
+            for value in [
+                flow.flow_key,
+                flow.query,
+                flow.tree_hash,
+                flow.model,
+                flow.sequence_json,
+                flow.mermaid_code,
+                flow.updated_at.to_string(),
+                flow.invalidated.to_string(),
+                flow.content_hash.unwrap_or_default(),
+            ] {
+                hasher.update(value.as_bytes());
+                hasher.update([0]);
+            }
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn artifact_review(
+    conn: &Connection,
+    project_path: &str,
+    artifact_type: &str,
+    artifact_key: &str,
+) -> Result<(bool, Option<String>), String> {
+    if !table_exists(conn, "cache_artifact_invalidations")? {
+        return Ok((false, None));
+    }
+    conn.query_row(
+        "SELECT invalidated, content_hash FROM cache_artifact_invalidations \
+         WHERE project_path = ?1 AND artifact_type = ?2 AND artifact_key = ?3",
+        params![project_path, artifact_type, artifact_key],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+    )
+    .optional()
+    .map(|value| {
+        value
+            .map(|(invalidated, hash)| (invalidated != 0, hash))
+            .unwrap_or((false, None))
+    })
+    .map_err(|e| format!("error leyendo invalidación de artefacto: {e}"))
+}
+
+pub fn review_artifact(
+    conn: &Connection,
+    project_path: &str,
+    artifact_type: &str,
+    artifact_key: &str,
+    generation: i64,
+    invalidated: bool,
+    content_hash: Option<&str>,
+    updated_at: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO cache_artifact_invalidations \
+         (project_path, artifact_type, artifact_key, generation, invalidated, content_hash, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(project_path, artifact_type, artifact_key) DO UPDATE SET \
+           generation = excluded.generation, invalidated = excluded.invalidated, \
+           content_hash = excluded.content_hash, updated_at = excluded.updated_at",
+        params![project_path, artifact_type, artifact_key, generation, invalidated as i64, content_hash, updated_at],
+    )
+    .map_err(|e| format!("error guardando revisión de artefacto: {e}"))?;
+    Ok(())
 }
 
 pub fn get_instructions(conn: &Connection, project_path: &str) -> Result<String, String> {
@@ -417,18 +644,14 @@ pub fn set_instructions(
             "DELETE FROM project_instructions WHERE project_path = ?1",
             params![project_path],
         )
-        .map_err(|e| {
-            format!("error limpiando instrucciones del proyecto ({project_path}): {e}")
-        })?;
+        .map_err(|e| format!("error limpiando instrucciones del proyecto ({project_path}): {e}"))?;
     } else {
         conn.execute(
             "INSERT INTO project_instructions (project_path, instructions) VALUES (?1, ?2) \
              ON CONFLICT(project_path) DO UPDATE SET instructions = excluded.instructions",
             params![project_path, instructions],
         )
-        .map_err(|e| {
-            format!("error guardando instrucciones del proyecto ({project_path}): {e}")
-        })?;
+        .map_err(|e| format!("error guardando instrucciones del proyecto ({project_path}): {e}"))?;
     }
     Ok(())
 }
@@ -470,34 +693,44 @@ pub fn get_subsystem_wiki(
     project_path: &str,
     group_id: &str,
 ) -> Result<Option<SubsystemWiki>, String> {
-    conn.query_row(
-        "SELECT project_path, group_id, tree_hash, model, markdown, graph_json, \
+    let wiki = conn
+        .query_row(
+            "SELECT project_path, group_id, tree_hash, model, markdown, graph_json, \
          mermaid_code, updated_at \
          FROM subsystem_wikis WHERE project_path = ?1 AND group_id = ?2",
-        params![project_path, group_id],
-        |row| {
-            Ok(SubsystemWiki {
-                project_path: row.get(0)?,
-                group_id: row.get(1)?,
-                tree_hash: row.get(2)?,
-                model: row.get(3)?,
-                markdown: row.get(4)?,
-                graph_json: row.get(5)?,
-                mermaid_code: row.get(6)?,
-                updated_at: row.get(7)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(|e| {
-        format!(
-            "error leyendo wiki de subsistema ({project_path}, {group_id}): {e}"
+            params![project_path, group_id],
+            |row| {
+                Ok(SubsystemWiki {
+                    project_path: row.get(0)?,
+                    group_id: row.get(1)?,
+                    tree_hash: row.get(2)?,
+                    model: row.get(3)?,
+                    markdown: row.get(4)?,
+                    graph_json: row.get(5)?,
+                    mermaid_code: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    invalidated: false,
+                    content_hash: None,
+                })
+            },
         )
-    })
+        .optional()
+        .map_err(|e| {
+            format!("error leyendo wiki de subsistema ({project_path}, {group_id}): {e}")
+        })?;
+    let Some(mut wiki) = wiki else {
+        return Ok(None);
+    };
+    let (invalidated, content_hash) = artifact_review(conn, project_path, "wiki", group_id)?;
+    wiki.invalidated = invalidated;
+    wiki.content_hash = content_hash;
+    Ok(Some(wiki))
 }
 
 pub fn put_subsystem_wiki(conn: &Connection, item: &SubsystemWiki) -> Result<(), String> {
-    conn.execute(
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| format!("error iniciando guardado de wiki: {e}"))?;
+    tx.execute(
         "INSERT INTO subsystem_wikis \
          (project_path, group_id, tree_hash, model, markdown, graph_json, \
           mermaid_code, updated_at) \
@@ -524,32 +757,39 @@ pub fn put_subsystem_wiki(conn: &Connection, item: &SubsystemWiki) -> Result<(),
             item.project_path, item.group_id
         )
     })?;
-    Ok(())
+    if let Some(hash) = item.content_hash.as_deref() {
+        review_artifact(
+            &tx,
+            &item.project_path,
+            "wiki",
+            &item.group_id,
+            0,
+            false,
+            Some(hash),
+            item.updated_at,
+        )?;
+    } else {
+        tx.execute("DELETE FROM cache_artifact_invalidations WHERE project_path = ?1 AND artifact_type = 'wiki' AND artifact_key = ?2", params![item.project_path, item.group_id])
+            .map_err(|e| format!("error limpiando revisión de wiki: {e}"))?;
+    }
+    tx.commit()
+        .map_err(|e| format!("error confirmando wiki: {e}"))
 }
 
-pub fn list_subsystem_wikis(
-    conn: &Connection,
-    project_path: &str,
-) -> Result<Vec<String>, String> {
+pub fn list_subsystem_wikis(conn: &Connection, project_path: &str) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT group_id FROM subsystem_wikis \
              WHERE project_path = ?1 ORDER BY group_id ASC",
         )
-        .map_err(|e| {
-            format!("error preparando listado de wikis ({project_path}): {e}")
-        })?;
+        .map_err(|e| format!("error preparando listado de wikis ({project_path}): {e}"))?;
     let rows = stmt
         .query_map(params![project_path], |row| row.get::<_, String>(0))
-        .map_err(|e| {
-            format!("error leyendo wikis de subsistema ({project_path}): {e}")
-        })?;
+        .map_err(|e| format!("error leyendo wikis de subsistema ({project_path}): {e}"))?;
     let mut group_ids = Vec::new();
     for row in rows {
         group_ids.push(
-            row.map_err(|e| {
-                format!("error leyendo wikis de subsistema ({project_path}): {e}")
-            })?,
+            row.map_err(|e| format!("error leyendo wikis de subsistema ({project_path}): {e}"))?,
         );
     }
     Ok(group_ids)
@@ -578,16 +818,20 @@ pub fn list_sequence_flows(
                 sequence_json: row.get(5)?,
                 mermaid_code: row.get(6)?,
                 updated_at: row.get(7)?,
+                invalidated: false,
+                content_hash: None,
             })
         })
         .map_err(|e| format!("error leyendo flujos de secuencia ({project_path}): {e}"))?;
     let mut flows = Vec::new();
     for row in rows {
-        flows.push(
-            row.map_err(|e| {
-                format!("error leyendo flujos de secuencia ({project_path}): {e}")
-            })?,
-        );
+        let mut flow =
+            row.map_err(|e| format!("error leyendo flujos de secuencia ({project_path}): {e}"))?;
+        let (invalidated, content_hash) =
+            artifact_review(conn, project_path, "flow", &flow.flow_key)?;
+        flow.invalidated = invalidated;
+        flow.content_hash = content_hash;
+        flows.push(flow);
     }
     Ok(flows)
 }
@@ -597,34 +841,44 @@ pub fn get_sequence_flow(
     project_path: &str,
     flow_key: &str,
 ) -> Result<Option<SequenceFlowRecord>, String> {
-    conn.query_row(
-        "SELECT project_path, flow_key, query, tree_hash, model, sequence_json, \
+    let flow = conn
+        .query_row(
+            "SELECT project_path, flow_key, query, tree_hash, model, sequence_json, \
          mermaid_code, updated_at \
          FROM sequence_flows WHERE project_path = ?1 AND flow_key = ?2",
-        params![project_path, flow_key],
-        |row| {
-            Ok(SequenceFlowRecord {
-                project_path: row.get(0)?,
-                flow_key: row.get(1)?,
-                query: row.get(2)?,
-                tree_hash: row.get(3)?,
-                model: row.get(4)?,
-                sequence_json: row.get(5)?,
-                mermaid_code: row.get(6)?,
-                updated_at: row.get(7)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(|e| {
-        format!(
-            "error leyendo flujo de secuencia ({project_path}, {flow_key}): {e}"
+            params![project_path, flow_key],
+            |row| {
+                Ok(SequenceFlowRecord {
+                    project_path: row.get(0)?,
+                    flow_key: row.get(1)?,
+                    query: row.get(2)?,
+                    tree_hash: row.get(3)?,
+                    model: row.get(4)?,
+                    sequence_json: row.get(5)?,
+                    mermaid_code: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    invalidated: false,
+                    content_hash: None,
+                })
+            },
         )
-    })
+        .optional()
+        .map_err(|e| {
+            format!("error leyendo flujo de secuencia ({project_path}, {flow_key}): {e}")
+        })?;
+    let Some(mut flow) = flow else {
+        return Ok(None);
+    };
+    let (invalidated, content_hash) = artifact_review(conn, project_path, "flow", flow_key)?;
+    flow.invalidated = invalidated;
+    flow.content_hash = content_hash;
+    Ok(Some(flow))
 }
 
 pub fn put_sequence_flow(conn: &Connection, item: &SequenceFlowRecord) -> Result<(), String> {
-    conn.execute(
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| format!("error iniciando guardado de flujo: {e}"))?;
+    tx.execute(
         "INSERT INTO sequence_flows \
          (project_path, flow_key, query, tree_hash, model, sequence_json, \
           mermaid_code, updated_at) \
@@ -650,7 +904,23 @@ pub fn put_sequence_flow(conn: &Connection, item: &SequenceFlowRecord) -> Result
             item.project_path, item.flow_key
         )
     })?;
-    Ok(())
+    if let Some(hash) = item.content_hash.as_deref() {
+        review_artifact(
+            &tx,
+            &item.project_path,
+            "flow",
+            &item.flow_key,
+            0,
+            false,
+            Some(hash),
+            item.updated_at,
+        )?;
+    } else {
+        tx.execute("DELETE FROM cache_artifact_invalidations WHERE project_path = ?1 AND artifact_type = 'flow' AND artifact_key = ?2", params![item.project_path, item.flow_key])
+            .map_err(|e| format!("error limpiando revisión de flujo: {e}"))?;
+    }
+    tx.commit()
+        .map_err(|e| format!("error confirmando flujo: {e}"))
 }
 
 pub fn delete_sequence_flow(
@@ -663,9 +933,7 @@ pub fn delete_sequence_flow(
         params![project_path, flow_key],
     )
     .map_err(|e| {
-        format!(
-            "error eliminando flujo de secuencia ({project_path}, {flow_key}): {e}"
-        )
+        format!("error eliminando flujo de secuencia ({project_path}, {flow_key}): {e}")
     })?;
     Ok(())
 }
@@ -674,6 +942,33 @@ pub fn delete_sequence_flow(
 /// Las filas existentes quedan en la generación 0, que es la generación
 /// implícita de un proyecto sin fila en `project_chat_generations`, así que
 /// el historial previo sigue visible sin reescribir datos.
+fn migrate_cache_artifact_reviews(conn: &Connection) -> Result<(), String> {
+    if !table_exists(conn, "cache_artifact_invalidations")? {
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(cache_artifact_invalidations)")
+        .map_err(|e| format!("error leyendo esquema de reviews: {e}"))?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("error leyendo columnas de reviews: {e}"))?;
+    let mut has_content_hash = false;
+    for column in columns {
+        if column.map_err(|e| format!("error leyendo columna de reviews: {e}"))? == "content_hash" {
+            has_content_hash = true;
+        }
+    }
+    drop(stmt);
+    if !has_content_hash {
+        conn.execute(
+            "ALTER TABLE cache_artifact_invalidations ADD COLUMN content_hash TEXT",
+            [],
+        )
+        .map_err(|e| format!("error migrando reviews de artefactos: {e}"))?;
+    }
+    Ok(())
+}
+
 fn migrate_chat_generations(conn: &Connection) -> Result<(), String> {
     for table in ["project_chats", "project_chat_memory"] {
         let mut stmt = conn
@@ -967,6 +1262,7 @@ mod tests {
             mermaid_code: "flowchart TD".to_string(),
             source_paths_json: "[]".to_string(),
             updated_at: 1_700_000_000,
+            ..Default::default()
         }
     }
 
@@ -1102,14 +1398,20 @@ mod tests {
 
         let item = sample_diagram("/projects/demo", "abc123");
         put_diagram(&conn, &item).unwrap();
-        assert_eq!(
-            get_diagram(&conn, "/projects/demo").unwrap(),
-            Some(item.clone())
-        );
+        let loaded = get_diagram(&conn, "/projects/demo").unwrap().unwrap();
+        // Review metadata is derived on reads and is not part of the legacy
+        // row equality contract.
+        assert_eq!(loaded.project_path, item.project_path);
+        assert_eq!(loaded.tree_hash, item.tree_hash);
+        assert_eq!(loaded.graph_json, item.graph_json);
+        assert_eq!(loaded.updated_at, item.updated_at);
+        assert_eq!(loaded.generation, None);
 
         let updated = sample_diagram("/projects/demo", "def456");
         put_diagram(&conn, &updated).unwrap();
-        assert_eq!(get_diagram(&conn, "/projects/demo").unwrap(), Some(updated));
+        let loaded = get_diagram(&conn, "/projects/demo").unwrap().unwrap();
+        assert_eq!(loaded.tree_hash, updated.tree_hash);
+        assert_eq!(loaded.updated_at, updated.updated_at);
     }
 
     #[test]
@@ -1119,8 +1421,7 @@ mod tests {
 
         assert_eq!(get_instructions(&conn, "/projects/demo").unwrap(), "");
 
-        set_instructions(&conn, "/projects/demo", "Ignora tests, enfócate en src/")
-            .unwrap();
+        set_instructions(&conn, "/projects/demo", "Ignora tests, enfócate en src/").unwrap();
         assert_eq!(
             get_instructions(&conn, "/projects/demo").unwrap(),
             "Ignora tests, enfócate en src/"
@@ -1140,6 +1441,7 @@ mod tests {
             graph_json: "{}".to_string(),
             mermaid_code: "flowchart TD".to_string(),
             updated_at: 1_700_000_000,
+            ..Default::default()
         }
     }
 
@@ -1214,6 +1516,7 @@ mod tests {
             sequence_json: "{}".to_string(),
             mermaid_code: "sequenceDiagram".to_string(),
             updated_at,
+            ..Default::default()
         }
     }
 

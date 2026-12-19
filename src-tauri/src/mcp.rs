@@ -777,6 +777,7 @@ mod tests {
                 mermaid_code: "graph TD".into(),
                 source_paths_json: "[]".into(),
                 updated_at: 42,
+                ..Default::default()
             },
         )
         .unwrap();

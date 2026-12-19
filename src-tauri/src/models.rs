@@ -74,6 +74,12 @@ pub struct FileEntry {
     pub path: String,
     pub size: u64,
     pub is_dir: bool,
+    /// Nanoseconds since Unix epoch. The content hash is authoritative when
+    /// comparing snapshots; mtime also protects optimistic write reviews.
+    #[serde(default)]
+    pub mtime_ns: i64,
+    #[serde(default)]
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +88,12 @@ pub struct ProjectScan {
     pub project_path: String,
     pub project_name: String,
     pub tree_hash: String,
+    /// Content-only fingerprint: mtime-only touches do not stale a cache.
+    #[serde(default)]
+    pub content_hash: String,
+    /// Review fingerprint including precise mtimes, used for safe writes.
+    #[serde(default)]
+    pub scan_hash: String,
     pub files: Vec<FileEntry>,
     pub readme: Option<String>,
     pub readme_path: Option<String>,
@@ -89,7 +101,28 @@ pub struct ProjectScan {
     pub total_files_scanned: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CacheReview {
+    #[serde(default)]
+    pub base_generation: Option<i64>,
+    #[serde(default)]
+    pub base_updated_at: Option<i64>,
+    #[serde(default)]
+    pub base_tree_hash: Option<String>,
+    #[serde(default)]
+    pub base_graph_hash: Option<String>,
+    #[serde(default)]
+    pub expected_artifacts_hash: Option<String>,
+    #[serde(default)]
+    pub expected_tree_hash: Option<String>,
+    #[serde(default)]
+    pub expected_content_hash: Option<String>,
+    #[serde(default)]
+    pub expected_scan_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedDiagram {
     pub project_path: String,
@@ -100,9 +133,40 @@ pub struct CachedDiagram {
     pub mermaid_code: String,
     pub source_paths_json: String,
     pub updated_at: i64,
+    /// Present when this row has a maintenance snapshot. Legacy rows return
+    /// `None` and remain readable without migrating the database on reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_hash: Option<String>,
+    /// Base row captured before desktop/agent analysis (not serialized into
+    /// the legacy diagrams_cache table; used by the shared safe save path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_generation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_tree_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_graph_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_artifacts_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheGeneration {
+    pub project_path: String,
+    pub generation: i64,
+    pub tree_hash: String,
+    pub content_hash: String,
+    pub scan_hash: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SequenceFlowRecord {
     pub project_path: String,
@@ -113,9 +177,15 @@ pub struct SequenceFlowRecord {
     pub sequence_json: String,
     pub mermaid_code: String,
     pub updated_at: i64,
+    /// Selective invalidation maintained by cache updates. Legacy caches use
+    /// tree-hash comparison in the frontend when this flag is unavailable.
+    #[serde(default)]
+    pub invalidated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubsystemWiki {
     pub project_path: String,
@@ -126,6 +196,10 @@ pub struct SubsystemWiki {
     pub graph_json: String,
     pub mermaid_code: String,
     pub updated_at: i64,
+    #[serde(default)]
+    pub invalidated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

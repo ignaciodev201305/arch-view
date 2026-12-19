@@ -16,7 +16,7 @@ Aplicación de escritorio **local y privada** para generar diagramas de arquitec
 - **Chat con agente local (`src/harness/`)**: pestaña **Preguntar** en el panel derecho con herramientas locales de solo lectura (`search_code`, `read_file`, `get_references`), selector rápido de proveedor/modelo (**Mistral AI** / **OpenRouter**) en el propio chat, ventana de 3 turnos con memoria compacta persistida en SQLite, citas clicables al editor y drawer **Traza** con métricas locales (herramientas, latencia, archivos leídos, secretos redactados y tokens).
 - **Auditoría previa de privacidad**: `AuditModal` con pestañas del payload exacto y redacción automática de secretos (`redactSecrets`). Caché SQLite con invalidación automática por `tree_hash`.
 - **Buscador rápido `Ctrl+K`** con zoom automático al nodo, exportación a PNG y copia del código `.mmd`.
-- **Integración con agentes de coding (`arch-view-cli`, MCP y Skill)**: binario Rust de solo lectura sobre la caché SQLite (`~/.local/share/diagram-projects/cache.db`) que expone subcomandos CLI (`projects`, `map`, `component`, `wiki`, `flows`, `health`), un servidor MCP JSON-RPC 2.0 sobre `stdio` (`arch-view-cli mcp`) con seis herramientas, incluida `arch_health` para el mismo informe determinista de salud estructural (`--god-threshold`, por defecto 10), y la skill lista en [`skills/arch-view/SKILL.md`](skills/arch-view/SKILL.md).
+- **Integración con agentes de coding (`arch-view-cli`, MCP y Skills)**: binario Rust sobre la caché SQLite (`~/.local/share/diagram-projects/cache.db`) con consultas de solo lectura (`projects`, `map`, `component`, `wiki`, `flows`, `health`) y mantenimiento determinista (`cache status/diff/validate/create/update`). El servidor MCP JSON-RPC 2.0 sobre `stdio` (`arch-view-cli mcp`) sigue siendo de solo lectura con seis herramientas, incluida `arch_health`. Skills independientes para [consultas arquitectónicas](skills/arch-view/SKILL.md) y [mantenimiento incremental por el agente](skills/arch-view-cache/SKILL.md), sin llamadas a LLM externos para mantener la caché.
 
 ## Requisitos
 
@@ -62,14 +62,51 @@ arch-view-cli component <ruta_o_nombre> .
 arch-view-cli wiki [group_id] .
 arch-view-cli flows [flow_key] . [--format markdown|mermaid]
 arch-view-cli health [ruta] [--format markdown|json] [--god-threshold N]
-arch-view-cli mcp    # servidor MCP JSON-RPC 2.0 sobre stdio (6 herramientas, incl. arch_health)
+arch-view-cli cache status [ruta]
+arch-view-cli cache diff [ruta]
+arch-view-cli cache validate [ruta] --input graph.json [--mermaid] [--graph]
+arch-view-cli cache create [ruta] --input request.json
+arch-view-cli cache update [ruta] --input request.json
+arch-view-cli mcp    # servidor MCP JSON-RPC 2.0 de solo lectura sobre stdio (6 herramientas)
 ```
 
 Para que tus agentes de coding usen el CLI automáticamente, enlaza la skill incluida:
 
 ```bash
 ln -s "$(pwd)/skills/arch-view" ~/.agents/skills/arch-view
+ln -s "$(pwd)/skills/arch-view-cache" ~/.agents/skills/arch-view-cache
 ```
+
+### Cachés creadas por agentes y actualización incremental
+
+El agente de coding realiza el análisis arquitectónico; ArchView aporta escaneo determinista, snapshots SHA-256 por archivo, diffs acotados, validación del grafo, generación Mermaid y escrituras SQLite transaccionales. Estos comandos no llaman a un LLM ni leen credenciales de proveedores.
+
+```bash
+# 1. Consulta el estado y conserva el token review devuelto.
+arch-view-cli cache status . > /tmp/arch-status.json
+
+# 2a. Para una caché nueva, analiza el proyecto y envía un ArchitectureGraph
+# completo envuelto con el token review exacto (ver skills/arch-view-cache/SKILL.md).
+arch-view-cli cache validate . --input graph.json --mermaid
+arch-view-cli cache create . --input create-request.json
+
+# 2b. Para una caché existente, inspecciona solo el impacto relevante.
+arch-view-cli cache diff . > /tmp/arch-diff.json
+arch-view-cli component api .
+
+# 3. Valida y persiste un patch pequeño, un grafo completo revisado o
+# snapshotOnly tras verificar que no hay impacto arquitectónico.
+arch-view-cli cache validate . --input update-request.json
+arch-view-cli cache update . --input update-request.json
+arch-view-cli cache status .
+arch-view-cli health . --format json
+```
+
+`create` nunca sobrescribe una caché existente. `update` acepta `graph`, `patch` o un `snapshotOnly` / `mode: "snapshot"` explícito; campos desconocidos, parches sin cambios efectivos y eliminaciones no revisadas de IDs existentes de nodos/grupos (declara bajas intencionales en `removeIds`) se rechazan sin mutar SQLite. Toda escritura exige el `review` exacto devuelto por `status`/`diff`. La escritura vuelve a escanear dentro de `BEGIN IMMEDIATE` y rechaza cambios del proyecto o escrituras concurrentes de caché/artefactos en lugar de sobrescribirlos. Grafo, generación, snapshot e invalidaciones se confirman o revierten juntos.
+
+Los snapshots guardan ruta relativa, tamaño, mtime en nanosegundos y SHA-256 del contenido —nunca texto fuente— y reutilizan las protecciones de `.gitignore`, archivos sensibles, directorios gestionados y symlinks. Funcionan con o sin Git. `treeHash` conserva compatibilidad legacy; `contentHash` detecta edición real y `scanHash` protege la revisión. Las cachés anteriores siguen leyéndose: `baselineRequired: true` indica que hace falta una revisión inicial con `$arch-view-cache` antes de diffs incrementales fiables.
+
+Las wikis y los flujos se marcan selectivamente como invalidados sin borrarlos, y los artefactos obsoletos se señalizan en las salidas CLI y MCP de `wiki` y `flows` sin romper Markdown ni Mermaid. Los artefactos no afectados o revisados válidos pueden conservarse con `artifacts.preserve` (no se pueden marcar como vigentes artefactos ya obsoletos o sin evidencia); consulta la skill de mantenimiento para `patch`, `removeIds`, `snapshotOnly`, `baselineReviewed`, esquemas de entrada/salida y limitaciones. MCP permanece en solo lectura en esta versión.
 
 ## Estructura del proyecto
 
@@ -88,13 +125,15 @@ src/
 ├── hooks/                   # use-diagram, use-project-chat, use-viewport
 └── types.ts
 
-skills/arch-view/
-└── SKILL.md                 # Skill para agentes de coding (CLI arch-view-cli)
+skills/
+├── arch-view/SKILL.md       # Consultas arquitectónicas de solo lectura
+└── arch-view-cache/SKILL.md # Creación y actualización incremental por agentes
 
 src-tauri/src/
 ├── lib.rs                   # Comandos Tauri y punto de entrada del backend
 ├── main.rs
 ├── bin/arch_view_cli.rs     # Binario CLI + servidor MCP stdio
+├── cache_maintenance.rs     # Snapshots, diff, validación y escrituras atómicas
 ├── arch_query.rs            # Motor de consultas de solo lectura sobre cache.db
 ├── mcp.rs                   # Servidor MCP JSON-RPC 2.0 sobre stdio
 ├── scanner.rs               # Escaneo y búsqueda de código respetando .gitignore

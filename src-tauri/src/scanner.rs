@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -153,13 +154,34 @@ pub(crate) fn is_excluded_resolved_path(canonical_root: &Path, canonical: &Path)
         || is_resolved_gitignored(canonical_root, canonical)
 }
 
-fn mtime_secs(path: &Path) -> i64 {
-    std::fs::metadata(path)
+fn mtime_ns(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
         .ok()
-        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+/// Hashes the opened, confined file rather than trusting a path reopened later.
+/// No source bytes are returned or persisted; only the digest enters a snapshot.
+pub fn hash_confined_file(
+    canonical_root: &Path,
+    canonical: &Path,
+    managed_dirs: &[PathBuf],
+) -> Option<String> {
+    let file = crate::files::open_confined_file(canonical_root, canonical, managed_dirs, u64::MAX)?;
+    let mut reader = file.take(u64::MAX);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Some(hex::encode(hasher.finalize()))
 }
 
 fn compute_tree_hash(entries: &[(String, u64, i64)]) -> String {
@@ -170,6 +192,32 @@ fn compute_tree_hash(entries: &[(String, u64, i64)]) -> String {
         hasher.update(size.to_string().as_bytes());
         hasher.update([0u8]);
         hasher.update(mtime.to_string().as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn compute_content_hash(files: &[FileEntry]) -> String {
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update(file.path.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(file.content_hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn compute_scan_hash(files: &[FileEntry]) -> String {
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update(file.path.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(file.size.to_string().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(file.mtime_ns.to_string().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(file.content_hash.as_bytes());
         hasher.update(b"\n");
     }
     hex::encode(hasher.finalize())
@@ -249,7 +297,7 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
             }
         });
 
-    let mut included: Vec<(String, u64, i64)> = Vec::new();
+    let mut included: Vec<FileEntry> = Vec::new();
     let mut excluded_sensitive_count: usize = 0;
     let mut total_files_scanned: usize = 0;
     let mut seen_files: HashSet<String> = HashSet::new();
@@ -317,19 +365,31 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
         if !metadata.is_file() {
             continue;
         }
-        included.push((rel, metadata.len(), mtime_secs(&canonical)));
+        let content_hash = match hash_confined_file(&canonical_root, &canonical, managed_dirs) {
+            Some(hash) => hash,
+            None => continue,
+        };
+        included.push(FileEntry {
+            path: rel,
+            size: metadata.len(),
+            is_dir: false,
+            mtime_ns: mtime_ns(&metadata),
+            content_hash,
+        });
     }
 
-    included.sort_by(|a, b| a.0.cmp(&b.0));
-    let tree_hash = compute_tree_hash(&included);
-    let files: Vec<FileEntry> = included
+    included.sort_by(|a, b| a.path.cmp(&b.path));
+    // Keep tree_hash byte-for-byte compatible with existing caches. New
+    // generations additionally persist content_hash (content only) and
+    // scan_hash (content + precise metadata for optimistic write reviews).
+    let legacy_entries: Vec<(String, u64, i64)> = included
         .iter()
-        .map(|(path, size, _)| FileEntry {
-            path: path.clone(),
-            size: *size,
-            is_dir: false,
-        })
+        .map(|file| (file.path.clone(), file.size, file.mtime_ns / 1_000_000_000))
         .collect();
+    let tree_hash = compute_tree_hash(&legacy_entries);
+    let content_hash = compute_content_hash(&included);
+    let scan_hash = compute_scan_hash(&included);
+    let files = included;
 
     let (readme, readme_path) = find_readme(project_path, &canonical_root, &files, managed_dirs);
 
@@ -343,6 +403,8 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
         project_path: project_path.to_string_lossy().into_owned(),
         project_name,
         tree_hash,
+        content_hash,
+        scan_hash,
         files,
         readme,
         readme_path,
@@ -447,8 +509,7 @@ pub fn list_projects_in_root_with_exclusions(
         let read_dir = std::fs::read_dir(root_dir)
             .map_err(|e| format!("no se pudo leer {}: {e}", root_dir.display()))?;
         for entry in read_dir {
-            let entry =
-                entry.map_err(|e| format!("error leyendo {}: {e}", root_dir.display()))?;
+            let entry = entry.map_err(|e| format!("error leyendo {}: {e}", root_dir.display()))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
@@ -482,7 +543,15 @@ pub fn list_projects_in_root_with_exclusions(
             None => (CacheStatus::None, None),
             Some(cached) => {
                 let current = compute_tree_hash_and_scan_with_exclusions(&path, managed_dirs)?;
-                let status = if current.tree_hash == cached.tree_hash {
+                let status = if let Some(content_hash) = cached.content_hash.as_deref() {
+                    if content_hash == current.content_hash {
+                        CacheStatus::Fresh
+                    } else {
+                        CacheStatus::Stale
+                    }
+                } else if current.tree_hash == cached.tree_hash {
+                    // Legacy row: retain the old freshness behavior. The
+                    // maintenance status separately reports baselineRequired.
                     CacheStatus::Fresh
                 } else {
                     CacheStatus::Stale
@@ -724,8 +793,10 @@ pub fn search_project_code_with_exclusions(
             } else {
                 None
             };
-            let sensitive_line =
-                in_private_key_block || begins_block || open_secret_quote.is_some() || opens_quoted.is_some();
+            let sensitive_line = in_private_key_block
+                || begins_block
+                || open_secret_quote.is_some()
+                || opens_quoted.is_some();
             if begins_block {
                 in_private_key_block = true;
             }
@@ -881,6 +952,7 @@ mod tests {
                 mermaid_code: "flowchart TD".to_string(),
                 source_paths_json: "[]".to_string(),
                 updated_at: 42,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -908,7 +980,10 @@ mod tests {
     fn search_project_code_finds_matches_and_skips_sensitive() {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("demo");
-        write(&proj.join("src/auth.ts"), "export function loginUser() {\n  return true;\n}\n");
+        write(
+            &proj.join("src/auth.ts"),
+            "export function loginUser() {\n  return true;\n}\n",
+        );
         write(&proj.join(".env"), "LOGIN_SECRET=loginUser\n");
         write(&proj.join("src/bin.dat"), "loginUser\0binary");
 
@@ -1003,14 +1078,21 @@ mod tests {
             crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
         let scan = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
         let found = paths(&scan);
-        assert_eq!(found, HashSet::from(["src/main.rs".to_string()]), "{found:?}");
+        assert_eq!(
+            found,
+            HashSet::from(["src/main.rs".to_string()]),
+            "{found:?}"
+        );
 
         // Cambiar solo el almacén no altera el hash; cambiar el proyecto sí.
         let before = scan.tree_hash.clone();
         write(&store.join(".mistral_key"), "SYNTHETIC-STORE-MARKER-2\n");
         let after_store = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
         assert_eq!(after_store.tree_hash, before);
-        write(&proj.join("src/main.rs"), "fn main() { println!(\"x\"); }\n");
+        write(
+            &proj.join("src/main.rs"),
+            "fn main() { println!(\"x\"); }\n",
+        );
         let after_src = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
         assert_ne!(after_src.tree_hash, before);
     }
@@ -1023,11 +1105,7 @@ mod tests {
         let store = synthetic_store(&proj);
         write(&proj.join("src/main.rs"), "fn main() {}\n");
         write(&store.join(".mistral_key"), "SYNTHETIC-STORE-MARKER\n");
-        std::os::unix::fs::symlink(
-            store.join(".mistral_key"),
-            proj.join("src/alias.rs"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(store.join(".mistral_key"), proj.join("src/alias.rs")).unwrap();
 
         let managed =
             crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
@@ -1062,8 +1140,9 @@ mod tests {
 
         let managed =
             crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
-        let hits = search_project_code_with_exclusions(&proj, "ManagedNeedleSynthetic", 10, &managed)
-            .unwrap();
+        let hits =
+            search_project_code_with_exclusions(&proj, "ManagedNeedleSynthetic", 10, &managed)
+                .unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].path, "src/auth.ts");
         assert!(
@@ -1084,8 +1163,9 @@ mod tests {
 
         let managed =
             crate::cache::effective_managed_data_dirs_for_secret(&store.join(".mistral_key"));
-        let hits = search_project_code_with_exclusions(&proj, "ManagedNeedleSynthetic", 10, &managed)
-            .unwrap();
+        let hits =
+            search_project_code_with_exclusions(&proj, "ManagedNeedleSynthetic", 10, &managed)
+                .unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].path, "src/auth.ts");
     }
@@ -1139,7 +1219,11 @@ mod tests {
         let managed = crate::cache::effective_managed_data_dirs_for_secret(&secret_path);
         let scan = compute_tree_hash_and_scan_with_exclusions(&proj, &managed).unwrap();
         let found = paths(&scan);
-        assert_eq!(found, HashSet::from(["src/main.rs".to_string()]), "{found:?}");
+        assert_eq!(
+            found,
+            HashSet::from(["src/main.rs".to_string()]),
+            "{found:?}"
+        );
     }
 
     #[test]
@@ -1266,16 +1350,10 @@ mod tests {
             proj.join("src/alias-node.txt"),
         )
         .unwrap();
-        std::os::unix::fs::symlink(
-            proj.join("ignored.txt"),
-            proj.join("src/alias-ignored.txt"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            proj.join("src/real.txt"),
-            proj.join("src/alias-real.txt"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(proj.join("ignored.txt"), proj.join("src/alias-ignored.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(proj.join("src/real.txt"), proj.join("src/alias-real.txt"))
+            .unwrap();
 
         // Escaneo: el destino excluido no aparece directo ni por alias.
         let scan = compute_tree_hash_and_scan(&proj).unwrap();
@@ -1324,11 +1402,9 @@ mod tests {
         let keys: HashSet<&str> = files.keys().map(String::as_str).collect();
         assert_eq!(keys, HashSet::from(["src/real.txt", "src/alias-real.txt"]));
         assert!(
-            !files
-                .values()
-                .any(|v| v.contains("EnvPolicyNeedle")
-                    || v.contains("NodePolicyNeedle")
-                    || v.contains("IgnoredPolicyNeedle")),
+            !files.values().any(|v| v.contains("EnvPolicyNeedle")
+                || v.contains("NodePolicyNeedle")
+                || v.contains("IgnoredPolicyNeedle")),
             "{files:?}"
         );
         assert_eq!(

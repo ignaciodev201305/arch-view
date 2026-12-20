@@ -205,19 +205,33 @@ async fn list_provider_models(
 }
 
 #[tauri::command]
-fn list_projects(
+async fn list_projects(
     state: State<'_, DbState>,
     root_dir: String,
 ) -> Result<Vec<ProjectSummary>, String> {
     let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
-    let conn = lock_conn(&state)?;
-    scanner::list_projects_in_root_with_exclusions(Path::new(&root_dir), &conn, &managed_dirs)
+    let conn = std::sync::Arc::clone(&state.conn);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = conn
+            .lock()
+            .map_err(|_| "estado de base de datos envenenado".to_string())?;
+        scanner::list_projects_in_root_with_exclusions(Path::new(&root_dir), &conn, &managed_dirs)
+    })
+    .await
+    .map_err(|e| format!("Error interno listando proyectos: {e}"))?
 }
 
 #[tauri::command]
-fn scan_project(state: State<'_, DbState>, project_path: String) -> Result<ProjectScan, String> {
+async fn scan_project(
+    state: State<'_, DbState>,
+    project_path: String,
+) -> Result<ProjectScan, String> {
     let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
-    scanner::compute_tree_hash_and_scan_with_exclusions(Path::new(&project_path), &managed_dirs)
+    tauri::async_runtime::spawn_blocking(move || {
+        scanner::compute_tree_hash_and_scan_with_exclusions(Path::new(&project_path), &managed_dirs)
+    })
+    .await
+    .map_err(|e| format!("Error interno escaneando proyecto: {e}"))?
 }
 
 #[tauri::command]
@@ -287,18 +301,35 @@ fn cache_put(state: State<'_, DbState>, item: CachedDiagram) -> Result<CachedDia
 }
 
 #[tauri::command]
-fn cache_status(
+async fn cache_status(
     project_path: String,
     state: State<'_, DbState>,
 ) -> Result<CacheStatusReport, String> {
-    let conn = lock_conn(&state)?;
-    cache_maintenance::status(&conn, &project_path)
+    let conn = std::sync::Arc::clone(&state.conn);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = conn
+            .lock()
+            .map_err(|_| "estado de base de datos envenenado".to_string())?;
+        cache_maintenance::status(&conn, &project_path)
+    })
+    .await
+    .map_err(|e| format!("Error interno consultando estado de caché: {e}"))?
 }
 
 #[tauri::command]
-fn cache_diff(project_path: String, state: State<'_, DbState>) -> Result<CacheDiffReport, String> {
-    let conn = lock_conn(&state)?;
-    cache_maintenance::diff(&conn, &project_path)
+async fn cache_diff(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<CacheDiffReport, String> {
+    let conn = std::sync::Arc::clone(&state.conn);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = conn
+            .lock()
+            .map_err(|_| "estado de base de datos envenenado".to_string())?;
+        cache_maintenance::diff(&conn, &project_path)
+    })
+    .await
+    .map_err(|e| format!("Error interno consultando diff de caché: {e}"))?
 }
 
 #[tauri::command]
@@ -497,7 +528,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DbState {
-            conn: Mutex::new(conn),
+            conn: std::sync::Arc::new(Mutex::new(conn)),
             secret_path,
         })
         .invoke_handler(tauri::generate_handler![

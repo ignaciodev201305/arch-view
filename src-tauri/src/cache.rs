@@ -15,7 +15,7 @@ use crate::models::{
 };
 
 pub struct DbState {
-    pub conn: Mutex<Connection>,
+    pub conn: std::sync::Arc<Mutex<Connection>>,
     pub secret_path: PathBuf,
 }
 

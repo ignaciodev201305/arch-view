@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
+  BaseEdge,
+  SmoothStepEdge,
+  type EdgeProps,
   BackgroundVariant,
   Controls,
   Handle,
@@ -31,6 +34,7 @@ import {
   type ArchHealthReport,
   type ArchNodeHealthKind,
 } from "../core";
+import { placeEdgeLabels } from "../core/edge-labels";
 import { useI18n, type MessageKey } from "../i18n";
 import type { ArchitectureGraph, NodeShape } from "../types";
 
@@ -184,6 +188,44 @@ const nodeTypes = {
   archNode: ArchComponentNode,
 };
 
+function ArchitectureEdge(props: EdgeProps<FlowEdge>) {
+  const { data, sourceX, sourceY, targetX, targetY } = props;
+  const points = data?.points;
+  const first = points?.[0];
+  const last = points?.at(-1);
+  // El centro del Handle y el extremo de la flecha difieren unos píxeles.
+  // Nunca reutilizar un trazado si React Flow ha desplazado los extremos.
+  const aligned = first && last &&
+    Math.abs(first.x - sourceX) < 1 && Math.abs(first.y - sourceY) <= 6 &&
+    Math.abs(last.x - targetX) < 1 && Math.abs(last.y - targetY) <= 6;
+  const label = data?.labelPosition;
+  return (
+    <g>
+      {data?.edge.label && <title>{data.edge.label}</title>}
+      {aligned && points ? (
+        <BaseEdge
+          id={props.id}
+          path={points.map((p, i) => (i ? "L" : "M") + p.x + " " + p.y).join(" ")}
+          style={{ ...props.style, strokeLinejoin: "round" }}
+          markerEnd={props.markerEnd}
+          interactionWidth={props.interactionWidth}
+          label={label ? props.label : undefined}
+          labelX={label?.x}
+          labelY={label?.y}
+          labelStyle={props.labelStyle}
+          labelBgStyle={props.labelBgStyle}
+          labelBgPadding={props.labelBgPadding}
+          labelBgBorderRadius={props.labelBgBorderRadius}
+        />
+      ) : (
+        <SmoothStepEdge {...props} label={undefined} />
+      )}
+    </g>
+  );
+}
+
+const edgeTypes = { architecture: ArchitectureEdge };
+
 /** Pill-style label options shared by every architecture edge. */
 function edgeLabelOptions(highlighted: boolean) {
   return {
@@ -258,6 +300,12 @@ function FlowCanvasInner({
     });
   }, [focusRequest, fitView]);
 
+  const [zoomedOut, setZoomedOut] = useState(false);
+  const measureLabel = useMemo(() => {
+    const context = document.createElement("canvas").getContext("2d");
+    if (context) context.font = "500 11px " + getComputedStyle(document.body).fontFamily;
+    return (text: string) => context?.measureText(text).width ?? text.length * 8;
+  }, []);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
 
   // Resaltado interactivo: seleccionado + vecinos + aristas incidentes;
@@ -266,7 +314,7 @@ function FlowCanvasInner({
   // Con la vista de salud activa se suman los hallazgos (ciclo > selección/hover
   // > god module) y el resto se atenúa.
   const { displayNodes, displayEdges } = useMemo(() => {
-    const hideIdleLabels = layout.edges.length > 18;
+    const hideIdleLabels = zoomedOut || layout.edges.length > 18;
 
     const healthKindByNode = new Map<string, ArchNodeHealthKind>();
     const cycleEdgeKeys = new Set<string>();
@@ -356,16 +404,15 @@ function FlowCanvasInner({
         opacity = 1;
       }
 
-      const showLabel =
-        isCycleEdge ||
-        active ||
-        (!hideIdleLabels && !(healthMode && !isGodEdge) && !selectedNodeId) ||
-        (isGodEdge && !hideIdleLabels);
+      const showLabel = hovered || (!zoomedOut && (
+        isCycleEdge || active || (!hideIdleLabels && !selectedNodeId && (!healthMode || isGodEdge))
+      ));
 
       return {
         ...edge,
+        type: "architecture",
         label: showLabel ? edge.label : undefined,
-        zIndex: isCycleEdge || active ? 20 : 0,
+        zIndex: isCycleEdge || active ? 2 : 0,
         animated: isCycleEdge || active,
         style: {
           stroke,
@@ -383,22 +430,33 @@ function FlowCanvasInner({
       };
     });
 
+    const positions = placeEdgeLabels(nodes, edges, hoveredEdgeId, measureLabel);
+    for (const edge of edges) {
+      if (edge.data) edge.data = { ...edge.data, labelPosition: positions.get(edge.id) };
+    }
     return { displayNodes: nodes, displayEdges: edges };
-  }, [layout, selectedNodeId, hoveredEdgeId, healthMode, healthReport]);
+  }, [layout, selectedNodeId, hoveredEdgeId, healthMode, healthReport, zoomedOut, measureLabel]);
 
   return (
     <ReactFlow
       nodes={displayNodes}
       edges={displayEdges}
       nodeTypes={nodeTypes}
-      onNodeClick={(_, node) => onNodeSelect(node.id)}
+      edgeTypes={edgeTypes}
+      zIndexMode="manual"
+      onNodeClick={(_, node) => {
+        if (node.type === "archNode") onNodeSelect(node.id);
+      }}
       onEdgeMouseEnter={(_, edge) => setHoveredEdgeId(edge.id)}
       onEdgeMouseLeave={() => setHoveredEdgeId(null)}
       onPaneClick={() => onNodeSelect(null)}
       onInit={(instance) => {
         if (flowApiRef) flowApiRef.current = instance as unknown as ReactFlowInstance;
       }}
-      onMove={(_, viewport) => onZoomChange?.(viewport.zoom)}
+      onMove={(_, viewport) => {
+        setZoomedOut(viewport.zoom < 0.65);
+        onZoomChange?.(viewport.zoom);
+      }}
       fitView
       minZoom={0.1}
       maxZoom={2.5}

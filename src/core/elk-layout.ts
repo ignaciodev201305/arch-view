@@ -1,4 +1,5 @@
 import ELK from 'elkjs/lib/elk.bundled.js';
+import { routeEdges } from './edge-routing';
 import type { ElkNode } from 'elkjs/lib/elk.bundled.js';
 import type { Edge, Node } from '@xyflow/react';
 import type { ArchitectureGraph, DiagramEdge, DiagramNode } from '../types';
@@ -28,6 +29,8 @@ export type ArchComponentNodeData = {
 
 export type ArchEdgeData = {
   edge: ArchEdge;
+  points?: { x: number; y: number }[];
+  labelPosition?: { x: number; y: number };
 };
 
 export type ArchGroupFlowNode = Node<ArchGroupNodeData, 'archGroup'>;
@@ -49,7 +52,55 @@ const GROUP_PADDING_TOP = 56;
 const GROUP_MIN_WIDTH = 300;
 const GROUP_EMPTY_HEIGHT = 140;
 
+const GROUP_INSET = 28;
+const GROUP_GAP = 56;
+const COLUMN_GAP = 40;
+const LAYER_GAP = 72;
+const groupKey = (id: string) => `group:${id}`;
 const elk = new ELK();
+
+function dimensions(node: ArchFlowNode) {
+  return {
+    width: Number(node.style?.width ?? node.width ?? ARCH_NODE_WIDTH),
+    height: Number(node.style?.height ?? node.height ?? ARCH_NODE_HEIGHT),
+  };
+}
+
+// Ordenar una copia conserva el orden de selección. Colocar cada caja contra
+// las ya fijadas, incluidas las que se desplazaron al resolver otra colisión.
+function separate(nodes: ArchFlowNode[], gapX: number, gapY: number) {
+  const order = [...nodes].sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x);
+  const placed: Array<{ x: number; y: number; width: number; height: number }> = [];
+  for (const node of order) {
+    const { x } = node.position;
+    let { y } = node.position;
+    const { width, height } = dimensions(node);
+    for (const box of placed) {
+      if (x + width + gapX <= box.x || x >= box.x + box.width + gapX) continue;
+      if (y + height + gapY > box.y) y = Math.max(y, box.y + box.height + gapY);
+    }
+    node.position = { x, y };
+    placed.push({ x, y, width, height });
+    placed.sort((a, b) => a.y - b.y);
+  }
+}
+
+function fitGroups(groups: ArchGroupFlowNode[], components: ArchComponentFlowNode[]) {
+  for (const group of groups) {
+    const children = components.filter(node => node.parentId === group.id);
+    for (const child of children) {
+      child.position.x = Math.max(GROUP_INSET, child.position.x);
+      child.position.y = Math.max(GROUP_PADDING_TOP, child.position.y);
+    }
+    separate(children, COLUMN_GAP, LAYER_GAP);
+    const size = dimensions(group);
+    group.style = {
+      width: Math.max(size.width, GROUP_MIN_WIDTH, ...children.map(c => c.position.x + ARCH_NODE_WIDTH + GROUP_INSET)),
+      height: Math.max(size.height, GROUP_EMPTY_HEIGHT, ...children.map(c => c.position.y + ARCH_NODE_HEIGHT + GROUP_INSET)),
+    };
+  }
+  separate([...groups, ...components.filter(node => !node.parentId)], GROUP_GAP, GROUP_GAP);
+}
 
 function finiteOr(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
@@ -95,25 +146,28 @@ export async function computeElkLayout(graph: ArchitectureGraph): Promise<ArchFl
   });
 
   const elkGraph: ElkNode = {
-    id: 'root',
+    id: 'layout:root',
     layoutOptions: {
       'elk.algorithm': 'layered',
       'elk.direction': 'DOWN',
+      'elk.edgeRouting': 'ORTHOGONAL',
       'elk.hierarchyHandling': 'INCLUDE_CHILDREN',
       'elk.separateConnectedComponents': 'true',
-      'elk.spacing.componentComponent': '48',
+      'elk.spacing.componentComponent': String(GROUP_GAP),
       'elk.padding': '[top=24,left=24,bottom=24,right=24]',
-      'elk.spacing.nodeNode': '24',
-      'elk.layered.spacing.nodeNodeBetweenLayers': '48',
+      'elk.spacing.nodeNode': String(COLUMN_GAP),
+      'elk.layered.spacing.nodeNodeBetweenLayers': String(LAYER_GAP),
       'elk.layered.spacing.edgeNodeBetweenLayers': '24',
       'elk.layered.spacing.edgeEdgeBetweenLayers': '16',
     },
     children: [
       ...graph.groups.map(
         (group): ElkNode => ({
-          id: group.id,
+          id: groupKey(group.id),
           layoutOptions: {
-            'elk.padding': `[top=${GROUP_PADDING_TOP},left=20,bottom=20,right=20]`,
+            'elk.padding': `[top=${GROUP_PADDING_TOP},left=${GROUP_INSET},bottom=${GROUP_INSET},right=${GROUP_INSET}]`,
+            'elk.spacing.nodeNode': String(COLUMN_GAP),
+            'elk.layered.spacing.nodeNodeBetweenLayers': String(LAYER_GAP),
           },
           children: (childrenByGroup.get(group.id) ?? []).map(toElkLeaf),
         })
@@ -145,11 +199,13 @@ export async function computeElkLayout(graph: ArchitectureGraph): Promise<ArchFl
   collect(layout.children);
 
   const groupNodes: ArchGroupFlowNode[] = graph.groups.map(group => {
-    const pos = laidOut.get(group.id);
+    const pos = laidOut.get(groupKey(group.id));
     const nodeCount = (childrenByGroup.get(group.id) ?? []).length;
     return {
-      id: group.id,
+      id: groupKey(group.id),
       type: 'archGroup',
+      selectable: false,
+      focusable: false,
       position: { x: pos?.x ?? 0, y: pos?.y ?? 0 },
       style: {
         width: positiveOr(pos?.width, GROUP_MIN_WIDTH),
@@ -175,7 +231,7 @@ export async function computeElkLayout(graph: ArchitectureGraph): Promise<ArchFl
       type: 'archNode',
       position: { x: pos?.x ?? 0, y: pos?.y ?? 0 },
       ...(grouped
-        ? { parentId: node.groupId as string, extent: 'parent' as const }
+        ? { parentId: groupKey(node.groupId as string), extent: 'parent' as const }
         : {}),
       width: ARCH_NODE_WIDTH,
       height: ARCH_NODE_HEIGHT,
@@ -189,7 +245,7 @@ export async function computeElkLayout(graph: ArchitectureGraph): Promise<ArchFl
 
   const usedEdgeIds = new Set<string>();
   const flowEdges: ArchFlowEdge[] = validEdges.map((edge: DiagramEdge) => {
-    const baseId = `${edge.from}->${edge.to}`;
+    const baseId = `edge:${edge.from}->${edge.to}`;
     let id = baseId;
     let suffix = 2;
     while (usedEdgeIds.has(id)) {
@@ -207,44 +263,13 @@ export async function computeElkLayout(graph: ArchitectureGraph): Promise<ArchFl
     };
   });
 
-  // Garantiza que ningún par de contenedores/nodos raíz se solape tras ELK.
-  const TOP_LEVEL_GAP = 36;
-  const topLevelNodes: ArchFlowNode[] = [
-    ...groupNodes,
-    ...componentNodes.filter(node => !node.parentId),
-  ];
-  const getBox = (node: ArchFlowNode) => ({
-    x: node.position.x,
-    y: node.position.y,
-    w:
-      typeof node.style?.width === 'number'
-        ? node.style.width
-        : typeof node.width === 'number'
-          ? node.width
-          : ARCH_NODE_WIDTH,
-    h:
-      typeof node.style?.height === 'number'
-        ? node.style.height
-        : typeof node.height === 'number'
-          ? node.height
-          : ARCH_NODE_HEIGHT,
-  });
-  topLevelNodes.sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x);
-  for (let i = 0; i < topLevelNodes.length; i += 1) {
-    for (let j = i + 1; j < topLevelNodes.length; j += 1) {
-      const a = getBox(topLevelNodes[i]);
-      const b = getBox(topLevelNodes[j]);
-      const overlapX = a.x < b.x + b.w + TOP_LEVEL_GAP && a.x + a.w + TOP_LEVEL_GAP > b.x;
-      const overlapY = a.y < b.y + b.h + TOP_LEVEL_GAP && a.y + a.h + TOP_LEVEL_GAP > b.y;
-      if (overlapX && overlapY) {
-        topLevelNodes[j].position = {
-          x: topLevelNodes[j].position.x,
-          y: a.y + a.h + TOP_LEVEL_GAP,
-        };
-      }
-    }
-  }
+  fitGroups(groupNodes, componentNodes);
 
   // React Flow exige que el nodo padre aparezca antes que sus hijos.
-  return { nodes: [...groupNodes, ...componentNodes], edges: flowEdges };
+  const nodes = [...groupNodes, ...componentNodes];
+  const routes = routeEdges(layout, nodes, flowEdges);
+  flowEdges.forEach((edge, index) => {
+    if (edge.data && routes[index]) edge.data.points = routes[index];
+  });
+  return { nodes, edges: flowEdges };
 }

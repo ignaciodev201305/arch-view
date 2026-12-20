@@ -212,10 +212,17 @@ async fn list_projects(
     let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
     let conn = std::sync::Arc::clone(&state.conn);
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = conn
-            .lock()
-            .map_err(|_| "estado de base de datos envenenado".to_string())?;
-        scanner::list_projects_in_root_with_exclusions(Path::new(&root_dir), &conn, &managed_dirs)
+        let dirs = scanner::list_project_dirs_with_exclusions(Path::new(&root_dir), &managed_dirs)?;
+        // El lock de la BD solo cubre la lectura de las filas de caché; se
+        // libera antes de escanear para no bloquear otros comandos durante
+        // el recorrido del sistema de archivos.
+        let hints = {
+            let conn = conn
+                .lock()
+                .map_err(|_| "estado de base de datos envenenado".to_string())?;
+            scanner::read_project_cache_hints(&conn, &dirs)?
+        };
+        scanner::summarize_projects_with_cache_hints(dirs, hints, &managed_dirs)
     })
     .await
     .map_err(|e| format!("Error interno listando proyectos: {e}"))?

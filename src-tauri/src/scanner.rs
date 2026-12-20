@@ -1,14 +1,14 @@
+#[cfg(test)]
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
-use ignore::{WalkBuilder, WalkState};
-use rusqlite::Connection;
+use ignore::{ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
-use crate::cache::get_diagram;
 use crate::files::ConfinedRoot;
 use crate::models::{CacheStatus, CodeSearchHit, FileEntry, ProjectScan, ProjectSummary};
 
@@ -217,12 +217,13 @@ fn hash_confined_file_with_metadata(
     Some((hex::encode(hasher.finalize()), size, mtime))
 }
 
-fn compute_tree_hash(entries: &[(String, u64, i64)]) -> String {
+fn compute_tree_hash(entries: &[FileEntry]) -> String {
     let mut hasher = Sha256::new();
-    for (rel, size, mtime) in entries {
-        hasher.update(rel.as_bytes());
+    for file in entries {
+        let mtime = file.mtime_ns / 1_000_000_000;
+        hasher.update(file.path.as_bytes());
         hasher.update([0u8]);
-        hasher.update(size.to_string().as_bytes());
+        hasher.update(file.size.to_string().as_bytes());
         hasher.update([0u8]);
         hasher.update(mtime.to_string().as_bytes());
         hasher.update(b"\n");
@@ -287,36 +288,53 @@ pub fn compute_tree_hash_and_scan(project_path: &Path) -> Result<ProjectScan, St
     )
 }
 
-/// Resultado parcial acumulado por cada worker del recorrido paralelo.
-/// Se combina de forma determinista en el hilo principal al finalizar.
-struct WorkerResult {
+#[derive(Default)]
+struct ScanAccumulator {
     entries: Vec<FileEntry>,
     excluded_sensitive_count: usize,
     total_files_scanned: usize,
 }
 
-/// Estado local de un worker: acumula en buffers propios sin contención de
-/// locks durante el recorrido/hashing. Al soltarse (`Drop`) al finalizar el
-/// recorrido, vuelca su resultado al `output` compartido con un único lock.
-struct WorkerState {
-    entries: Vec<FileEntry>,
-    excluded_sensitive_count: usize,
-    total_files_scanned: usize,
-    seen_files: HashSet<String>,
+#[derive(Clone, Copy)]
+struct ScanContext<'a> {
+    root: &'a ConfinedRoot,
+    project_path: &'a Path,
+    canonical_root: &'a Path,
+    managed_dirs: &'a [PathBuf],
+    output: &'a Mutex<ScanAccumulator>,
+}
+
+impl<'a> ParallelVisitorBuilder<'a> for ScanContext<'a> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 'a> {
+        Box::new(WorkerState {
+            context: *self,
+            local: ScanAccumulator::default(),
+            hash_buffer: vec![0; 64 * 1024],
+        })
+    }
+}
+
+struct WorkerState<'a> {
+    context: ScanContext<'a>,
+    local: ScanAccumulator,
     hash_buffer: Vec<u8>,
-    root: Arc<ConfinedRoot>,
-    project_path: PathBuf,
-    canonical_root: PathBuf,
-    managed_dirs: Vec<PathBuf>,
-    output: Arc<Mutex<Vec<WorkerResult>>>,
 }
 
-impl WorkerState {
+impl ParallelVisitor for WorkerState<'_> {
+    fn visit(&mut self, entry: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
+        if let Ok(entry) = entry {
+            self.process_entry(&entry);
+        }
+        WalkState::Continue
+    }
+}
+
+impl WorkerState<'_> {
     fn process_entry(&mut self, entry: &ignore::DirEntry) {
         if entry.depth() == 0 {
             return;
         }
-        let Some(rel) = to_posix_rel(&self.project_path, entry.path()) else {
+        let Some(rel) = to_posix_rel(self.context.project_path, entry.path()) else {
             return;
         };
         if is_ignored_segment(&rel) {
@@ -334,10 +352,12 @@ impl WorkerState {
             Ok(c) => c,
             Err(_) => return,
         };
-        if canonical == self.canonical_root || !canonical.starts_with(&self.canonical_root) {
+        if canonical == self.context.canonical_root
+            || !canonical.starts_with(self.context.canonical_root)
+        {
             return;
         }
-        if crate::cache::path_is_in_managed_dirs(&canonical, &self.managed_dirs) {
+        if crate::cache::path_is_in_managed_dirs(&canonical, self.context.managed_dirs) {
             return;
         }
         // La exclusión también se aplica al destino resuelto: un alias
@@ -346,33 +366,30 @@ impl WorkerState {
         // Para archivos normales (ruta resuelta == ruta recorrida), WalkBuilder
         // ya aplicó `.gitignore`/`.ignore`, así que solo reconstruimos el
         // matcher cuando el destino difiere (p. ej. un alias/symlink).
-        let canon_rel = to_posix_rel(&self.canonical_root, &canonical);
+        let canon_rel = to_posix_rel(self.context.canonical_root, &canonical);
         let resolved_differs = canon_rel.as_deref() != Some(rel.as_str());
         if is_gitignore_file(&rel)
             || canon_rel.as_deref().is_some_and(is_gitignore_file)
             || canon_rel.as_deref().is_some_and(is_ignored_segment)
-            || (resolved_differs && is_resolved_gitignored(&self.canonical_root, &canonical))
+            || (resolved_differs && is_resolved_gitignored(self.context.canonical_root, &canonical))
         {
             return;
         }
-        self.total_files_scanned += 1;
+        self.local.total_files_scanned += 1;
         let canon_rel_sensitive = canon_rel.as_deref().is_some_and(is_sensitive_path);
         if is_sensitive_path(&rel) || canon_rel_sensitive {
-            self.excluded_sensitive_count += 1;
-            return;
-        }
-        if !self.seen_files.insert(rel.clone()) {
+            self.local.excluded_sensitive_count += 1;
             return;
         }
         let Some((content_hash, size, mtime)) = hash_confined_file_with_metadata(
-            &self.root,
+            self.context.root,
             &canonical,
-            &self.managed_dirs,
+            self.context.managed_dirs,
             &mut self.hash_buffer,
         ) else {
             return;
         };
-        self.entries.push(FileEntry {
+        self.local.entries.push(FileEntry {
             path: rel,
             size,
             is_dir: false,
@@ -382,15 +399,13 @@ impl WorkerState {
     }
 }
 
-impl Drop for WorkerState {
+// Un único bloqueo por hilo, después de todas las lecturas.
+impl Drop for WorkerState<'_> {
     fn drop(&mut self) {
-        let result = WorkerResult {
-            entries: std::mem::take(&mut self.entries),
-            excluded_sensitive_count: self.excluded_sensitive_count,
-            total_files_scanned: self.total_files_scanned,
-        };
-        if let Ok(mut output) = self.output.lock() {
-            output.push(result);
+        if let Ok(mut output) = self.context.output.lock() {
+            output.entries.append(&mut self.local.entries);
+            output.excluded_sensitive_count += self.local.excluded_sensitive_count;
+            output.total_files_scanned += self.local.total_files_scanned;
         }
     }
 }
@@ -399,6 +414,25 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
     project_path: &Path,
     managed_dirs: &[PathBuf],
 ) -> Result<ProjectScan, String> {
+    compute_scan_with_exclusions_impl(project_path, managed_dirs, true)
+}
+
+/// Variante ligera para comparaciones de caché: realiza el mismo recorrido y
+/// calcula los mismos hashes que `compute_tree_hash_and_scan_with_exclusions`,
+/// pero no lee el contenido del README (`readme` y `readme_path` quedan en
+/// `None`), que no interviene en ningún hash.
+pub fn compute_light_scan_with_exclusions(
+    project_path: &Path,
+    managed_dirs: &[PathBuf],
+) -> Result<ProjectScan, String> {
+    compute_scan_with_exclusions_impl(project_path, managed_dirs, false)
+}
+
+fn compute_scan_with_exclusions_impl(
+    project_path: &Path,
+    managed_dirs: &[PathBuf],
+    include_readme: bool,
+) -> Result<ProjectScan, String> {
     if !project_path.is_dir() {
         return Err(format!("no es un directorio: {}", project_path.display()));
     }
@@ -406,11 +440,12 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
         .canonicalize()
         .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
 
-    let root = ConfinedRoot::new(&canonical_root)
-        .ok_or_else(|| format!("no se pudo abrir la raíz confinada: {}", canonical_root.display()))?;
-    let root = Arc::new(root);
-    let output: Arc<Mutex<Vec<WorkerResult>>> = Arc::new(Mutex::new(Vec::new()));
-
+    let root = ConfinedRoot::new(&canonical_root).ok_or_else(|| {
+        format!(
+            "no se pudo abrir la raíz confinada: {}",
+            canonical_root.display()
+        )
+    })?;
     let num_threads = std::thread::available_parallelism()
         .map(|n| n.get().min(8))
         .unwrap_or(4);
@@ -448,71 +483,37 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
             }
         });
 
-    // Recorrido + filtrado + hashing paralelo. Cada worker acumula en buffers
-    // locales (sin locks) y vuelca su resultado al soltarse (`Drop`).
-    builder.build_parallel().run({
-        let root = Arc::clone(&root);
-        let output = Arc::clone(&output);
-        let project_path = project_path.to_path_buf();
-        let canonical_root = canonical_root.clone();
-        let managed_dirs = managed_dirs.to_vec();
-        move || {
-            let mut state = WorkerState {
-                entries: Vec::new(),
-                excluded_sensitive_count: 0,
-                total_files_scanned: 0,
-                seen_files: HashSet::new(),
-                hash_buffer: vec![0u8; 64 * 1024],
-                root: Arc::clone(&root),
-                project_path: project_path.clone(),
-                canonical_root: canonical_root.clone(),
-                managed_dirs: managed_dirs.clone(),
-                output: Arc::clone(&output),
-            };
-            Box::new(move |entry_result: Result<ignore::DirEntry, ignore::Error>| {
-                if let Ok(entry) = entry_result {
-                    state.process_entry(&entry);
-                }
-                WalkState::Continue
-            })
-        }
+    let output = Mutex::new(ScanAccumulator::default());
+    builder.build_parallel().visit(&mut ScanContext {
+        root: &root,
+        project_path,
+        canonical_root: &canonical_root,
+        managed_dirs,
+        output: &output,
     });
 
-    // Consolidación determinista en el hilo principal.
-    let mut included: Vec<FileEntry> = Vec::new();
-    let mut excluded_sensitive_count: usize = 0;
-    let mut total_files_scanned: usize = 0;
-    let mut seen_files: HashSet<String> = HashSet::new();
-
-    {
-        let mut results = output.lock().map_err(|_| "lock envenenado".to_string())?;
-        for worker_result in results.drain(..) {
-            excluded_sensitive_count += worker_result.excluded_sensitive_count;
-            total_files_scanned += worker_result.total_files_scanned;
-            for entry in worker_result.entries {
-                // Deduplicar por path preservando la semántica de `seen_files`:
-                // el primer worker que insertó el path gana.
-                if seen_files.insert(entry.path.clone()) {
-                    included.push(entry);
-                }
-            }
-        }
-    }
-
+    let ScanAccumulator {
+        entries: mut included,
+        excluded_sensitive_count,
+        total_files_scanned,
+    } = output
+        .into_inner()
+        .map_err(|_| "lock envenenado".to_string())?;
     included.sort_by(|a, b| a.path.cmp(&b.path));
+    included.dedup_by(|a, b| a.path == b.path);
     // Keep tree_hash byte-for-byte compatible with existing caches. New
     // generations additionally persist content_hash (content only) and
     // scan_hash (content + precise metadata for optimistic write reviews).
-    let legacy_entries: Vec<(String, u64, i64)> = included
-        .iter()
-        .map(|file| (file.path.clone(), file.size, file.mtime_ns / 1_000_000_000))
-        .collect();
-    let tree_hash = compute_tree_hash(&legacy_entries);
+    let tree_hash = compute_tree_hash(&included);
     let content_hash = compute_content_hash(&included);
     let scan_hash = compute_scan_hash(&included);
     let files = included;
 
-    let (readme, readme_path) = find_readme(project_path, &canonical_root, &files, managed_dirs);
+    let (readme, readme_path) = if include_readme {
+        find_readme(project_path, &canonical_root, &files, managed_dirs)
+    } else {
+        (None, None)
+    };
 
     let project_name = project_path
         .file_name()
@@ -610,11 +611,14 @@ pub fn list_projects_in_root(
     )
 }
 
-pub fn list_projects_in_root_with_exclusions(
+/// Fase 1 de `list_projects_in_root_with_exclusions`: recolecta los
+/// directorios de proyecto bajo `root_dir` (o el propio `root_dir` si es un
+/// proyecto único), excluyendo los directorios gestionados. Solo sistema de
+/// archivos, sin acceso a la BD.
+pub fn list_project_dirs_with_exclusions(
     root_dir: &Path,
-    conn: &Connection,
     managed_dirs: &[PathBuf],
-) -> Result<Vec<ProjectSummary>, String> {
+) -> Result<Vec<PathBuf>, String> {
     if !root_dir.is_dir() {
         return Err(format!("no es un directorio: {}", root_dir.display()));
     }
@@ -651,33 +655,102 @@ pub fn list_projects_in_root_with_exclusions(
         }
         dirs.sort();
     }
+    Ok(dirs)
+}
 
+/// Filas mínimas de caché que necesita la comparación de estado: el
+/// `tree_hash` legacy y `updated_at` de `diagrams_cache`, y el `content_hash`
+/// de `cache_generations` cuando esa tabla existe. No lee grafos, mermaid ni
+/// explicaciones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCacheHint {
+    pub tree_hash: String,
+    pub content_hash: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Fase 2: lee todas las filas de SQLite antes de cualquier escaneo, en el
+/// mismo orden que `dirs` (`None` cuando no hay fila de caché). El caller
+/// puede así liberar el lock de la BD antes de escanear.
+pub fn read_project_cache_hints(
+    conn: &Connection,
+    dirs: &[PathBuf],
+) -> Result<Vec<Option<ProjectCacheHint>>, String> {
+    let has_generations = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cache_generations')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .map_err(|e| format!("error comprobando tabla cache_generations: {e}"))?;
+    let sql = if has_generations {
+        "SELECT d.tree_hash, d.updated_at, g.content_hash \
+         FROM diagrams_cache d \
+         LEFT JOIN cache_generations g ON g.project_path = d.project_path \
+         WHERE d.project_path = ?1"
+    } else {
+        "SELECT tree_hash, updated_at, NULL FROM diagrams_cache WHERE project_path = ?1"
+    };
+    let mut hints = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let path_str = dir.to_string_lossy().into_owned();
+        let row = conn
+            .query_row(sql, params![path_str], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .optional()
+            .map_err(|e| format!("error leyendo caché de {path_str}: {e}"))?;
+        hints.push(
+            row.map(|(tree_hash, updated_at, content_hash)| ProjectCacheHint {
+                tree_hash,
+                content_hash,
+                updated_at,
+            }),
+        );
+    }
+    Ok(hints)
+}
+
+/// Fase 3: construye los resúmenes conservando el orden de `dirs`. Sin fila de
+/// caché no hay escaneo (`CacheStatus::None`); con fila se usa la variante
+/// ligera (sin leer el README) y se compara por `content_hash` o, en filas
+/// legacy sin generación, por `tree_hash`.
+pub fn summarize_projects_with_cache_hints(
+    dirs: Vec<PathBuf>,
+    hints: Vec<Option<ProjectCacheHint>>,
+    managed_dirs: &[PathBuf],
+) -> Result<Vec<ProjectSummary>, String> {
+    debug_assert_eq!(dirs.len(), hints.len());
     let mut summaries = Vec::with_capacity(dirs.len());
-    for path in dirs {
+    for (path, hint) in dirs.into_iter().zip(hints) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let path_str = path.to_string_lossy().into_owned();
-        let cached = get_diagram(conn, &path_str)?;
-        let (cache_status, updated_at) = match cached {
+        let (cache_status, updated_at) = match hint {
             None => (CacheStatus::None, None),
-            Some(cached) => {
-                let current = compute_tree_hash_and_scan_with_exclusions(&path, managed_dirs)?;
-                let status = if let Some(content_hash) = cached.content_hash.as_deref() {
+            Some(hint) => {
+                let current = compute_light_scan_with_exclusions(&path, managed_dirs)?;
+                let status = if let Some(content_hash) = hint.content_hash.as_deref() {
                     if content_hash == current.content_hash {
                         CacheStatus::Fresh
                     } else {
                         CacheStatus::Stale
                     }
-                } else if current.tree_hash == cached.tree_hash {
+                } else if current.tree_hash == hint.tree_hash {
                     // Legacy row: retain the old freshness behavior. The
                     // maintenance status separately reports baselineRequired.
                     CacheStatus::Fresh
                 } else {
                     CacheStatus::Stale
                 };
-                (status, Some(cached.updated_at))
+                (status, Some(hint.updated_at))
             }
         };
         summaries.push(ProjectSummary {
@@ -688,6 +761,17 @@ pub fn list_projects_in_root_with_exclusions(
         });
     }
     Ok(summaries)
+}
+
+pub fn list_projects_in_root_with_exclusions(
+    root_dir: &Path,
+    conn: &Connection,
+    managed_dirs: &[PathBuf],
+) -> Result<Vec<ProjectSummary>, String> {
+    let dirs = list_project_dirs_with_exclusions(root_dir, managed_dirs)?;
+    // Todas las filas de SQLite se leen antes de escanear nada.
+    let hints = read_project_cache_hints(conn, &dirs)?;
+    summarize_projects_with_cache_hints(dirs, hints, managed_dirs)
 }
 
 const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -816,8 +900,12 @@ pub fn search_project_code_with_exclusions(
     let canonical_root = project_path
         .canonicalize()
         .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
-    let confined_root = ConfinedRoot::new(&canonical_root)
-        .ok_or_else(|| format!("no se pudo abrir la raíz confinada: {}", canonical_root.display()))?;
+    let confined_root = ConfinedRoot::new(&canonical_root).ok_or_else(|| {
+        format!(
+            "no se pudo abrir la raíz confinada: {}",
+            canonical_root.display()
+        )
+    })?;
 
     let root_for_filter = project_path.to_path_buf();
     let managed_for_filter: Vec<PathBuf> = managed_dirs.to_vec();
@@ -1654,5 +1742,260 @@ mod tests {
         // .env, certs/server.pem y src/alias-env.txt (alias hacia .env).
         assert_eq!(scan.excluded_sensitive_count, 3);
         assert_eq!(scan.readme_path.as_deref(), Some("README.md"));
+    }
+
+    /// Referencia secuencial e independiente del escaneo paralelo: recalcula
+    /// `tree_hash` legacy, `content_hash` y `scan_hash` leyendo los archivos
+    /// reales con `std::fs` y SHA-256 propio (sin reutilizar `compute_tree_hash`,
+    /// `compute_content_hash` ni `compute_scan_hash` del módulo), sobre un
+    /// fixture con negaciones en `.gitignore` y `.ignore`.
+    #[test]
+    fn sequential_reference_hashes_match_scan_with_ignore_negations() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join(".gitignore"), "*.log\n!keep.log\n");
+        write(&proj.join(".ignore"), "*.tmp\n!keep.tmp\n");
+        write(&proj.join("README.md"), "# Demo\n");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        write(&proj.join("src/lib.rs"), "pub fn x() {}\n");
+        write(&proj.join("keep.log"), "keep log\n");
+        write(&proj.join("keep.tmp"), "keep tmp\n");
+        write(&proj.join("trace.log"), "trace\n");
+        write(&proj.join("scratch.tmp"), "scratch\n");
+        write(&proj.join(".env"), "API_KEY=secreto\n");
+        write(&proj.join("node_modules/pkg/index.js"), "x\n");
+
+        let scan = compute_tree_hash_and_scan_with_exclusions(&proj, &[]).unwrap();
+
+        // Las negaciones re-incluyen keep.log (!keep.log en .gitignore) y
+        // keep.tmp (!keep.tmp en .ignore); el resto de reglas excluye
+        // trace.log, scratch.tmp, .env y node_modules.
+        let expected_paths = [
+            "README.md",
+            "keep.log",
+            "keep.tmp",
+            "src/lib.rs",
+            "src/main.rs",
+        ];
+        let found = paths(&scan);
+        let expected_set: HashSet<String> = expected_paths.iter().map(|p| p.to_string()).collect();
+        assert_eq!(found, expected_set, "{found:?}");
+        assert_eq!(scan.excluded_sensitive_count, 1, "{scan:?}");
+        assert_eq!(scan.total_files_scanned, 6, "{scan:?}");
+
+        // Referencia secuencial independiente: lee cada archivo real y
+        // recalcula los tres hashes aquí mismo.
+        let mut reference: Vec<(String, u64, i64, String)> = Vec::new();
+        for rel in expected_paths {
+            let full = proj.join(rel);
+            let metadata = fs::metadata(&full).unwrap();
+            let bytes = fs::read(&full).unwrap();
+            let mtime_ns = metadata
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i64;
+            let mut file_hasher = Sha256::new();
+            file_hasher.update(&bytes);
+            reference.push((
+                rel.to_string(),
+                metadata.len(),
+                mtime_ns,
+                hex::encode(file_hasher.finalize()),
+            ));
+        }
+        reference.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut tree_hasher = Sha256::new();
+        let mut content_hasher = Sha256::new();
+        let mut scan_hasher = Sha256::new();
+        for (path, size, mtime_ns, content_hash) in &reference {
+            tree_hasher.update(path.as_bytes());
+            tree_hasher.update([0u8]);
+            tree_hasher.update(size.to_string().as_bytes());
+            tree_hasher.update([0u8]);
+            tree_hasher.update((mtime_ns / 1_000_000_000).to_string().as_bytes());
+            tree_hasher.update(b"\n");
+
+            content_hasher.update(path.as_bytes());
+            content_hasher.update([0u8]);
+            content_hasher.update(content_hash.as_bytes());
+            content_hasher.update(b"\n");
+
+            scan_hasher.update(path.as_bytes());
+            scan_hasher.update([0u8]);
+            scan_hasher.update(size.to_string().as_bytes());
+            scan_hasher.update([0u8]);
+            scan_hasher.update(mtime_ns.to_string().as_bytes());
+            scan_hasher.update([0u8]);
+            scan_hasher.update(content_hash.as_bytes());
+            scan_hasher.update(b"\n");
+        }
+        assert_eq!(scan.tree_hash, hex::encode(tree_hasher.finalize()));
+        assert_eq!(scan.content_hash, hex::encode(content_hasher.finalize()));
+        assert_eq!(scan.scan_hash, hex::encode(scan_hasher.finalize()));
+    }
+
+    #[test]
+    fn light_scan_skips_readme_but_preserves_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("README.md"), "# Demo\n");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+
+        let full = compute_tree_hash_and_scan_with_exclusions(&proj, &[]).unwrap();
+        let light = compute_light_scan_with_exclusions(&proj, &[]).unwrap();
+
+        assert_eq!(full.readme.as_deref(), Some("# Demo\n"));
+        assert_eq!(full.readme_path.as_deref(), Some("README.md"));
+        assert_eq!(light.readme, None);
+        assert_eq!(light.readme_path, None);
+        assert_eq!(light.tree_hash, full.tree_hash);
+        assert_eq!(light.content_hash, full.content_hash);
+        assert_eq!(light.scan_hash, full.scan_hash);
+        assert_eq!(light.files, full.files);
+    }
+
+    #[test]
+    fn list_projects_prefers_content_hash_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        write(&proj_a.join("src/main.rs"), "fn main() {}\n");
+        write(&proj_b.join("src/lib.rs"), "pub fn x() {}\n");
+
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+        let scan_a = compute_tree_hash_and_scan_with_exclusions(&proj_a, &[]).unwrap();
+        // Fila con tree_hash legacy deliberadamente distinto: si la comparación
+        // usara tree_hash sería Stale; con el content_hash correcto debe ser
+        // Fresh, porque el contenido manda sobre el legacy.
+        put_diagram(
+            &conn,
+            &CachedDiagram {
+                project_path: proj_a.to_string_lossy().into_owned(),
+                tree_hash: "0".repeat(64),
+                model: "mistral-large-latest".to_string(),
+                explanation: "demo".to_string(),
+                graph_json: "{}".to_string(),
+                mermaid_code: "flowchart TD".to_string(),
+                source_paths_json: "[]".to_string(),
+                updated_at: 42,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cache_generations \
+             (project_path, generation, tree_hash, content_hash, scan_hash, created_at) \
+             VALUES (?1, 1, ?2, ?3, ?4, 42)",
+            params![
+                proj_a.to_string_lossy().into_owned(),
+                "0".repeat(64),
+                scan_a.content_hash,
+                scan_a.scan_hash
+            ],
+        )
+        .unwrap();
+
+        let summaries = list_projects_in_root_with_exclusions(&root, &conn, &[]).unwrap();
+        let names: Vec<&str> = summaries.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["proj-a", "proj-b"], "{summaries:?}");
+        assert_eq!(summaries[0].cache_status, CacheStatus::Fresh);
+        assert_eq!(summaries[0].updated_at, Some(42));
+        assert_eq!(summaries[1].cache_status, CacheStatus::None);
+        assert_eq!(summaries[1].updated_at, None);
+
+        // Cambiar el contenido del archivo stalen la caché.
+        write(
+            &proj_a.join("src/main.rs"),
+            "fn main() { println!(\"x\"); }\n",
+        );
+        let summaries = list_projects_in_root_with_exclusions(&root, &conn, &[]).unwrap();
+        assert_eq!(summaries[0].cache_status, CacheStatus::Stale);
+        assert_eq!(summaries[1].cache_status, CacheStatus::None);
+    }
+
+    #[test]
+    fn read_cache_hints_aligns_with_dirs_and_handles_legacy_db() {
+        // BD legacy sin la tabla cache_generations: solo diagrams_cache.
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute(
+            "CREATE TABLE diagrams_cache (\
+             project_path TEXT PRIMARY KEY, tree_hash TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+            [],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        conn.execute(
+            "INSERT INTO diagrams_cache (project_path, tree_hash, updated_at) \
+             VALUES (?1, ?2, 7)",
+            params![proj.to_string_lossy().into_owned(), "abc"],
+        )
+        .unwrap();
+
+        // La salida se alinea con los directorios de entrada, en su orden.
+        let other = dir.path().join("otro");
+        let hints = read_project_cache_hints(&conn, &[other.clone(), proj]).unwrap();
+        assert_eq!(
+            hints,
+            vec![
+                None,
+                Some(ProjectCacheHint {
+                    tree_hash: "abc".to_string(),
+                    content_hash: None,
+                    updated_at: 7,
+                }),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_projects_without_cache_does_not_scan() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        write(&proj_a.join("src/main.rs"), "fn main() {}\n");
+        write(&proj_b.join("src/lib.rs"), "pub fn x() {}\n");
+
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+        let scan_a = compute_tree_hash_and_scan_with_exclusions(&proj_a, &[]).unwrap();
+        put_diagram(
+            &conn,
+            &CachedDiagram {
+                project_path: proj_a.to_string_lossy().into_owned(),
+                tree_hash: scan_a.tree_hash.clone(),
+                model: "mistral-large-latest".to_string(),
+                explanation: "demo".to_string(),
+                graph_json: "{}".to_string(),
+                mermaid_code: "flowchart TD".to_string(),
+                source_paths_json: "[]".to_string(),
+                updated_at: 7,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // proj-b no tiene fila de caché y queda sin permisos de lectura:
+        // cualquier escaneo fallaría al abrir la raíz confinada. Si
+        // list_projects escaneara proyectos sin caché, devolvería Err en
+        // lugar de CacheStatus::None.
+        fs::set_permissions(&proj_b, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = list_projects_in_root_with_exclusions(&root, &conn, &[]);
+        fs::set_permissions(&proj_b, fs::Permissions::from_mode(0o755)).unwrap();
+        let summaries = result.unwrap();
+        let names: Vec<&str> = summaries.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["proj-a", "proj-b"], "{summaries:?}");
+        assert_eq!(summaries[0].cache_status, CacheStatus::Fresh);
+        assert_eq!(summaries[0].updated_at, Some(7));
+        assert_eq!(summaries[1].cache_status, CacheStatus::None);
+        assert_eq!(summaries[1].updated_at, None);
     }
 }

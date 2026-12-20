@@ -676,6 +676,40 @@ export async function generateSubsystemWiki(params: {
 }
 
 /**
+ * Sanitiza aristas colgantes, duplicadas o excedentes (>100) devueltas por el LLM
+ * en repositorios grandes antes de la validación estricta de esquema.
+ */
+function sanitizeRawGraphEdges(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const record = raw as Record<string, unknown>;
+  if (!Array.isArray(record.nodes) || !Array.isArray(record.edges)) {
+    return raw;
+  }
+  const nodeIds = new Set<string>();
+  for (const node of record.nodes) {
+    if (node && typeof node === 'object' && typeof (node as { id?: unknown }).id === 'string') {
+      nodeIds.add((node as { id: string }).id);
+    }
+  }
+  const seenEdges = new Set<string>();
+  const cleanedEdges: unknown[] = [];
+  for (const edge of record.edges) {
+    if (!edge || typeof edge !== 'object') continue;
+    const e = edge as { from?: unknown; to?: unknown; label?: unknown };
+    if (typeof e.from !== 'string' || typeof e.to !== 'string') continue;
+    if (!nodeIds.has(e.from) || !nodeIds.has(e.to)) continue;
+    const key = `${e.from}\0${e.to}\0${typeof e.label === 'string' ? e.label : ''}`;
+    if (seenEdges.has(key)) continue;
+    seenEdges.add(key);
+    cleanedEdges.push(edge);
+    if (cleanedEdges.length >= 100) break;
+  }
+  return { ...record, edges: cleanedEdges };
+}
+
+/**
  * Valida con feedback de errores previos
  */
 function validateAndCleanGraphWithFeedback(
@@ -683,8 +717,8 @@ function validateAndCleanGraphWithFeedback(
   knownPaths: Set<string>,
   _previousErrors: string[]
 ): { ok: true; graph: ArchitectureGraph; strippedPaths: string[] } | { ok: false; errors: string[] } {
-  // Validación estructural con Zod
-  const parseResult = ArchitectureGraphSchema.safeParse(raw);
+  // Validación estructural con Zod (sanitizando primero aristas colgantes/excedentes del LLM)
+  const parseResult = ArchitectureGraphSchema.safeParse(sanitizeRawGraphEdges(raw));
   if (!parseResult.success) {
     const errors = parseResult.error.issues.map(i => `${i.path.join('.')}: ${i.message}`);
     return { ok: false, errors };

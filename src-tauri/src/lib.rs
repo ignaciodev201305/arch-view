@@ -235,17 +235,21 @@ async fn scan_project(
 }
 
 #[tauri::command]
-fn read_project_files(
+async fn read_project_files(
     state: State<'_, DbState>,
     project_path: String,
     relative_paths: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
     let managed_dirs = cache::effective_managed_data_dirs_for_secret(&state.secret_path);
-    files::read_project_files_impl_with_exclusions(
-        Path::new(&project_path),
-        &relative_paths,
-        &managed_dirs,
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        files::read_project_files_impl_with_exclusions(
+            Path::new(&project_path),
+            &relative_paths,
+            &managed_dirs,
+        )
+    })
+    .await
+    .map_err(|e| format!("Error interno leyendo archivos del proyecto: {e}"))?
 }
 
 #[tauri::command]
@@ -295,9 +299,16 @@ fn cache_get(
 }
 
 #[tauri::command]
-fn cache_put(state: State<'_, DbState>, item: CachedDiagram) -> Result<CachedDiagram, String> {
-    let conn = lock_conn(&state)?;
-    cache_maintenance::save_desktop_diagram(&conn, &item)
+async fn cache_put(state: State<'_, DbState>, item: CachedDiagram) -> Result<CachedDiagram, String> {
+    let conn = std::sync::Arc::clone(&state.conn);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = conn
+            .lock()
+            .map_err(|_| "estado de base de datos envenenado".to_string())?;
+        cache_maintenance::save_desktop_diagram(&conn, &item)
+    })
+    .await
+    .map_err(|e| format!("Error interno guardando caché: {e}"))?
 }
 
 #[tauri::command]
@@ -333,37 +344,51 @@ async fn cache_diff(
 }
 
 #[tauri::command]
-fn cache_validate(
+async fn cache_validate(
     project_path: String,
     request: SaveRequest,
     include_mermaid: Option<bool>,
     include_graph: Option<bool>,
     state: State<'_, DbState>,
 ) -> Result<ValidationReport, String> {
-    let conn = lock_conn(&state)?;
-    cache_maintenance::validate(
-        &conn,
-        &project_path,
-        &request,
-        include_mermaid.unwrap_or(false),
-        include_graph.unwrap_or(false),
-    )
+    let conn = std::sync::Arc::clone(&state.conn);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = conn
+            .lock()
+            .map_err(|_| "estado de base de datos envenenado".to_string())?;
+        cache_maintenance::validate(
+            &conn,
+            &project_path,
+            &request,
+            include_mermaid.unwrap_or(false),
+            include_graph.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("Error interno validando caché: {e}"))?
 }
 
 #[tauri::command]
-fn cache_save(
+async fn cache_save(
     project_path: String,
     operation: String,
     request: SaveRequest,
     state: State<'_, DbState>,
 ) -> Result<CachedDiagram, String> {
-    let conn = lock_conn(&state)?;
-    let operation = match operation.as_str() {
-        "create" => CacheOperation::Create,
-        "update" => CacheOperation::Update,
-        _ => return Err("operation debe ser create o update".into()),
-    };
-    cache_maintenance::save(&conn, &project_path, operation, &request)
+    let conn = std::sync::Arc::clone(&state.conn);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = conn
+            .lock()
+            .map_err(|_| "estado de base de datos envenenado".to_string())?;
+        let operation = match operation.as_str() {
+            "create" => CacheOperation::Create,
+            "update" => CacheOperation::Update,
+            _ => return Err("operation debe ser create o update".into()),
+        };
+        cache_maintenance::save(&conn, &project_path, operation, &request)
+    })
+    .await
+    .map_err(|e| format!("Error interno guardando caché: {e}"))?
 }
 
 #[tauri::command]

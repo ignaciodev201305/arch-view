@@ -1,13 +1,15 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::cache::get_diagram;
+use crate::files::ConfinedRoot;
 use crate::models::{CacheStatus, CodeSearchHit, FileEntry, ProjectScan, ProjectSummary};
 
 const README_MAX_BYTES: u64 = 750 * 1024;
@@ -170,18 +172,49 @@ pub fn hash_confined_file(
     canonical: &Path,
     managed_dirs: &[PathBuf],
 ) -> Option<String> {
-    let file = crate::files::open_confined_file(canonical_root, canonical, managed_dirs, u64::MAX)?;
-    let mut reader = file.take(u64::MAX);
+    let mut file =
+        crate::files::open_confined_file(canonical_root, canonical, managed_dirs, u64::MAX)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let count = reader.read(&mut buffer).ok()?;
+        let count = file.read(&mut buffer).ok()?;
         if count == 0 {
             break;
         }
         hasher.update(&buffer[..count]);
     }
     Some(hex::encode(hasher.finalize()))
+}
+
+/// Abre el archivo confinado una sola vez, reutiliza el `Metadata` del
+/// descriptor abierto (eliminando el `stat` previo, un segundo `fstat` y la
+/// ventana TOCTOU) y calcula el SHA-256 sobre el mismo descriptor. El caller
+/// ya aplicó las reglas de exclusión y `.gitignore` sobre el destino resuelto,
+/// por eso se usa `open_confined_file_prechecked_with_metadata`.
+/// Devuelve `(content_hash, size, mtime_ns)`.
+fn hash_confined_file_with_metadata(
+    root: &ConfinedRoot,
+    canonical: &Path,
+    managed_dirs: &[PathBuf],
+    buffer: &mut [u8],
+) -> Option<(String, u64, i64)> {
+    let (mut file, metadata) = crate::files::open_confined_file_prechecked_with_metadata(
+        root,
+        canonical,
+        managed_dirs,
+        u64::MAX,
+    )?;
+    let size = metadata.len();
+    let mtime = mtime_ns(&metadata);
+    let mut hasher = Sha256::new();
+    loop {
+        let count = file.read(buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Some((hex::encode(hasher.finalize()), size, mtime))
 }
 
 fn compute_tree_hash(entries: &[(String, u64, i64)]) -> String {
@@ -254,6 +287,114 @@ pub fn compute_tree_hash_and_scan(project_path: &Path) -> Result<ProjectScan, St
     )
 }
 
+/// Resultado parcial acumulado por cada worker del recorrido paralelo.
+/// Se combina de forma determinista en el hilo principal al finalizar.
+struct WorkerResult {
+    entries: Vec<FileEntry>,
+    excluded_sensitive_count: usize,
+    total_files_scanned: usize,
+}
+
+/// Estado local de un worker: acumula en buffers propios sin contención de
+/// locks durante el recorrido/hashing. Al soltarse (`Drop`) al finalizar el
+/// recorrido, vuelca su resultado al `output` compartido con un único lock.
+struct WorkerState {
+    entries: Vec<FileEntry>,
+    excluded_sensitive_count: usize,
+    total_files_scanned: usize,
+    seen_files: HashSet<String>,
+    hash_buffer: Vec<u8>,
+    root: Arc<ConfinedRoot>,
+    project_path: PathBuf,
+    canonical_root: PathBuf,
+    managed_dirs: Vec<PathBuf>,
+    output: Arc<Mutex<Vec<WorkerResult>>>,
+}
+
+impl WorkerState {
+    fn process_entry(&mut self, entry: &ignore::DirEntry) {
+        if entry.depth() == 0 {
+            return;
+        }
+        let Some(rel) = to_posix_rel(&self.project_path, entry.path()) else {
+            return;
+        };
+        if is_ignored_segment(&rel) {
+            return;
+        }
+        let file_type = match entry.file_type() {
+            Some(t) => t,
+            None => return,
+        };
+        if file_type.is_dir() {
+            return;
+        }
+        // Symlinks (and any entry) must stay inside the canonical root.
+        let canonical = match entry.path().canonicalize() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if canonical == self.canonical_root || !canonical.starts_with(&self.canonical_root) {
+            return;
+        }
+        if crate::cache::path_is_in_managed_dirs(&canonical, &self.managed_dirs) {
+            return;
+        }
+        // La exclusión también se aplica al destino resuelto: un alias
+        // interno hacia un archivo sensible, bajo un segmento ignorado,
+        // ignorado por `.gitignore` o el propio `.gitignore` no entra.
+        // Para archivos normales (ruta resuelta == ruta recorrida), WalkBuilder
+        // ya aplicó `.gitignore`/`.ignore`, así que solo reconstruimos el
+        // matcher cuando el destino difiere (p. ej. un alias/symlink).
+        let canon_rel = to_posix_rel(&self.canonical_root, &canonical);
+        let resolved_differs = canon_rel.as_deref() != Some(rel.as_str());
+        if is_gitignore_file(&rel)
+            || canon_rel.as_deref().is_some_and(is_gitignore_file)
+            || canon_rel.as_deref().is_some_and(is_ignored_segment)
+            || (resolved_differs && is_resolved_gitignored(&self.canonical_root, &canonical))
+        {
+            return;
+        }
+        self.total_files_scanned += 1;
+        let canon_rel_sensitive = canon_rel.as_deref().is_some_and(is_sensitive_path);
+        if is_sensitive_path(&rel) || canon_rel_sensitive {
+            self.excluded_sensitive_count += 1;
+            return;
+        }
+        if !self.seen_files.insert(rel.clone()) {
+            return;
+        }
+        let Some((content_hash, size, mtime)) = hash_confined_file_with_metadata(
+            &self.root,
+            &canonical,
+            &self.managed_dirs,
+            &mut self.hash_buffer,
+        ) else {
+            return;
+        };
+        self.entries.push(FileEntry {
+            path: rel,
+            size,
+            is_dir: false,
+            mtime_ns: mtime,
+            content_hash,
+        });
+    }
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        let result = WorkerResult {
+            entries: std::mem::take(&mut self.entries),
+            excluded_sensitive_count: self.excluded_sensitive_count,
+            total_files_scanned: self.total_files_scanned,
+        };
+        if let Ok(mut output) = self.output.lock() {
+            output.push(result);
+        }
+    }
+}
+
 pub fn compute_tree_hash_and_scan_with_exclusions(
     project_path: &Path,
     managed_dirs: &[PathBuf],
@@ -264,6 +405,15 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
     let canonical_root = project_path
         .canonicalize()
         .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
+
+    let root = ConfinedRoot::new(&canonical_root)
+        .ok_or_else(|| format!("no se pudo abrir la raíz confinada: {}", canonical_root.display()))?;
+    let root = Arc::new(root);
+    let output: Arc<Mutex<Vec<WorkerResult>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
 
     let root_for_filter = project_path.to_path_buf();
     let managed_for_filter: Vec<PathBuf> = managed_dirs.to_vec();
@@ -277,6 +427,7 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
         .ignore(true)
         .parents(false)
         .follow_links(false)
+        .threads(num_threads)
         .filter_entry(move |entry| {
             if entry.depth() == 0 {
                 return true;
@@ -297,85 +448,55 @@ pub fn compute_tree_hash_and_scan_with_exclusions(
             }
         });
 
+    // Recorrido + filtrado + hashing paralelo. Cada worker acumula en buffers
+    // locales (sin locks) y vuelca su resultado al soltarse (`Drop`).
+    builder.build_parallel().run({
+        let root = Arc::clone(&root);
+        let output = Arc::clone(&output);
+        let project_path = project_path.to_path_buf();
+        let canonical_root = canonical_root.clone();
+        let managed_dirs = managed_dirs.to_vec();
+        move || {
+            let mut state = WorkerState {
+                entries: Vec::new(),
+                excluded_sensitive_count: 0,
+                total_files_scanned: 0,
+                seen_files: HashSet::new(),
+                hash_buffer: vec![0u8; 64 * 1024],
+                root: Arc::clone(&root),
+                project_path: project_path.clone(),
+                canonical_root: canonical_root.clone(),
+                managed_dirs: managed_dirs.clone(),
+                output: Arc::clone(&output),
+            };
+            Box::new(move |entry_result: Result<ignore::DirEntry, ignore::Error>| {
+                if let Ok(entry) = entry_result {
+                    state.process_entry(&entry);
+                }
+                WalkState::Continue
+            })
+        }
+    });
+
+    // Consolidación determinista en el hilo principal.
     let mut included: Vec<FileEntry> = Vec::new();
     let mut excluded_sensitive_count: usize = 0;
     let mut total_files_scanned: usize = 0;
     let mut seen_files: HashSet<String> = HashSet::new();
 
-    for result in builder.build() {
-        let entry = match result {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if entry.depth() == 0 {
-            continue;
+    {
+        let mut results = output.lock().map_err(|_| "lock envenenado".to_string())?;
+        for worker_result in results.drain(..) {
+            excluded_sensitive_count += worker_result.excluded_sensitive_count;
+            total_files_scanned += worker_result.total_files_scanned;
+            for entry in worker_result.entries {
+                // Deduplicar por path preservando la semántica de `seen_files`:
+                // el primer worker que insertó el path gana.
+                if seen_files.insert(entry.path.clone()) {
+                    included.push(entry);
+                }
+            }
         }
-        let Some(rel) = to_posix_rel(project_path, entry.path()) else {
-            continue;
-        };
-        if is_ignored_segment(&rel) {
-            continue;
-        }
-        let file_type = match entry.file_type() {
-            Some(t) => t,
-            None => continue,
-        };
-        if file_type.is_dir() {
-            continue;
-        }
-        // Symlinks (and any entry) must stay inside the canonical root.
-        let canonical = match entry.path().canonicalize() {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        if canonical == canonical_root || !canonical.starts_with(&canonical_root) {
-            continue;
-        }
-        if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
-            continue;
-        }
-        // La exclusión también se aplica al destino resuelto: un alias
-        // interno hacia un archivo sensible, bajo un segmento ignorado,
-        // ignorado por `.gitignore` o el propio `.gitignore` no entra.
-        // Para archivos normales (ruta resuelta == ruta recorrida), WalkBuilder
-        // ya aplicó `.gitignore`/`.ignore`, así que solo reconstruimos el
-        // matcher cuando el destino difiere (p. ej. un alias/symlink).
-        let canon_rel = to_posix_rel(&canonical_root, &canonical);
-        let resolved_differs = canon_rel.as_deref() != Some(rel.as_str());
-        if is_gitignore_file(&rel)
-            || canon_rel.as_deref().is_some_and(is_gitignore_file)
-            || canon_rel.as_deref().is_some_and(is_ignored_segment)
-            || (resolved_differs && is_resolved_gitignored(&canonical_root, &canonical))
-        {
-            continue;
-        }
-        total_files_scanned += 1;
-        let canon_rel_sensitive = canon_rel.as_deref().is_some_and(is_sensitive_path);
-        if is_sensitive_path(&rel) || canon_rel_sensitive {
-            excluded_sensitive_count += 1;
-            continue;
-        }
-        if !seen_files.insert(rel.clone()) {
-            continue;
-        }
-        let metadata = match std::fs::metadata(&canonical) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let content_hash = match hash_confined_file(&canonical_root, &canonical, managed_dirs) {
-            Some(hash) => hash,
-            None => continue,
-        };
-        included.push(FileEntry {
-            path: rel,
-            size: metadata.len(),
-            is_dir: false,
-            mtime_ns: mtime_ns(&metadata),
-            content_hash,
-        });
     }
 
     included.sort_by(|a, b| a.path.cmp(&b.path));
@@ -695,6 +816,8 @@ pub fn search_project_code_with_exclusions(
     let canonical_root = project_path
         .canonicalize()
         .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
+    let confined_root = ConfinedRoot::new(&canonical_root)
+        .ok_or_else(|| format!("no se pudo abrir la raíz confinada: {}", canonical_root.display()))?;
 
     let root_for_filter = project_path.to_path_buf();
     let managed_for_filter: Vec<PathBuf> = managed_dirs.to_vec();
@@ -770,12 +893,13 @@ pub fn search_project_code_with_exclusions(
         if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
             continue;
         }
-        let Some(bytes) = crate::files::read_confined_file_prechecked(
-            &canonical_root,
+        let Some(bytes) = crate::files::open_confined_file_prechecked(
+            &confined_root,
             &canonical,
             managed_dirs,
             SEARCH_MAX_FILE_BYTES,
-        ) else {
+        )
+        .and_then(|f| crate::files::read_confined_from_open_file(f, SEARCH_MAX_FILE_BYTES)) else {
             continue;
         };
         if bytes.contains(&0) {
@@ -1439,5 +1563,96 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    /// Regresión de determinismo y seguridad del escaneo paralelo: múltiples
+    /// ejecuciones sobre un árbol con symlinks, alias, archivos sensibles,
+    /// `.gitignore` y FIFOs deben producir hashes y contadores idénticos.
+    #[cfg(unix)]
+    #[test]
+    fn parallel_scan_is_deterministic_and_security_preserving() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(&proj.join(".gitignore"), "ignored.txt\n*.log\n");
+        write(&proj.join("src/main.rs"), "fn main() {}\n");
+        write(&proj.join("src/lib.rs"), "pub fn x() {}\n");
+        write(&proj.join("README.md"), "# Demo\n");
+        write(&proj.join(".env"), "API_KEY=secreto\n");
+        write(&proj.join("certs/server.pem"), "-----BEGIN-----\n");
+        write(&proj.join("ignored.txt"), "ignorame\n");
+        write(&proj.join("trace.log"), "log\n");
+        write(&proj.join("node_modules/pkg/index.js"), "x\n");
+        // Alias interno válido y alias hacia destinos excluidos.
+        std::os::unix::fs::symlink(proj.join("src/main.rs"), proj.join("src/alias-main.rs"))
+            .unwrap();
+        std::os::unix::fs::symlink(proj.join(".env"), proj.join("src/alias-env.txt")).unwrap();
+        std::os::unix::fs::symlink(proj.join("ignored.txt"), proj.join("src/alias-ignored.txt"))
+            .unwrap();
+        // Symlink hacia fuera del proyecto: debe rechazarse.
+        let outside = dir.path().join("outside.txt");
+        write(&outside, "fuera\n");
+        std::os::unix::fs::symlink(&outside, proj.join("src/alias-outside.txt")).unwrap();
+        // FIFO: no debe bloquear ni incluirse.
+        let status = std::process::Command::new("mkfifo")
+            .arg(proj.join("fifo.txt"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut reference: Option<ProjectScan> = None;
+        for run in 0..5 {
+            let scan = compute_tree_hash_and_scan(&proj).unwrap();
+            if let Some(ref ref_scan) = reference {
+                assert_eq!(scan.tree_hash, ref_scan.tree_hash, "run {run}: tree_hash");
+                assert_eq!(
+                    scan.content_hash, ref_scan.content_hash,
+                    "run {run}: content_hash"
+                );
+                assert_eq!(scan.scan_hash, ref_scan.scan_hash, "run {run}: scan_hash");
+                assert_eq!(scan.files, ref_scan.files, "run {run}: files");
+                assert_eq!(
+                    scan.excluded_sensitive_count, ref_scan.excluded_sensitive_count,
+                    "run {run}: excluded_sensitive_count"
+                );
+                assert_eq!(
+                    scan.total_files_scanned, ref_scan.total_files_scanned,
+                    "run {run}: total_files_scanned"
+                );
+                assert_eq!(scan.readme, ref_scan.readme, "run {run}: readme");
+                assert_eq!(
+                    scan.readme_path, ref_scan.readme_path,
+                    "run {run}: readme_path"
+                );
+            } else {
+                reference = Some(scan);
+            }
+        }
+
+        // Verificaciones de seguridad sobre el resultado de referencia.
+        let scan = reference.unwrap();
+        let found = paths(&scan);
+        assert!(found.contains("src/main.rs"), "{found:?}");
+        assert!(found.contains("src/lib.rs"), "{found:?}");
+        assert!(found.contains("src/alias-main.rs"), "{found:?}");
+        assert!(found.contains("README.md"), "{found:?}");
+        for excluded in [
+            ".env",
+            "certs/server.pem",
+            "ignored.txt",
+            "trace.log",
+            "src/alias-env.txt",
+            "src/alias-ignored.txt",
+            "src/alias-outside.txt",
+            "fifo.txt",
+        ] {
+            assert!(!found.contains(excluded), "{excluded} en {found:?}");
+        }
+        assert!(
+            !found.iter().any(|p| p.starts_with("node_modules")),
+            "{found:?}"
+        );
+        // .env, certs/server.pem y src/alias-env.txt (alias hacia .env).
+        assert_eq!(scan.excluded_sensitive_count, 3);
+        assert_eq!(scan.readme_path.as_deref(), Some("README.md"));
     }
 }

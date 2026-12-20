@@ -8,6 +8,228 @@ use crate::scanner::{is_excluded_resolved_path, is_sensitive_path};
 
 const MAX_FILE_BYTES: usize = 512 * 1024;
 
+// --- Raíz confinada reutilizable (optimización del escáner) ---
+//
+// `ConfinedRoot` abre `canonical_root` una sola vez y reutiliza el descriptor
+// para abrir cada archivo relativo a él con `openat`, evitando un `open` de la
+// raíz por archivo. En Linux/macOS el descriptor es de solo lectura y
+// `openat` sobre él es thread-safe, por lo que `&ConfinedRoot` es `Sync` y se
+// puede compartir entre los workers del recorrido paralelo. En el resto de
+// plataformas conserva la ruta canónica y delega en la apertura por ruta
+// con validación dev/ino.
+
+#[cfg(all(
+    unix,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )
+))]
+const AT_FDCWD: std::ffi::c_int = -100;
+
+pub(crate) struct ConfinedRoot {
+    canonical_root: PathBuf,
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    root_fd: std::os::unix::io::OwnedFd,
+}
+
+impl ConfinedRoot {
+    pub(crate) fn new(canonical_root: &Path) -> Option<Self> {
+        #[cfg(all(
+            unix,
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::FromRawFd;
+
+            let root_c = std::ffi::CString::new(canonical_root.as_os_str().as_bytes()).ok()?;
+            let fd = unsafe {
+                openat(
+                    AT_FDCWD,
+                    root_c.as_ptr(),
+                    CONF_O_DIRECTORY | CONF_O_NOFOLLOW | CONF_O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            let root_fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) };
+            Some(Self {
+                canonical_root: canonical_root.to_path_buf(),
+                root_fd,
+            })
+        }
+        #[cfg(not(all(
+            unix,
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        )))]
+        {
+            Some(Self {
+                canonical_root: canonical_root.to_path_buf(),
+            })
+        }
+    }
+
+    /// Abre `canonical` relativo al descriptor de la raíz (Unix) o por ruta
+    /// validada (resto), devolviendo también el `Metadata` ya consultado sobre
+    /// el descriptor abierto para evitar un segundo `fstat`.
+    pub(crate) fn open_file_with_metadata(
+        &self,
+        canonical: &Path,
+        managed_dirs: &[PathBuf],
+        max_bytes: u64,
+        check_exclusions: bool,
+    ) -> Option<(File, std::fs::Metadata)> {
+        let canonical_root = &self.canonical_root;
+        if canonical == canonical_root || !canonical.starts_with(canonical_root) {
+            return None;
+        }
+        if crate::cache::path_is_in_managed_dirs(canonical, managed_dirs) {
+            return None;
+        }
+        if check_exclusions && is_excluded_resolved_path(canonical_root, canonical) {
+            return None;
+        }
+
+        #[cfg(all(
+            unix,
+            any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            )
+        ))]
+        let file = self.open_via_root_fd(canonical)?;
+        #[cfg(all(
+            unix,
+            not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))
+        ))]
+        let file = open_by_path_checked(canonical)?;
+        #[cfg(not(unix))]
+        let file = File::open(canonical).ok()?;
+
+        let metadata = file.metadata().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let file_type = metadata.file_type();
+            if file_type.is_fifo()
+                || file_type.is_block_device()
+                || file_type.is_char_device()
+                || file_type.is_socket()
+            {
+                return None;
+            }
+        }
+        if !metadata.is_file() || metadata.len() > max_bytes {
+            return None;
+        }
+        Some((file, metadata))
+    }
+
+    /// Abre `canonical` relativo al descriptor de la raíz (Unix) o por ruta
+    /// validada (resto). Aplica confinamiento, directorios gestionados y,
+    /// opcionalmente, la política de exclusión sobre el destino resuelto.
+    pub(crate) fn open_file(
+        &self,
+        canonical: &Path,
+        managed_dirs: &[PathBuf],
+        max_bytes: u64,
+        check_exclusions: bool,
+    ) -> Option<File> {
+        self.open_file_with_metadata(canonical, managed_dirs, max_bytes, check_exclusions)
+            .map(|(file, _)| file)
+    }
+
+    /// Recorre los componentes de `canonical` a partir del descriptor de la
+    /// raíz ya abierto, abriendo cada directorio intermedio y el archivo final
+    /// con `O_NOFOLLOW`. Un alias introducido en cualquier componente durante
+    /// la operación hace fallar la apertura en lugar de seguirse silenciosamente.
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )
+    ))]
+    fn open_via_root_fd(&self, canonical: &Path) -> Option<File> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let rel = canonical.strip_prefix(&self.canonical_root).ok()?;
+        let mut names: Vec<std::ffi::OsString> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(name) => names.push(name.to_os_string()),
+                _ => return None,
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+
+        let last = names.len() - 1;
+        // El primer openat parte de root_fd (que no poseemos; no se envuelve
+        // en File). Los directorios intermedios se envuelven en File para que
+        // su descriptor se cierre al avanzar al siguiente componente.
+        let mut current_fd = self.root_fd.as_raw_fd();
+        let mut _dir_file: Option<File> = None;
+
+        for (idx, name) in names.iter().enumerate() {
+            let c_name = std::ffi::CString::new(name.as_bytes()).ok()?;
+            let flags = if idx == last {
+                // O_NONBLOCK evita bloquearse si el destino final es un FIFO;
+                // el tipo se rechaza después sobre el descriptor abierto.
+                CONF_O_NOFOLLOW | CONF_O_NONBLOCK | CONF_O_CLOEXEC
+            } else {
+                CONF_O_DIRECTORY | CONF_O_NOFOLLOW | CONF_O_CLOEXEC
+            };
+            let fd = unsafe { openat(current_fd, c_name.as_ptr(), flags) };
+            if fd < 0 {
+                return None;
+            }
+            let opened = unsafe { File::from_raw_fd(fd) };
+            if idx == last {
+                return Some(opened);
+            }
+            current_fd = opened.as_raw_fd();
+            // Al reasignar, el File del directorio anterior se drops y cierra
+            // su descriptor (excepto root_fd, que nunca se envuelve).
+            _dir_file = Some(opened);
+        }
+        None
+    }
+}
+
 fn resolve_inside(
     canonical_root: &Path,
     project_path: &Path,
@@ -138,73 +360,6 @@ extern "C" {
     ) -> std::ffi::c_int;
 }
 
-/// Recorre los componentes de `canonical` a partir del descriptor de la raíz
-/// canonizada, abriendo cada directorio intermedio y el archivo final con
-/// `O_NOFOLLOW`. Un alias introducido en cualquier componente durante la
-/// operación hace fallar la apertura en lugar de seguirse silenciosamente.
-#[cfg(all(
-    unix,
-    any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    )
-))]
-fn open_via_root_fd(canonical_root: &Path, canonical: &Path) -> Option<File> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::{AsRawFd, FromRawFd};
-
-    const AT_FDCWD: std::ffi::c_int = -100;
-
-    let rel = canonical.strip_prefix(canonical_root).ok()?;
-    let mut names: Vec<std::ffi::OsString> = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            std::path::Component::Normal(name) => names.push(name.to_os_string()),
-            _ => return None,
-        }
-    }
-    if names.is_empty() {
-        return None;
-    }
-
-    let root_c = std::ffi::CString::new(canonical_root.as_os_str().as_bytes()).ok()?;
-    let root_fd = unsafe {
-        openat(
-            AT_FDCWD,
-            root_c.as_ptr(),
-            CONF_O_DIRECTORY | CONF_O_NOFOLLOW | CONF_O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return None;
-    }
-    let mut dir_file = unsafe { File::from_raw_fd(root_fd) };
-
-    let last = names.len() - 1;
-    for (idx, name) in names.iter().enumerate() {
-        let c_name = std::ffi::CString::new(name.as_bytes()).ok()?;
-        let flags = if idx == last {
-            // O_NONBLOCK evita bloquearse si el destino final es un FIFO;
-            // el tipo se rechaza después sobre el descriptor abierto.
-            CONF_O_NOFOLLOW | CONF_O_NONBLOCK | CONF_O_CLOEXEC
-        } else {
-            CONF_O_DIRECTORY | CONF_O_NOFOLLOW | CONF_O_CLOEXEC
-        };
-        let fd = unsafe { openat(dir_file.as_raw_fd(), c_name.as_ptr(), flags) };
-        if fd < 0 {
-            return None;
-        }
-        let opened = unsafe { File::from_raw_fd(fd) };
-        if idx == last {
-            return Some(opened);
-        }
-        dir_file = opened;
-    }
-    None
-}
-
 /// Unix sin recorrido por descriptor de raíz (otros sistemas): abre por ruta
 /// y exige que el descriptor abierto tenga el mismo `dev`/`ino` que la
 /// candidata validada, de modo que una sustitución entre ambas comprobaciones
@@ -235,73 +390,43 @@ fn open_by_path_checked(canonical: &Path) -> Option<File> {
 
 /// Abre `canonical` confinado a `canonical_root`, valida que sea un archivo
 /// regular de tamaño <= `max_bytes` sobre el descriptor abierto y lo devuelve
-/// listo para leer sin reabrir por nombre.
+/// listo para leer sin reabrir por nombre. Mantiene la comprobación completa
+/// de exclusiones sobre el destino resuelto para los llamadores que no la han
+/// aplicado previamente.
 pub(crate) fn open_confined_file(
     canonical_root: &Path,
     canonical: &Path,
     managed_dirs: &[PathBuf],
     max_bytes: u64,
 ) -> Option<File> {
-    open_confined_file_inner(canonical_root, canonical, managed_dirs, max_bytes, true)
+    let root = ConfinedRoot::new(canonical_root)?;
+    root.open_file(canonical, managed_dirs, max_bytes, true)
 }
 
-fn open_confined_file_inner(
-    canonical_root: &Path,
+/// Variante para llamadores que ya aplicaron las reglas de exclusión y
+/// `.gitignore`/`.ignore` sobre el destino resuelto (p. ej. el escáner tras
+/// el filtrado del walker). Omite `is_excluded_resolved_path` pero mantiene
+/// confinamiento a `canonical_root`, exclusión de `managed_dirs`,
+/// `O_NOFOLLOW`/`openat` relativo al descriptor de la raíz y validación
+/// `is_file()`/`!is_fifo()` sobre el descriptor abierto.
+pub(crate) fn open_confined_file_prechecked(
+    root: &ConfinedRoot,
     canonical: &Path,
     managed_dirs: &[PathBuf],
     max_bytes: u64,
-    check_exclusions: bool,
 ) -> Option<File> {
-    if canonical == canonical_root || !canonical.starts_with(canonical_root) {
-        return None;
-    }
-    if crate::cache::path_is_in_managed_dirs(canonical, managed_dirs) {
-        return None;
-    }
-    if check_exclusions && is_excluded_resolved_path(canonical_root, canonical) {
-        return None;
-    }
+    root.open_file(canonical, managed_dirs, max_bytes, false)
+}
 
-    #[cfg(all(
-        unix,
-        any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        )
-    ))]
-    let file = open_via_root_fd(canonical_root, canonical)?;
-    #[cfg(all(
-        unix,
-        not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        ))
-    ))]
-    let file = open_by_path_checked(canonical)?;
-    #[cfg(not(unix))]
-    let file = File::open(canonical).ok()?;
-
-    let metadata = file.metadata().ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        let file_type = metadata.file_type();
-        if file_type.is_fifo()
-            || file_type.is_block_device()
-            || file_type.is_char_device()
-            || file_type.is_socket()
-        {
-            return None;
-        }
-    }
-    if !metadata.is_file() || metadata.len() > max_bytes {
-        return None;
-    }
-    Some(file)
+/// Igual que `open_confined_file_prechecked`, devolviendo también el `Metadata`
+/// del descriptor abierto para unificar `fstat` y lectura/hashing.
+pub(crate) fn open_confined_file_prechecked_with_metadata(
+    root: &ConfinedRoot,
+    canonical: &Path,
+    managed_dirs: &[PathBuf],
+    max_bytes: u64,
+) -> Option<(File, std::fs::Metadata)> {
+    root.open_file_with_metadata(canonical, managed_dirs, max_bytes, false)
 }
 
 /// Lee como máximo `max_bytes` bytes del archivo ya abierto; si constan más
@@ -325,19 +450,6 @@ pub(crate) fn read_confined_file(
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
     let file = open_confined_file(canonical_root, canonical, managed_dirs, max_bytes)?;
-    read_confined_from_open_file(file, max_bytes)
-}
-
-/// Variante para llamadores del walker (`search_project_code_with_exclusions`)
-/// que ya validaron las exclusiones sobre `rel` y sobre el destino resuelto,
-/// evitando reconstruir el matcher de `.gitignore` una segunda vez por archivo.
-pub(crate) fn read_confined_file_prechecked(
-    canonical_root: &Path,
-    canonical: &Path,
-    managed_dirs: &[PathBuf],
-    max_bytes: u64,
-) -> Option<Vec<u8>> {
-    let file = open_confined_file_inner(canonical_root, canonical, managed_dirs, max_bytes, false)?;
     read_confined_from_open_file(file, max_bytes)
 }
 

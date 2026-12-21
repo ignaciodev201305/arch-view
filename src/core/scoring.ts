@@ -9,7 +9,10 @@ const NOISE_PATTERNS = [
   /(^|\/)__tests__\//,
   /(^|\/)mocks?\//,
   /(^|\/)fixtures?\//,
-  /(^|\/)e2e\//,
+  /(^|\/)(?:[^/]+[-_.])?e2e(?:[-_.][^/]*)?\//i,
+  /(^|\/)(?:goldens?|__snapshots__|testdata)\//i,
+  /(^|\/)(?:benchmark|bench)[_.-][^/]+$/i,
+  /\.spec$/i,
   // Directorios de docs/ejemplos (solo raíz o plural para no excluir paquetes Java com/example/)
   /(^|\/)docs?\//,
   /(^|\/)examples\//,
@@ -176,13 +179,14 @@ function scoreFile(entry: FileEntry): number {
 
   let score = 0;
 
+  let nameScore = 0;
   // Puntuación por nombre de archivo (coincidencia exacta con keywords)
   for (const [i, keyword] of ARCH_KEYWORDS.entries()) {
     const weight = ARCH_KEYWORDS.length - i;
     if (name === keyword) {
-      score += weight * 10;
+      nameScore = Math.max(nameScore, weight * 10);
     } else if (name.startsWith(keyword) || name.endsWith(keyword) || name.includes(keyword)) {
-      score += weight * 5;
+      nameScore = Math.max(nameScore, weight * 5);
     }
     const plural = keyword.endsWith('ity') || keyword.endsWith('ory')
       ? `${keyword.slice(0, -1)}ies`
@@ -191,6 +195,8 @@ function scoreFile(entry: FileEntry): number {
       score += weight * 3;
     }
   }
+
+  score += nameScore;
 
   // Bonus por estar en directorio raíz o src/
   if (dirParts.length <= 1 || dirParts[0] === 'src' || dirParts[0] === 'lib') {
@@ -286,8 +292,28 @@ export function selectCandidatePathsForIndex(files: FileEntry[]): string[] {
     .map(f => ({ file: f, score: scoreFile(f) }))
     .sort((a, b) => b.score - a.score);
 
-  // Tomar hasta 80
-  return scored.slice(0, 80).map(s => s.file.path);
+  // Reservar manifiestos cercanos a los candidatos para resolver crates y alias.
+  const paths = scored.map(s => s.file.path);
+  if (paths.length <= 80) return paths;
+  const available = new Set(paths);
+  const configs = new Set<string>();
+  for (const path of paths.slice(0, 72)) {
+    const config = path.endsWith('.rs') ? 'Cargo.toml' : /\.[cm]?[jt]sx?$/.test(path) ? 'tsconfig.json' : null;
+    if (!config) continue;
+    const parts = path.split('/');
+    parts.pop();
+    while (true) {
+      const candidate = [...parts, config].join('/');
+      if (available.has(candidate)) {
+        configs.add(candidate);
+        break;
+      }
+      if (!parts.length) break;
+      parts.pop();
+    }
+    if (configs.size >= 8) break;
+  }
+  return [...new Set([...paths.slice(0, 72), ...configs, ...paths.slice(72, 80)])].slice(0, 80);
 }
 
 /**
@@ -311,8 +337,7 @@ export function selectFilesForContext(
     .map(f => {
       let score = scoreFile(f);
       if (inboundCounts && inboundCounts[f.path]) {
-        // Boost: min(inbound, 8) * 6
-        score += Math.min(inboundCounts[f.path], 8) * 6;
+        score += Math.min(inboundCounts[f.path], 8) * 40;
       }
       return { file: f, score };
     })
@@ -324,7 +349,7 @@ export function selectFilesForContext(
   const selectedReferences: string[] = [];
 
   for (const { file, score } of scored) {
-    if (score === 0) continue;
+    if (score === 0 || file.size > 512 * 1024) continue;
 
     const dir = file.path.split('/').slice(0, -1).join('/') || 'root';
     const count = seenDirs.get(dir) || 0;
@@ -345,32 +370,64 @@ export function selectFilesForContext(
     }
   }
 
+  // Si hay pocos directorios, completar con las mejores referencias restantes.
+  selectedExcerpts.push(...selectedReferences.splice(0, 12 - selectedExcerpts.length));
+
   // listedPaths = todos los archivos no-ruido no-sensibles (para árbol visual)
   const listedPaths = filtered.map(f => f.path).sort();
 
-  // Generar treeText (máx 24,000 chars)
-  const treeLines: string[] = [];
-  let treeChars = 0;
-  const MAX_TREE_CHARS = 24000;
-
-  for (const path of listedPaths) {
-    const line = `  ${path}`;
-    if (treeChars + line.length > MAX_TREE_CHARS) {
-      treeLines.push('  ... (truncated)');
-      break;
-    }
-    treeLines.push(line);
-    treeChars += line.length + 1;
-  }
-
-  const treeText = treeLines.join('\n');
+  const ranked = scored.map(({ file }) => file.path);
+  const { treeText, visible } = buildContextTree(listedPaths, ranked, selectedExcerpts, selectedReferences, inboundCounts);
 
   return {
-    excerptPaths: selectedExcerpts,
-    referencePaths: selectedReferences,
+    excerptPaths: selectedExcerpts.filter(path => visible.has(path)),
+    referencePaths: selectedReferences.filter(path => visible.has(path)),
     listedPaths,
     treeText,
   };
 }
 
 export { isNoise, isSensitive, scoreFile };
+
+/** Reservar espacio por categoría y redistribuir lo sobrante por relevancia. */
+function buildContextTree(
+  listed: string[], ranked: string[], excerpts: string[], references: string[],
+  inbound: Record<string, number> = {},
+) {
+  const max = 24000;
+  const marker = '  ... (truncated)';
+  const lines = (paths: string[]) => paths.map(path => '  ' + path).join('\n');
+  if (listed.reduce((total, path) => total + path.length + 3, -1) <= max) {
+    return { visible: new Set(listed), treeText: lines(listed) };
+  }
+  const visible = new Set<string>();
+  let remaining = max - marker.length;
+  function add(paths: string[], quota = remaining) {
+    for (const path of paths) {
+      const cost = path.length + 3;
+      if (visible.has(path) || cost > quota || cost > remaining) continue;
+      visible.add(path);
+      remaining -= cost;
+      quota -= cost;
+      if (remaining <= 3) break;
+    }
+  }
+
+  // La selección obligatoria tiene prioridad incluso con nombres muy largos.
+  const first = Math.floor(remaining * 0.35);
+  add(excerpts);
+  const entrypoints = ranked.filter(p => /(^|\/)(main|index|app|server|program|entry)\./i.test(p));
+  add([...references, ...entrypoints], Math.max(0, first - (max - marker.length - remaining)));
+  add(ranked.filter(p => inbound[p] > 0).sort((a, b) => inbound[b] - inbound[a]), max * 0.30);
+  const directories = new Set<string>();
+  const representatives = ranked.filter(path => {
+    const dir = path.slice(0, path.lastIndexOf('/') + 1);
+    if (directories.has(dir)) return false;
+    directories.add(dir);
+    return true;
+  });
+  add(representatives, max * 0.25);
+  add(ranked.filter(p => /(^|\/)(package\.json|cargo\.toml|go\.mod|pom\.xml|pyproject\.toml|[^/]*config[.][^/]+)$/i.test(p)), max * 0.10);
+  add(ranked);
+  return { visible, treeText: lines([...visible].sort()) + '\n' + marker };
+}

@@ -1,6 +1,8 @@
 import type { AiProvider, ArchitectureGraph, GenerationStage } from '../types';
 import type { Locale } from '../i18n/types';
-import { ArchitectureGraphSchema } from './graph-schema';
+import type { DetectedRelation } from './source-index';
+import { restoreConnections, graphEvidence, graphQuality, type GraphQualityReport } from './graph-quality';
+import { validateAndCleanGraph } from './graph-schema';
 import { effectiveCustomInstructions } from './source-excerpt';
 
 /**
@@ -38,24 +40,33 @@ export function resolveModelForProvider(provider: AiProvider, model?: string | n
   return trimmed || defaultModelForProvider(provider);
 }
 
+const graphBudgets = [
+  { nodes: 25, edges: 45 },
+  { nodes: 18, edges: 30 },
+  { nodes: 12, edges: 20 },
+] as const;
+
+type GraphBudget = (typeof graphBudgets)[number];
+
 /**
  * Construye el JSON Schema para response_format
  */
-function buildJsonSchema(): object {
+function buildJsonSchema(budget?: GraphBudget) {
   return {
     name: 'architecture_graph',
     strict: true,
     schema: {
       type: 'object',
       properties: {
-        explanation: { type: 'string' },
+        explanation: { type: 'string', ...(budget && { maxLength: 2000 }) },
         groups: {
           type: 'array',
+          ...(budget && { maxItems: 15 }),
           items: {
             type: 'object',
             properties: {
               id: { type: 'string' },
-              label: { type: 'string' },
+              label: { type: 'string', ...(budget && { maxLength: 96 }) },
             },
             required: ['id', 'label'],
             additionalProperties: false,
@@ -63,15 +74,16 @@ function buildJsonSchema(): object {
         },
         nodes: {
           type: 'array',
+          ...(budget && { maxItems: budget.nodes }),
           items: {
             type: 'object',
             properties: {
               id: { type: 'string' },
-              label: { type: 'string' },
+              label: { type: 'string', ...(budget && { maxLength: 96 }) },
               groupId: { anyOf: [{ type: 'string' }, { type: 'null' }] },
               shape: { type: 'string', enum: ['box', 'database', 'queue', 'document', 'circle', 'hexagon'] },
               path: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-              summary: { type: 'string' },
+              summary: { type: 'string', ...(budget && { maxLength: 600 }) },
             },
             required: ['id', 'label', 'groupId', 'shape', 'path', 'summary'],
             additionalProperties: false,
@@ -79,12 +91,13 @@ function buildJsonSchema(): object {
         },
         edges: {
           type: 'array',
+          ...(budget && { maxItems: budget.edges }),
           items: {
             type: 'object',
             properties: {
               from: { type: 'string' },
               to: { type: 'string' },
-              label: { type: 'string' },
+              label: { type: 'string', ...(budget && { maxLength: 80 }) },
               style: { type: 'string', enum: ['solid', 'dashed'] },
               evidencePath: { anyOf: [{ type: 'string' }, { type: 'null' }] },
             },
@@ -102,11 +115,11 @@ function buildJsonSchema(): object {
 /**
  * Construye el prompt del sistema de la solicitud de arquitectura
  */
-export function buildArchitectureSystemPrompt(locale: Locale = 'es'): string {
+export function buildArchitectureSystemPrompt(locale: Locale = 'es', budget: GraphBudget = graphBudgets[0]): string {
   const isEn = locale === 'en';
-  const nodeBudgetRule = isEn
-    ? 'Aim for a clean, readable map of 14 to 22 well-grouped nodes (maximum 25). Do not saturate the map with 35-40 nodes; group related components instead of drawing every file.'
-    : 'Apunta a un mapa limpio y legible de 14 a 22 nodos bien agrupados (máximo 25). No satures el mapa con 35-40 nodos; agrupa los componentes relacionados en lugar de dibujar cada archivo.';
+  const nodeBudgetRule = budget !== graphBudgets[0] ? retryInstructions(budget, locale) : isEn
+    ? `Aim for 14 to 22 nodes (maximum ${budget.nodes}). Group related components by subsystem. Use one short sentence per summary.`
+    : `Apunta a 14-22 nodos (máximo ${budget.nodes}). Agrupa componentes por subsistema. Usa una frase breve por resumen.`;
   const docsRule = isEn
     ? 'Do NOT include documentation example files (docs_src/, docs/, examples/, example/, samples/, benchmarks/, demo/, demos/, tutorials/) or test directories (__tests__/, tests/, test/) as nodes in the main architecture map; they must not consume the node budget.'
     : 'NO incluyas archivos de ejemplos de documentación (docs_src/, docs/, examples/, example/, samples/, benchmarks/, demo/, demos/, tutorials/) ni directorios de pruebas (__tests__/, tests/, test/) como nodos en el mapa de arquitectura principal; no deben consumir el presupuesto de nodos.';
@@ -117,9 +130,9 @@ export function buildArchitectureSystemPrompt(locale: Locale = 'es'): string {
 
 REGLAS CRÍTICAS:
 1. SOLO usa rutas de archivo EXACTAS del árbol proporcionado (<file_tree>). NO inventes rutas.
-2. Cada nodo DEBE tener un "summary" de 1-2 frases explicando QUÉ HACE ese componente.
+2. Cada nodo DEBE tener un "summary" de una frase breve explicando qué hace el componente.
 3. Los "groups" son subsistemas lógicos (máx 15). Los "nodes" son componentes/procesos. ${nodeBudgetRule}
-4. Los "edges" representan flujos de datos/control (máx 100). Usa "style": "solid" para llamadas directas, "dashed" para async/eventos.
+4. Incluye las relaciones verificables entre los componentes. Usa exactamente los id de nodes en from y to. Una importación no demuestra una llamada. Los "edges" representan flujos de datos/control (máx ${budget.edges}). Usa "style": "solid" para llamadas directas, "dashed" para async/eventos.
 5. "evidencePath" debe ser un archivo real donde ocurre la conexión.
 6. IDs: solo minúsculas, números, underscore. Empiezan con letra. Ej: "api_gateway", "user_service".
 7. Shapes: "box" (servicio/componente), "database" (BD), "queue" (cola/mensajería), "document" (archivo/config), "circle" (actor externo), "hexagon" (pipeline/motor).
@@ -129,7 +142,7 @@ REGLAS CRÍTICAS:
 11. ${docsRule}
 12. ${barrelRule}
 
-FORMATO DE SALIDA: JSON válido conforme al schema proporcionado.`;
+FORMATO DE SALIDA: JSON compacto, sin Markdown. Campos obligatorios: explanation, groups [{id,label}], nodes [{id,label,groupId,shape,path,summary}], edges [{from,to,label,style,evidencePath}]. Usa null para groupId, path o evidencePath si no corresponden.`;
 }
 
 /**
@@ -184,6 +197,16 @@ export function buildUserPrompt(params: {
  */
 function stripJsonFences(text: string): string {
   const trimmed = text.trim();
+  // No alterar Markdown ni secuencias como ",]" dentro de strings JSON válidos.
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    if (!trimmed.includes('```') && !/,\s*[}\]]/.test(trimmed)) return trimmed;
+    try {
+      JSON.parse(trimmed);
+      return trimmed;
+    } catch {
+      // Intentar recuperar el formato defectuoso de abajo.
+    }
+  }
   // 1. Bloque ```json ... ``` en cualquier parte del texto
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   let candidate = fenced ? fenced[1].trim() : trimmed;
@@ -214,6 +237,20 @@ export async function callMistralApi(
   signal?: AbortSignal,
   provider?: AiProvider
 ): Promise<string> {
+  const response = await requestCompletion(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal, provider);
+  return response.text;
+}
+
+async function requestCompletion(
+  apiKey: string,
+  model: string,
+  systemPrompt: string,
+  userPrompt: string,
+  jsonSchema: object,
+  signal?: AbortSignal,
+  provider?: AiProvider,
+  jsonObjectOnly = false
+) {
   const buildBody = (responseFormat: object) => ({
     model,
     messages: [
@@ -227,7 +264,7 @@ export async function callMistralApi(
 
   const doRequest = async (
     responseFormat: object
-  ): Promise<{ ok: boolean; status: number; data?: { choices?: Array<{ message?: { content?: unknown } }> }; errorText?: string }> => {
+  ): Promise<{ ok: boolean; status: number; data?: { choices?: Array<{ finish_reason?: string; message?: { content?: unknown } }> }; errorText?: string }> => {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
@@ -277,13 +314,13 @@ export async function callMistralApi(
     return { ok: false, status: response.status, errorText: await response.text() };
   };
 
-  let res = await doRequest({
-    type: 'json_schema',
-    json_schema: jsonSchema,
-  });
+  let res = await doRequest(jsonObjectOnly
+    ? { type: 'json_object' }
+    : { type: 'json_schema', json_schema: jsonSchema });
 
-  // Fallback a json_object si el modelo/endpoint rechaza json_schema estricto
-  if (res.status === 400 || res.status === 422) {
+  // Recordar el rechazo solo durante esta generación, sin afectar otros modelos.
+  if (!jsonObjectOnly && (res.status === 400 || res.status === 422)) {
+    jsonObjectOnly = true;
     res = await doRequest({ type: 'json_object' });
   }
 
@@ -293,17 +330,65 @@ export async function callMistralApi(
     );
   }
 
-  const content = res.data?.choices?.[0]?.message?.content;
-  if (typeof content === 'string') {
-    return stripJsonFences(content);
-  }
-  if (Array.isArray(content)) {
-    const joined = content
-      .map((part: { text?: string }) => (typeof part?.text === 'string' ? part.text : ''))
-      .join('');
-    return stripJsonFences(joined);
-  }
-  return '';
+  const choice = res.data?.choices?.[0];
+  const content = choice?.message?.content;
+  const text = Array.isArray(content)
+    ? content.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+    : typeof content === 'string' ? content : '';
+  return { text: stripJsonFences(text), finishReason: choice?.finish_reason, jsonObjectOnly };
+}
+
+function retryInstructions(budget: GraphBudget, locale: Locale): string {
+  return locale === 'en'
+    ? `Return a complete compact JSON graph with at most ${budget.nodes} nodes and ${budget.edges} edges. Merge related components into essential subsystems. Use short summaries, unique IDs and only references to declared IDs.`
+    : `Devuelve un grafo JSON completo y compacto de máximo ${budget.nodes} nodos y ${budget.edges} conexiones. Agrupa componentes en subsistemas esenciales. Usa resúmenes breves, IDs únicos y referencias solo a IDs declarados.`;
+}
+
+interface EdgeRepair {
+  graph: ArchitectureGraph;
+  links: ReturnType<typeof graphEvidence>;
+  allowIndependent: boolean;
+}
+
+function repairRequest(repair: EdgeRepair, budget: GraphBudget, en: boolean, approved: string) {
+  const nodes = repair.graph.nodes.map(({ id, path }) => ({
+    id, path: path && approved.includes(path) ? path : null,
+  }));
+  const endpoint = { type: 'string', enum: nodes.map(node => node.id) };
+  const edges = buildJsonSchema(budget).schema.properties.edges;
+  const schema = {
+    name: 'architecture_connections', strict: true,
+    schema: {
+      type: 'object', additionalProperties: false, required: ['edges', 'independent'],
+      properties: {
+        independent: { type: 'boolean' },
+        edges: {
+          ...edges,
+          items: {
+            ...edges.items,
+            properties: { ...edges.items.properties, from: endpoint, to: endpoint },
+          },
+        },
+      },
+    },
+  };
+  const instructions = en
+    ? 'Return only JSON {edges, independent}. Keep the supplied IDs. Add only missing, evidenced relationships. A static reference does not prove a call. Set independent=true only for genuinely unrelated components. Never invent links.'
+    : 'Devuelve solo JSON {edges, independent}. Conserva los IDs indicados. Añade solo relaciones faltantes con evidencia. Una referencia estática no demuestra una llamada. Usa independent=true solo para componentes realmente independientes. No inventes conexiones.';
+  const context = {
+    nodes, references: repair.links,
+    existing: repair.graph.edges.map(({ from, to }) => ({ from, to })),
+    maxEdges: budget.edges,
+    edgeFields: ['from', 'to', 'label', 'style (solid|dashed)', 'evidencePath'],
+  };
+  return { schema, instructions: instructions + '\n' + JSON.stringify(context) };
+}
+
+export interface GraphAttempt extends GraphQualityReport {
+  attempt: number;
+  repair: boolean;
+  finishReason?: string;
+  invalidEndpoints: number;
 }
 
 /**
@@ -326,6 +411,8 @@ export async function generateArchitectureGraph(params: {
   /** Idioma de salida del grafo (títulos/etiquetas/resúmenes). Por defecto `'es'`. */
   locale?: Locale;
   knownPaths: Set<string>;
+  relations?: DetectedRelation[];
+  onQuality?: (report: GraphAttempt) => void;
   onStage?: (stage: GenerationStage, detail?: string) => void;
   signal?: AbortSignal;
 }): Promise<ArchitectureGraph> {
@@ -344,83 +431,111 @@ export async function generateArchitectureGraph(params: {
   } = params;
 
   const locale = params.locale ?? 'es';
-  const systemPrompt = params.systemPrompt ?? buildArchitectureSystemPrompt(locale);
+  const defaultPrompt = buildArchitectureSystemPrompt(locale);
+  const systemPrompt = params.systemPrompt ?? defaultPrompt;
   const userPrompt =
     params.userPrompt ??
     buildUserPrompt({ projectName, treeText, readme, sourceFilesText, customInstructions, locale });
-  const jsonSchema = buildJsonSchema();
+  const en = locale === 'en';
+  let jsonObjectOnly = false;
+  const failures: string[] = [];
+  let repair: EdgeRepair | undefined;
 
-  let lastGraph: unknown = null;
-  let lastErrors: string[] = [];
+  for (const [index, budget] of graphBudgets.entries()) {
+    const attempt = `${index + 1}/${graphBudgets.length}`;
+    const edgeRequest = repair && repairRequest(repair, budget, en, userPrompt);
+    if (edgeRequest) {
+      onStage?.('repairing', en ? `Repairing connections (${attempt})` : `Reparando conexiones (${attempt})`);
+    } else {
+      onStage?.('generating', en
+        ? `Attempt ${attempt} · up to ${budget.nodes} nodes and ${budget.edges} edges`
+        : `Intento ${attempt} · máximo ${budget.nodes} nodos y ${budget.edges} conexiones`);
+    }
 
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    onStage?.('generating', `Attempt ${attempt}/3`);
-
+    // La reparación conserva los archivos aprobados y no reenvía el grafo completo.
+    let instructions = systemPrompt;
+    if (index > 0) {
+      instructions = systemPrompt === defaultPrompt
+        ? buildArchitectureSystemPrompt(locale, budget)
+        : `${systemPrompt}\n\n${retryInstructions(budget, locale)}`;
+    }
     try {
-      const responseText = await callMistralApi(apiKey, model, systemPrompt, userPrompt, jsonSchema, signal, provider);
-
+      const response = await requestCompletion(
+        apiKey, model, edgeRequest?.instructions ?? instructions, userPrompt,
+        edgeRequest?.schema ?? buildJsonSchema(budget), signal, provider, jsonObjectOnly
+      );
+      jsonObjectOnly = response.jsonObjectOnly;
+      if (response.finishReason === 'length') {
+        throw new Error(en ? 'Output token limit reached' : 'Respuesta truncada por el límite de tokens');
+      }
       onStage?.('validating');
-
       let parsed: unknown;
       try {
-        parsed = JSON.parse(responseText);
+        parsed = JSON.parse(response.text);
       } catch {
-        const preview = responseText.slice(0, 120).replace(/\s+/g, ' ');
-        throw new Error(`Invalid JSON response from model (len=${responseText.length}): ${preview}`);
+        throw new Error(en ? 'Invalid JSON from model' : 'El modelo devolvió JSON inválido');
       }
 
-      // Validar y limpiar
-      const result = validateAndCleanGraphWithFeedback(parsed, knownPaths, lastErrors);
-
-      if (result.ok) {
-        onStage?.('compiling');
-        return result.graph;
+      // json_object no impone maxItems. Reagrupar antes que cortar nodos o conexiones.
+      const raw = parsed as (Partial<ArchitectureGraph> & { independent?: boolean }) | null;
+      if ((!repair && Array.isArray(raw?.nodes) && raw.nodes.length > budget.nodes) ||
+          (Array.isArray(raw?.edges) && raw.edges.length > budget.edges)) {
+        throw new Error(en ? 'Graph exceeds the current size limit' : 'El grafo supera el límite de tamaño del intento');
       }
-
-      // Error estructural - preparar para reintento
-      lastGraph = parsed;
-      lastErrors = result.errors;
-      onStage?.('repairing', `Validation errors: ${result.errors.join('; ')}`);
-
-      // Construir prompt de reparación
-      const repairPrompt =
-        locale === 'en'
-          ? `${userPrompt}\n\n=== PREVIOUS FAILED ATTEMPT ===\n${JSON.stringify(lastGraph, null, 2)}\n\n=== VALIDATION ERRORS ===\n${lastErrors.map(e => `- ${e}`).join('\n')}\n\nFix the errors and return ONLY the valid JSON, with titles, labels, summaries and explanation in English.`
-          : `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastGraph, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map(e => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido.`;
-
-      // Reintentar con feedback
-      const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal, provider);
-
-      try {
-        parsed = JSON.parse(repairResponse);
-      } catch {
-        throw new Error('Invalid JSON in repair response');
+      const candidate = repair ? { ...repair.graph, edges: raw?.edges } : parsed;
+      const result = validateAndCleanGraph(sanitizeRawGraphEdges(candidate), knownPaths);
+      if (!result.ok) {
+        throw new Error(result.errors.slice(0, 3).join('; ').slice(0, 300));
       }
-
-      const retryResult = validateAndCleanGraphWithFeedback(parsed, knownPaths, lastErrors);
-      if (retryResult.ok) {
-        onStage?.('compiling');
-        return retryResult.graph;
+      const rawCount = raw?.edges?.length ?? 0;
+      const graph = result.graph;
+      if (repair) {
+        // Conservar relaciones válidas y exigir una ruta real para cada adición.
+        const additions = graph.edges.filter(e => e.evidencePath && userPrompt.includes(e.evidencePath));
+        const combined = { ...graph, edges: [...repair.graph.edges, ...additions] };
+        graph.edges = (sanitizeRawGraphEdges(combined) as ArchitectureGraph).edges;
       }
-
-      lastErrors = retryResult.errors;
+      const approved = (params.relations ?? []).filter(r => userPrompt.includes(r.fromPath) && userPrompt.includes(r.toPath));
+      const restored = restoreConnections(graph, approved, graphBudgets[0].edges);
+      const rawQuality = graphQuality(graph, rawCount + (repair?.graph.edges.length ?? 0));
+      const quality = graphQuality(restored, rawQuality.rawEdgeCount + restored.edges.length - graph.edges.length);
+      const ids = new Set(graph.nodes.map(node => node.id));
+      const invalidEndpoints = raw?.edges?.filter(edge => !ids.has(edge?.from) || !ids.has(edge?.to)).length ?? 0;
+      params.onQuality?.({
+        ...quality, attempt: index + 1, repair: !!repair, invalidEndpoints,
+        finishReason: response.finishReason,
+      });
+      if (!graph.nodes.length) throw new Error(en ? 'Empty graph' : 'Grafo sin componentes');
+      const links = repair?.links ?? graphEvidence(graph, params.relations ?? [], userPrompt);
+      const independent = repair?.allowIndependent && raw?.independent === true && !rawCount && !links.length;
+      // Resolver primero con evidencia local. Solo insistir al modelo ante una
+      // respuesta muy incompleta, sin exigir enlaces entre proyectos independientes.
+      const needsRepair = quality.errors.length > 0 || rawQuality.warnings.includes('many_discarded') ||
+        (quality.warnings.includes('many_isolated') && restored.edges.length > graph.edges.length);
+      if (needsRepair && !independent) {
+        repair = { graph, links, allowIndependent: repair?.allowIndependent ?? (!rawCount && !links.length) };
+        throw new Error(en
+          ? `Insufficient connections: ${quality.isolatedNodeCount} isolated, ${quality.droppedEdgeCount} discarded`
+          : `Conexiones insuficientes. ${quality.isolatedNodeCount} nodos aislados, ${quality.droppedEdgeCount} conexiones descartadas`);
+      }
+      onStage?.('compiling');
+      return restored;
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
-        throw error;
-      }
-      lastErrors = [`Attempt ${attempt} failed: ${error instanceof Error ? error.message : String(error)}`];
-      onStage?.('repairing', lastErrors[0]);
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      failures.push(`${attempt}: ${detail}`);
+      if (index + 1 < graphBudgets.length) onStage?.('repairing', detail);
     }
   }
-
-  throw new Error(`Failed to generate valid architecture graph after 3 attempts. Last errors: ${lastErrors.join('; ')}`);
+  const message = en ? 'Could not generate a valid architecture graph' : 'No se pudo generar un grafo de arquitectura válido';
+  throw new Error(`${message}. ${failures.join(' · ')}`);
 }
 
 /**
  * Construye el JSON Schema para la mini-wiki de un subsistema ({ markdown, graph })
  */
 export function buildSubsystemWikiJsonSchema(): object {
-  const graphSchema = (buildJsonSchema() as { schema: object }).schema;
+  const graphSchema = buildJsonSchema().schema;
   return {
     name: 'subsystem_wiki',
     strict: true,
@@ -470,7 +585,7 @@ REGLAS CRÍTICAS:
    Describe solo lo que se desprende del árbol y los archivos fuente proporcionados; no inventes comportamiento.
 2. "graph": sub-diagrama ArchitectureGraph enfocado ÚNICAMENTE en ese subsistema (máx. ~16 nodos, 1-3 groups). Su "explanation" (40-100 palabras) resume ese subsistema, no todo el proyecto.
 3. SOLO usa rutas de archivo EXACTAS del árbol proporcionado (<file_tree>). NO inventes rutas. Prioriza las rutas focales del subsistema.
-4. Cada nodo DEBE tener un "summary" de 1-2 frases explicando QUÉ HACE ese componente.
+4. Cada nodo DEBE tener un "summary" de una frase breve explicando qué hace el componente.
 5. Los "edges" representan flujos de datos/control internos o hacia dependencias directas. Usa "style": "solid" para llamadas directas, "dashed" para async/eventos. "evidencePath" debe ser un archivo real donde ocurre la conexión.
 6. IDs: solo minúsculas, números, underscore. Empiezan con letra. Ej: "api_gateway", "user_service".
 7. Shapes: "box" (servicio/componente), "database" (BD), "queue" (cola/mensajería), "document" (archivo/config), "circle" (actor externo), "hexagon" (pipeline/motor).
@@ -522,7 +637,7 @@ export function buildSubsystemWikiUserPrompt(params: {
 
 /**
  * Parsea y valida la respuesta { markdown, graph } de la mini-wiki.
- * El graph pasa por el mismo validateAndCleanGraphWithFeedback (limpieza de rutas) que el grafo principal.
+ * El graph pasa por el mismo validateAndCleanGraph (limpieza de rutas) que el grafo principal.
  */
 function parseSubsystemWiki(
   raw: unknown,
@@ -554,7 +669,7 @@ function parseSubsystemWiki(
     );
   }
 
-  const graphResult = validateAndCleanGraphWithFeedback(record.graph, knownPaths, []);
+  const graphResult = validateAndCleanGraph(sanitizeRawGraphEdges(record.graph), knownPaths);
   if (!graphResult.ok) {
     errors.push(...graphResult.errors.map((e) => `graph.${e}`));
   }
@@ -707,111 +822,4 @@ function sanitizeRawGraphEdges(raw: unknown): unknown {
     if (cleanedEdges.length >= 100) break;
   }
   return { ...record, edges: cleanedEdges };
-}
-
-/**
- * Valida con feedback de errores previos
- */
-function validateAndCleanGraphWithFeedback(
-  raw: unknown,
-  knownPaths: Set<string>,
-  _previousErrors: string[]
-): { ok: true; graph: ArchitectureGraph; strippedPaths: string[] } | { ok: false; errors: string[] } {
-  // Validación estructural con Zod (sanitizando primero aristas colgantes/excedentes del LLM)
-  const parseResult = ArchitectureGraphSchema.safeParse(sanitizeRawGraphEdges(raw));
-  if (!parseResult.success) {
-    const errors = parseResult.error.issues.map(i => `${i.path.join('.')}: ${i.message}`);
-    return { ok: false, errors };
-  }
-
-  const graph = parseResult.data;
-  const errors: string[] = [];
-  const strippedPaths: string[] = [];
-
-  // Verificar IDs únicos en grupos
-  const groupIds = new Set<string>();
-  for (const group of graph.groups) {
-    if (groupIds.has(group.id)) {
-      errors.push(`Duplicate group id: ${group.id}`);
-    }
-    groupIds.add(group.id);
-  }
-
-  // Verificar IDs únicos en nodos
-  const nodeIds = new Set<string>();
-  for (const node of graph.nodes) {
-    if (nodeIds.has(node.id)) {
-      errors.push(`Duplicate node id: ${node.id}`);
-    }
-    nodeIds.add(node.id);
-  }
-
-  // Verificar groupId válido en nodos
-  for (const node of graph.nodes) {
-    if (node.groupId && !groupIds.has(node.groupId)) {
-      errors.push(`Node ${node.id} references non-existent groupId: ${node.groupId}`);
-    }
-  }
-
-  // Verificar from/to válidos en edges
-  for (const edge of graph.edges) {
-    if (!nodeIds.has(edge.from)) {
-      errors.push(`Edge references non-existent from node: ${edge.from}`);
-    }
-    if (!nodeIds.has(edge.to)) {
-      errors.push(`Edge references non-existent to node: ${edge.to}`);
-    }
-  }
-
-  if (errors.length > 0) {
-    return { ok: false, errors };
-  }
-
-  // Limpiar paths inexistentes
-  const cleanedNodes: typeof graph.nodes = [];
-  for (const node of graph.nodes) {
-    let cleanedPath = node.path;
-    if (cleanedPath) {
-      const normalized = normalizePath(cleanedPath);
-      if (!knownPaths.has(normalized)) {
-        strippedPaths.push(`node.${node.id}.path: ${cleanedPath}`);
-        cleanedPath = null;
-      } else {
-        cleanedPath = normalized;
-      }
-    }
-    cleanedNodes.push({ ...node, path: cleanedPath });
-  }
-
-  const cleanedEdges: typeof graph.edges = [];
-  for (const edge of graph.edges) {
-    let cleanedEvidence = edge.evidencePath;
-    if (cleanedEvidence) {
-      const normalized = normalizePath(cleanedEvidence);
-      if (!knownPaths.has(normalized)) {
-        strippedPaths.push(`edge.${edge.from}->${edge.to}.evidencePath: ${cleanedEvidence}`);
-        cleanedEvidence = null;
-      } else {
-        cleanedEvidence = normalized;
-      }
-    }
-    cleanedEdges.push({ ...edge, evidencePath: cleanedEvidence });
-  }
-
-  return {
-    ok: true,
-    graph: {
-      ...graph,
-      nodes: cleanedNodes,
-      edges: cleanedEdges,
-    },
-    strippedPaths,
-  };
-}
-
-/**
- * Normaliza una ruta: quita ./ inicial y / final
- */
-function normalizePath(path: string): string {
-  return path.replace(/^\.\//, '').replace(/\/$/, '');
 }

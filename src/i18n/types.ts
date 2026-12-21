@@ -53,6 +53,7 @@ export type MessageKey =
   | 'canvas.auditFiles'
   | 'canvas.generateDiagram'
   | 'canvas.selectProjectHint'
+  | 'canvas.lowConnectivity'
   | 'canvas.codeChangedRegenerate'
   | 'canvas.hideLeftPanel'
   | 'canvas.showLeftPanel'

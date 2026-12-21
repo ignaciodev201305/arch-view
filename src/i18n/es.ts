@@ -51,6 +51,7 @@ export const es: Dictionary = {
   'canvas.generateDiagram': 'Generar diagrama',
   'canvas.selectProjectHint':
     'Selecciona un proyecto en el panel izquierdo para ver o generar su diagrama de arquitectura.',
+  'canvas.lowConnectivity': 'Hay pocas conexiones. Revisa el diagrama o vuelve a generarlo.',
   'canvas.codeChangedRegenerate': 'El código cambió — Regenerar',
   'canvas.hideLeftPanel': 'Ocultar panel izquierdo',
   'canvas.showLeftPanel': 'Mostrar panel izquierdo',

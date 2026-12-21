@@ -911,6 +911,9 @@ fn validate_graph(graph: &ArchitectureGraph, scan: &ProjectScan) -> ValidationRe
             }
         }
     }
+    if graph.nodes.len() > 1 && !graph.edges.iter().any(|edge| edge.from != edge.to) {
+        warnings.push("El grafo no tiene conexiones entre componentes distintos".into());
+    }
     // Normalize valid paths in a clone only after all structural checks.  The
     // caller receives the normalized graph on a successful validation.
     let mut normalized = graph.clone();
@@ -2261,11 +2264,18 @@ pub fn save_desktop_diagram(
 ) -> Result<CachedDiagram, String> {
     let graph: ArchitectureGraph =
         serde_json::from_str(&item.graph_json).map_err(|e| format!("grafo JSON inválido: {e}"))?;
+    if graph.nodes.is_empty() {
+        return Err("No se puede guardar un diagrama sin componentes".into());
+    }
+    let disconnected = graph.nodes.len() > 1 && !graph.edges.iter().any(|e| e.from != e.to);
     let existing = cache::get_diagram(conn, &item.project_path)?;
     let (operation, remove_ids) = match existing {
         Some(prev) => {
             let mut removed = RemovedIds::default();
             if let Ok(prev_graph) = parse_graph_json(&prev.graph_json) {
+                if disconnected && prev_graph.edges.iter().any(|e| e.from != e.to) {
+                    return Err("La regeneración perdió todas las conexiones. Se conservó el diagrama anterior.".into());
+                }
                 let next_nodes: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
                 let next_groups: HashSet<&str> =
                     graph.groups.iter().map(|g| g.id.as_str()).collect();
@@ -2767,6 +2777,35 @@ mod tests {
             summary_for(&changes, current.len()).modified,
             MAX_DIFF_PATHS_PER_KIND + 5
         );
+    }
+
+    #[test]
+    fn desktop_rejects_lost_connections_without_replacing_cache() {
+        let (_dir, _project, conn, path) = fixture();
+        let before = save(
+            &conn,
+            &path,
+            CacheOperation::Create,
+            &request_for(&conn, &path, graph()),
+        )
+        .unwrap();
+        let mut item = cache::get_diagram(&conn, &path).unwrap().unwrap();
+        let mut candidate = graph();
+        candidate.edges[0].to = candidate.edges[0].from.clone();
+        for _ in 0..2 {
+            item.graph_json = serde_json::to_string(&candidate).unwrap();
+            let error = save_desktop_diagram(&conn, &item).unwrap_err();
+            assert!(error.contains("perdió todas las conexiones"), "{error}");
+            let current = cache::get_diagram(&conn, &path).unwrap().unwrap();
+            assert_eq!(current.generation, before.generation);
+            assert_eq!(current.graph_json, before.graph_json);
+            candidate.edges.clear();
+        }
+        candidate.nodes.clear();
+        item.graph_json = serde_json::to_string(&candidate).unwrap();
+        assert!(save_desktop_diagram(&conn, &item)
+            .unwrap_err()
+            .contains("sin componentes"));
     }
 
     #[test]

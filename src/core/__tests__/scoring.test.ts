@@ -105,3 +105,34 @@ describe('scoring e índice de fuentes', () => {
     expect(selectFilesForContext(files).listedPaths).toEqual([javaPkg]);
   });
 });
+
+describe('selección de contexto en repositorios grandes', () => {
+  it('prioriza fuentes y excluye artefactos E2E, benchmarks y empaquetado', () => {
+    const noise = [
+      'client-e2e/scenarios/config/config.py', 'scripts/benchmark_app_server_startup.py',
+      'scripts/benchmark_app_server_multiplex.py', 'vibe-app-server.spec', 'fixtures/server.rs',
+      'other/goldens/case.json', '.env', 'credential.ts',
+    ];
+    const files = [
+      ...Array.from({ length: 6000 }, (_, i) => `client-e2e/goldens/case_${i}/request.json`),
+      ...Array.from({ length: 2300 }, (_, i) => `a/pkg${i}/data.json`),
+      ...noise, 'vibe/cli-rust/src/main.rs', 'vibe/app_server/server.py',
+      'z/dispatch.rs', 'z/Cargo.toml', 'z/auth/controller.ts', 'z/store/database.ts',
+      'z/logic/engine.rs', 'z/http/router.ts', 'z/subsystem/service.ts', 'z/app.ts',
+      'z/state/handler.ts', 'z/other/index.ts', 'z/bootstrap.ts', 'z/component.ts',
+    ].map(file);
+    const result = selectFilesForContext(files, { 'z/dispatch.rs': 8 });
+    expect(result.excerptPaths).toHaveLength(12);
+    expect(result.treeText.length).toBeLessThanOrEqual(24000);
+    expect(result.treeText).toContain('... (truncated)');
+    expect(result.treeText).not.toContain('goldens/');
+    for (const path of [...result.excerptPaths, ...result.referencePaths, 'z/dispatch.rs', 'z/Cargo.toml']) {
+      expect(result.treeText.split('\n')).toContain('  ' + path);
+    }
+    const candidates = selectCandidatePathsForIndex(files);
+    for (const path of noise) {
+      expect(candidates).not.toContain(path);
+      expect(result.listedPaths).not.toContain(path);
+    }
+  });
+});

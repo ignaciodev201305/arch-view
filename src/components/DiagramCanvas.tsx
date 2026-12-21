@@ -26,6 +26,7 @@ import {
   sanitizeMermaidSvg,
   type ArchHealthReport,
 } from "../core";
+import { graphQuality } from "../core/graph-quality";
 import { useViewport } from "../hooks/use-viewport";
 import { useI18n, type MessageKey } from "../i18n";
 import ReactFlowCanvas from "./ReactFlowCanvas";
@@ -375,6 +376,11 @@ export default function DiagramCanvas({
   const [healthFocus, setHealthFocus] = useState<{ nodeId: string; seq: number } | null>(null);
   const lastExternalFocusSeqRef = useRef(focusRequest?.seq ?? -1);
 
+  const lowConnectivity = useMemo(() => {
+    if (!graph) return false;
+    const report = graphQuality(graph);
+    return report.errors.length > 0 || report.warnings.includes("many_isolated");
+  }, [graph]);
   const healthReport = useMemo(
     () => (graph ? analyzeArchitectureHealth(graph) : null),
     [graph],
@@ -634,7 +640,7 @@ export default function DiagramCanvas({
   return (
     <div className="relative flex h-full min-w-0 flex-1 flex-col bg-zinc-950">
       {/* Top status pills only (no explanation overlay blocking the diagram) */}
-      {(stale || busy || error) && (
+      {(stale || busy || error || lowConnectivity) && (
         <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex justify-center px-6 pt-3">
           <div className="pointer-events-auto flex max-w-xl flex-wrap items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/90 px-3 py-1.5 shadow-lg backdrop-blur">
             {busy && (
@@ -649,6 +655,11 @@ export default function DiagramCanvas({
                 >
                   <X className="h-3 w-3" />
                 </button>
+              </span>
+            )}
+            {lowConnectivity && !busy && !error && (
+              <span role="status" className="px-2 py-0.5 text-[11px] font-medium text-amber-300">
+                {t("canvas.lowConnectivity")}
               </span>
             )}
             {stale && !busy && (

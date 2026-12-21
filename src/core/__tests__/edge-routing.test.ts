@@ -378,6 +378,13 @@ describe('routeEdges', () => {
     expectValidRoute(routes[3], nodes, 'b', 'a');
   });
 
+  it('conserva los escalones ortogonales de menos de medio píxel', () => {
+    const nodes = [leafFlowNode('a', 200, 0), leafFlowNode('b', 200.2, 200)];
+    const [route] = routeEdges({ id: 'root' }, nodes, [flowEdge('a', 'b')]);
+    expect(route).toBeDefined();
+    expect(route!.some((p, i) => i && p.y === route![i - 1].y && p.x !== route![i - 1].x)).toBe(true);
+  });
+
   it('acepta centros de tarjeta que solo difieren por redondeo', () => {
     const nodes = [
       leafFlowNode('source', 200.000000000001, 0),

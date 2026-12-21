@@ -523,13 +523,12 @@ describe('selectFilesForContext with inboundCounts (Mejora 1)', () => {
     expect(result.referencePaths.length).toBeLessThanOrEqual(28);
   });
 
-  it('should cap inbound boost at 8 * 6 = 48', () => {
+  it('should cap inbound boost at eight references', () => {
     const inboundCounts = {
       'src/core/utils.ts': 100, // muy alto, debería cap a 8
     };
     const result = selectFilesForContext(mockFiles, inboundCounts);
-    // El boost máximo es 48, no debería romper nada
-    expect(result.excerptPaths.length).toBeGreaterThan(0);
+    expect(result).toEqual(selectFilesForContext(mockFiles, { 'src/core/utils.ts': 8 }));
   });
 });
 

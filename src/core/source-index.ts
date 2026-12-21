@@ -4,7 +4,26 @@
 export interface Reference {
   from: string;
   to: string;
-  type: 'import' | 'require' | 'mod' | 'use';
+  // `reexport`: `pub use` de Rust (kind `import`); `spawn`: script de
+  // pyproject → módulo Python; `ffi`: import Python → extensión PyO3.
+  type: 'import' | 'require' | 'mod' | 'use' | 'call' | 'reexport' | 'spawn' | 'ffi';
+  /** Línea (1-based) del enunciado verificable, cuando se conoce. */
+  line?: number;
+}
+
+/**
+ * Relación detectada estáticamente entre dos archivos del proyecto.
+ * `import`: import/use/require/export-from (incl. `pub use`); `module`:
+ * declaración `mod`; `call`: llamada cualificada (Rust) resuelta a un
+ * archivo local; `spawn`: entry point de `[project.scripts]` (o legacy
+ * de Poetry) resuelto a un `.py` local; `ffi`: import estático Python
+ * resuelto a la extensión nativa PyO3 (`.rs` con `#[pymodule]`).
+ */
+export interface DetectedRelation {
+  fromPath: string;
+  toPath: string;
+  kind: 'import' | 'module' | 'call' | 'spawn' | 'ffi';
+  line?: number;
 }
 
 /**
@@ -15,60 +34,54 @@ export interface SourceIndexResult {
   coreModules: string[];
   referencesByFile: Record<string, string[]>;
   inboundCounts: Record<string, number>;
+  relations: DetectedRelation[];
 }
 
-/**
- * Resuelve una ruta de importación relativa contra el directorio base
- */
-function resolveImport(importerPath: string, importPath: string, allPaths: Set<string>): string | null {
-  // Ignorar imports de paquetes externos (no relativos y no @/ ~/)
-  if (!importPath.startsWith('.') && !importPath.startsWith('@/') && !importPath.startsWith('~/')) {
-    return null;
+/** Línea 1-based de un índice dentro del contenido. */
+function lineOf(content: string, index: number): number {
+  let line = 1;
+  const end = Math.min(index, content.length);
+  for (let i = 0; i < end; i++) {
+    if (content[i] === '\n') line++;
   }
+  return line;
+}
 
-  const importerDir = importerPath.split('/').slice(0, -1).join('/');
-  let resolved: string;
-
-  if (importPath.startsWith('@/') || importPath.startsWith('~/')) {
-    // Alias @/ o ~/ -> raíz del proyecto
-    resolved = importPath.replace(/^[@~]\//, '');
-  } else {
-    // Import relativo
-    const base = importerDir ? `${importerDir}/` : '';
-    resolved = `${base}${importPath}`.replace(/\/\.\//g, '/');
-    // Resolver ..
-    const parts = resolved.split('/');
-    const resolvedParts: string[] = [];
-    for (const part of parts) {
-      if (part === '..') {
-        resolvedParts.pop();
-      } else if (part !== '.' && part !== '') {
-        resolvedParts.push(part);
-      }
-    }
-    resolved = resolvedParts.join('/');
+/** Normaliza un path del proyecto: colapsa `.` y `..` (sin salir de la raíz). */
+function normalizeProjectPath(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.split('/')) {
+    if (part === '..') parts.pop();
+    else if (part !== '.' && part !== '') parts.push(part);
   }
+  return parts.join('/');
+}
 
-  // Probar extensiones comunes
-  const extensions = ['', '.ts', '.tsx', '.js', '.jsx', '.py', '.rs', '.go', '.java', '.cs', '/index.ts', '/index.tsx', '/index.js', '/index.jsx', '/mod.rs', '/main.rs', '/lib.rs', '/__init__.py'];
+function joinProjectPath(...parts: string[]): string {
+  return normalizeProjectPath(parts.filter(Boolean).join('/'));
+}
+
+/** Prueba un path base contra las extensiones/índices habituales en allPaths. */
+function probeWithExtensions(base: string, allPaths: Set<string>): string | null {
+  const extensions = [
+    '', '.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs',
+    '.py', '.rs', '.go', '.java', '.cs',
+    '/index.ts', '/index.tsx', '/index.js', '/index.jsx',
+    '/index.mts', '/index.mjs', '/index.cjs',
+    '/mod.rs', '/main.rs', '/lib.rs', '/__init__.py',
+  ];
   for (const ext of extensions) {
-    const candidate = resolved + ext;
-    if (allPaths.has(candidate)) {
-      return candidate;
-    }
+    const candidate = base + ext;
+    if (allPaths.has(candidate)) return candidate;
   }
-
-  // Probar sin extensión si es un directorio con index
-  if (allPaths.has(`${resolved}/index.ts`)) return `${resolved}/index.ts`;
-  if (allPaths.has(`${resolved}/index.tsx`)) return `${resolved}/index.tsx`;
-  if (allPaths.has(`${resolved}/index.js`)) return `${resolved}/index.js`;
-  if (allPaths.has(`${resolved}/index.jsx`)) return `${resolved}/index.jsx`;
-  if (allPaths.has(`${resolved}/mod.rs`)) return `${resolved}/mod.rs`;
-  if (allPaths.has(`${resolved}/main.rs`)) return `${resolved}/main.rs`;
-  if (allPaths.has(`${resolved}/lib.rs`)) return `${resolved}/lib.rs`;
-  if (allPaths.has(`${resolved}/__init__.py`)) return `${resolved}/__init__.py`;
-
   return null;
+}
+
+/** Resuelve un specifier relativo (`./`, `../`) contra el directorio del importador. */
+function resolveRelativeSpecifier(importerPath: string, spec: string, allPaths: Set<string>): string | null {
+  const importerDir = dirOf(importerPath);
+  const base = normalizeProjectPath(importerDir ? `${importerDir}/${spec}` : spec);
+  return probeWithExtensions(base, allPaths);
 }
 
 /**
@@ -108,14 +121,23 @@ function rankCandidates(candidates: string[], importerPath: string): string[] {
   });
 }
 
-/**
- * Busca paths que terminan con el sufijo dado (igualdad o tras `/`)
- */
+// Cada pasada crea su propio Set. No recorrer todo el proyecto por cada import.
+const byFilename = new WeakMap<Set<string>, Map<string, string[]>>();
+
 function findBySuffix(allPaths: Set<string>, suffix: string, importerPath: string): string[] {
-  const matches: string[] = [];
-  for (const p of allPaths) {
-    if (p === suffix || p.endsWith('/' + suffix)) matches.push(p);
+  let index = byFilename.get(allPaths);
+  if (!index) {
+    index = new Map();
+    for (const path of allPaths) {
+      const name = baseNameOf(path);
+      const entries = index.get(name) ?? [];
+      entries.push(path);
+      index.set(name, entries);
+    }
+    byFilename.set(allPaths, index);
   }
+  const matches = (index.get(baseNameOf(suffix)) ?? [])
+    .filter(path => path === suffix || path.endsWith('/' + suffix));
   return rankCandidates(matches, importerPath);
 }
 
@@ -139,79 +161,394 @@ function pickBestDir(dirs: string[], importerPath: string): string {
 }
 
 /**
- * Extrae imports de TypeScript/JavaScript
+ * Patrón de alias local resoluble (tsconfig `paths` o `imports` de
+ * package.json): prefijo/sufijo alrededor de un único `*` y destinos
+ * del proyecto con el mismo comodín.
  */
-function extractTsJsImports(content: string, filePath: string, allPaths: Set<string>): Reference[] {
+interface TsAliasPattern {
+  directory: string;
+  exact: boolean;
+  prefix: string;
+  suffix: string;
+  targets: string[];
+}
+
+function parseJsonc(text: string): unknown | null {
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (ch === '\\') {
+        if (i + 1 < text.length) out += text[++i];
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+    } else if (ch === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      if (i < text.length) out += '\n';
+    } else if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        if (text[i] === '\n') out += '\n';
+        i++;
+      }
+      i++;
+      out += ' ';
+    } else {
+      out += ch;
+    }
+  }
+  try {
+    return JSON.parse(out.replace(/,\s*([}\]])/g, '$1'));
+  } catch {
+    return null;
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Alias locales declarados en los tsconfig/package.json presentes en
+ * `files`. Sin configuración leída no se inventa ningún alias más allá
+ * de `@/` y `~/` (raíz y `src/`, solo si el archivo destino existe).
+ */
+function buildTsAliasPatterns(files: Record<string, string>): TsAliasPattern[] {
+  const patterns: TsAliasPattern[] = [];
+  const addPattern = (directory: string, key: string, targets: string[]): void => {
+    const star = key.indexOf('*');
+    patterns.push({
+      directory, exact: star < 0,
+      prefix: star >= 0 ? key.slice(0, star) : key,
+      suffix: star >= 0 ? key.slice(star + 1) : '',
+      targets,
+    });
+  };
+
+  for (const [path, content] of Object.entries(files)) {
+    const base = baseNameOf(path);
+    if (/^tsconfig.*\.json$/.test(base)) {
+      const data = asRecord(parseJsonc(content));
+      const compilerOptions = asRecord(data?.compilerOptions);
+      const paths = asRecord(compilerOptions?.paths);
+      if (!paths) continue;
+      const baseUrl = typeof compilerOptions?.baseUrl === 'string' ? compilerOptions.baseUrl : '';
+      const basePrefix = joinProjectPath(dirOf(path), baseUrl);
+      for (const [key, value] of Object.entries(paths)) {
+        if (!Array.isArray(value)) continue;
+        const targets = value
+          .filter((v): v is string => typeof v === 'string')
+          .map((v) => joinProjectPath(basePrefix, v));
+        if (targets.length > 0) addPattern(dirOf(path), key, targets);
+      }
+    } else if (base === 'package.json') {
+      const data = asRecord(parseJsonc(content));
+      const imports = asRecord(data?.imports);
+      if (!imports) continue;
+      for (const [key, value] of Object.entries(imports)) {
+        if (!key.startsWith('#')) continue;
+        const raw = typeof value === 'string'
+          ? value
+          : typeof asRecord(value)?.default === 'string'
+            ? (asRecord(value)?.default as string)
+            : null;
+        if (raw?.startsWith('./')) addPattern(dirOf(path), key, [joinProjectPath(dirOf(path), raw)]);
+      }
+    }
+  }
+
+  patterns.sort((a, b) => b.directory.length - a.directory.length || b.prefix.length - a.prefix.length || b.suffix.length - a.suffix.length);
+  return patterns;
+}
+
+/**
+ * Resuelve un specifier TS/JS solo cuando el destino existe en allPaths:
+ * relativo, alias declarado (tsconfig/package.json) o `@/`/`~` a raíz/`src/`.
+ * Los paquetes bare externos (react, lodash…) devuelven null.
+ */
+function resolveTsSpecifier(
+  spec: string,
+  filePath: string,
+  allPaths: Set<string>,
+  aliasPatterns: TsAliasPattern[]
+): string | null {
+  if (spec.startsWith('.')) {
+    return resolveRelativeSpecifier(filePath, spec, allPaths);
+  }
+
+  for (const pattern of aliasPatterns) {
+    if (pattern.directory && !filePath.startsWith(pattern.directory + '/')) continue;
+    if (pattern.exact && spec !== pattern.prefix) continue;
+    if (!spec.startsWith(pattern.prefix) || !spec.endsWith(pattern.suffix)) continue;
+    if (spec.length < pattern.prefix.length + pattern.suffix.length) continue;
+    const capture = spec.slice(
+      pattern.prefix.length,
+      pattern.suffix ? spec.length - pattern.suffix.length : undefined
+    );
+    for (const target of pattern.targets) {
+      const candidate = target.includes('*') ? target.replace('*', capture) : target;
+      const resolved = probeWithExtensions(candidate, allPaths);
+      if (resolved) return resolved;
+    }
+  }
+
+  if (spec.startsWith('@/') || spec.startsWith('~/')) {
+    const rest = spec.slice(2);
+    for (const base of [rest, `src/${rest}`]) {
+      const resolved = probeWithExtensions(base, allPaths);
+      if (resolved) return resolved;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Extrae imports de TypeScript/JavaScript: estáticos, dinámicos con
+ * literal completo (sin interpolación), require y re-exports.
+ */
+function extractTsJsImports(
+  content: string,
+  filePath: string,
+  allPaths: Set<string>,
+  aliasPatterns: TsAliasPattern[]
+): Reference[] {
   const refs: Reference[] = [];
+  // No confundir ejemplos dentro de cadenas o comentarios con código ejecutable.
+  const ignored = new Uint8Array(content.length);
+  const literals = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g;
+  for (const token of content.matchAll(literals)) {
+    ignored.fill(1, token.index, token.index! + token[0].length);
+  }
+  const push = (spec: string, index: number, type: Reference['type']): void => {
+    if (ignored[index]) return;
+    const resolved = resolveTsSpecifier(spec, filePath, allPaths, aliasPatterns);
+    if (resolved) {
+      refs.push({ from: filePath, to: resolved, type, line: lineOf(content, index) });
+    }
+  };
 
-  // import ... from '...'
-  const importFromRegex = /import\s+(?:(?:[\w*\s,{}]+)\s+from\s+)?['"]([^'"]+)['"]/g;
-  let match;
+  let match: RegExpExecArray | null;
+
+  // import ... from '...' / import '...' (multilínea, comentarios entre llaves)
+  const importFromRegex = /import\s+(?:(?:[\w*\s,{}/*]+)\s+from\s+)?['"]([^'"]+)['"]/g;
   while ((match = importFromRegex.exec(content)) !== null) {
-    const resolved = resolveImport(filePath, match[1], allPaths);
-    if (resolved) {
-      refs.push({ from: filePath, to: resolved, type: 'import' });
-    }
+    push(match[1], match.index, 'import');
   }
 
-  // import('...') dynamic
-  const dynamicImportRegex = /import\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  // import('...') / import(`...`) dinámico: solo literales completos;
+  // un template con ${...} o una expresión no son verificables.
+  const dynamicImportRegex = /\bimport\s*\(\s*(?:\/\*[\s\S]*?\*\/\s*)?(['"`])((?:\\.|(?!\1)[^\\])*?)\1\s*\)/g;
   while ((match = dynamicImportRegex.exec(content)) !== null) {
-    const resolved = resolveImport(filePath, match[1], allPaths);
-    if (resolved) {
-      refs.push({ from: filePath, to: resolved, type: 'import' });
-    }
+    if (match[2].includes('${')) continue;
+    push(match[2], match.index, 'import');
   }
 
-  // require('...')
-  const requireRegex = /require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  // require('...') / require(`...`) con literal completo
+  const requireRegex = /\brequire\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*?)\1\s*\)/g;
   while ((match = requireRegex.exec(content)) !== null) {
-    const resolved = resolveImport(filePath, match[1], allPaths);
-    if (resolved) {
-      refs.push({ from: filePath, to: resolved, type: 'require' });
-    }
+    if (match[2].includes('${')) continue;
+    push(match[2], match.index, 'require');
   }
 
-  // export ... from '...' (re-export)
-  const exportFromRegex = /export\s+(?:\*\s+from\s+|[\w\s,{}]+\s+from\s+)['"]([^'"]+)['"]/g;
+  // export ... from '...' (re-export), incl. `export * as ns from`
+  const exportFromRegex = /export\s+(?:\*\s+(?:as\s+[\w$]+\s+)?from\s+|[\w\s,{}/*$]+\s+from\s+)['"]([^'"]+)['"]/g;
   while ((match = exportFromRegex.exec(content)) !== null) {
-    const resolved = resolveImport(filePath, match[1], allPaths);
-    if (resolved) {
-      refs.push({ from: filePath, to: resolved, type: 'import' });
-    }
+    push(match[1], match.index, 'import');
   }
 
   return refs;
 }
 
 /**
- * Extrae imports de Python
+ * Una instrucción lógica de Python: varias líneas físicas unidas por
+ * continuación con `\` o por paréntesis/corchetes/llaves abiertos.
+ */
+interface PythonLogicalLine {
+  text: string;
+  startLine: number;
+  endLine: number;
+}
+
+/** Quita el comentario `# ...` respetando literales de una línea. */
+function stripPythonComment(line: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      // Solo abrir comilla si no es cierre de un literal ya abierto arriba.
+      quote = ch;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+/** Variación de profundidad de (){}[] fuera de literales de una línea. */
+function pythonBracketDelta(text: string): number {
+  let delta = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === '(' || ch === '[' || ch === '{') delta++;
+    else if (ch === ')' || ch === ']' || ch === '}') delta--;
+  }
+  return delta;
+}
+
+export function pythonLogicalLines(content: string): PythonLogicalLine[] {
+  const physical = content.replace(/("""|''')[\s\S]*?\1/g, block => block.replace(/[^\n]/g, ' ')).split('\n');
+  const lines: PythonLogicalLine[] = [];
+  let i = 0;
+  while (i < physical.length) {
+    const startLine = i + 1;
+    let text = stripPythonComment(physical[i]);
+    let depth = pythonBracketDelta(text);
+    while (i + 1 < physical.length) {
+      const trimmedRight = text.replace(/[ \t]+$/, '');
+      const continuesWithBackslash = trimmedRight.endsWith('\\') && !trimmedRight.endsWith('\\\\');
+      if (!continuesWithBackslash && depth <= 0) break;
+      if (continuesWithBackslash) text = trimmedRight.slice(0, -1);
+      i++;
+      const next = stripPythonComment(physical[i]);
+      depth += pythonBracketDelta(next);
+      text += ` ${next.trim()}`;
+    }
+    lines.push({ text: text.trim(), startLine, endLine: i + 1 });
+    i++;
+  }
+  return lines;
+}
+
+/** Línea física dentro de un span donde aparece la palabra, si se encuentra. */
+function pythonSpanLine(physical: string[], logical: PythonLogicalLine, word: string): number {
+  const needle = new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+  for (let ln = logical.startLine; ln <= logical.endLine; ln++) {
+    if (needle.test(physical[ln - 1] || '')) return ln;
+  }
+  return logical.startLine;
+}
+
+/**
+ * Extrae imports de Python sobre instrucciones lógicas (multilínea con
+ * `\` o paréntesis). Solo se emite una relación si el archivo destino
+ * existe en allPaths: módulo (`a/b.py`), paquete (`a/__init__.py`) o
+ * submódulo nombrado en un `from paquete import submódulo`.
  */
 function extractPythonImports(content: string, filePath: string, allPaths: Set<string>): Reference[] {
   const refs: Reference[] = [];
+  const physical = content.split('\n');
+  const importerDir = dirOf(filePath);
+  const importerDirSegs = importerDir ? importerDir.split('/').filter(Boolean) : [];
 
-  // from X import Y
-  const fromImportRegex = /^from\s+([.\w]+)\s+import\s+/gm;
-  let match;
-  while ((match = fromImportRegex.exec(content)) !== null) {
-    const modulePath = match[1];
-    // Convertir módulo Python a path de archivo
-    const candidate = modulePath.replace(/\./g, '/') + '.py';
-    const resolved = resolveImport(filePath, candidate.startsWith('.') ? candidate : `./${candidate}`, allPaths);
-    if (resolved) {
-      refs.push({ from: filePath, to: resolved, type: 'import' });
+  const push = (to: string | null, line: number): void => {
+    if (to && to !== filePath) {
+      refs.push({ from: filePath, to, type: 'import', line });
     }
-  }
+  };
+  // Resuelve un path base de módulo: primero `<base>.py`, luego paquete.
+  const resolveModuleBase = (base: string, allowPlainModule: boolean): string | null => {
+    if (!base) return null;
+    if (allowPlainModule && allPaths.has(`${base}.py`)) return `${base}.py`;
+    if (allPaths.has(`${base}/__init__.py`)) return `${base}/__init__.py`;
+    return null;
+  };
+  // Bases candidatas de un import absoluto: raíz, `src/` y directorio del
+  // importador (en ese orden), solo con existencia verificable.
+  const absoluteBases = (dotted: string): string[] => {
+    const rel = dotted.replace(/\./g, '/');
+    return [...new Set([rel, `src/${rel}`, importerDir ? `${importerDir}/${rel}` : ''].filter(Boolean))];
+  };
+  const resolveAbsolute = (dotted: string): string | null => {
+    for (const base of absoluteBases(dotted)) {
+      const resolved = resolveModuleBase(base, true);
+      if (resolved) return resolved;
+    }
+    return null;
+  };
 
-  // import X
-  const importRegex = /^import\s+([\w.]+)/gm;
-  while ((match = importRegex.exec(content)) !== null) {
-    const modules = match[1].split(',').map(m => m.trim());
-    for (const mod of modules) {
-      const candidate = mod.replace(/\./g, '/') + '.py';
-      const resolved = resolveImport(filePath, candidate.startsWith('.') ? candidate : `./${candidate}`, allPaths);
-      if (resolved) {
-        refs.push({ from: filePath, to: resolved, type: 'import' });
+  for (const logical of pythonLogicalLines(content)) {
+    const text = logical.text;
+    if (!text) continue;
+
+    const fromMatch = /^from\s+([.\w]+)\s+import\s+(.+)$/.exec(text);
+    if (fromMatch) {
+      const moduleToken = fromMatch[1];
+      let namesPart = fromMatch[2].trim();
+      // Continuación parenthesizada: `from x import (\n a,\n b\n)`
+      if (namesPart.startsWith('(')) namesPart = namesPart.slice(1);
+      if (namesPart.endsWith(')')) namesPart = namesPart.slice(0, -1);
+      const names = namesPart
+        .split(',')
+        .map((s) => s.trim().split(/\s+as\s+/)[0].trim())
+        .filter(Boolean);
+
+      const leadingDots = /^(\.+)/.exec(moduleToken)?.[1].length ?? 0;
+      const rest = leadingDots > 0 ? moduleToken.slice(leadingDots) : moduleToken;
+
+      let moduleTarget: string | null = null;
+      const submoduleBases: string[] = [];
+      if (leadingDots > 0) {
+        // Nivel 1 = directorio del importador; cada `.` extra sube uno.
+        const up = leadingDots - 1;
+        if (up > importerDirSegs.length) continue;
+        const baseSegs = [...importerDirSegs.slice(0, importerDirSegs.length - up)];
+        if (rest) baseSegs.push(...rest.split('.').filter(Boolean));
+        const base = baseSegs.join('/');
+        moduleTarget = resolveModuleBase(base, rest !== '');
+        submoduleBases.push(base);
+      } else {
+        moduleTarget = resolveAbsolute(rest);
+        for (const base of absoluteBases(rest)) submoduleBases.push(base);
+      }
+      push(moduleTarget, logical.startLine);
+
+      for (const name of names) {
+        if (name === '*') continue;
+        for (const base of submoduleBases) {
+          const subBase = base ? `${base}/${name}` : name;
+          const resolved = resolveModuleBase(subBase, true);
+          if (resolved && resolved !== moduleTarget) {
+            push(resolved, pythonSpanLine(physical, logical, name));
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    const importMatch = /^import\s+(.+)$/.exec(text);
+    if (importMatch) {
+      const items = importMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
+      for (const item of items) {
+        const dotted = item.split(/\s+as\s+/)[0].trim().split(/\s+/)[0];
+        if (!/^[\w.]+$/.test(dotted)) continue;
+        const line = items.length > 1
+          ? pythonSpanLine(physical, logical, dotted.split('.').pop() || dotted)
+          : logical.startLine;
+        push(resolveAbsolute(dotted), line);
       }
     }
   }
@@ -278,26 +615,218 @@ function findRustFile(
   return null;
 }
 
-/**
- * Extrae módulos y `use` de Rust
- */
-function extractRustModules(content: string, filePath: string, allPaths: Set<string>): Reference[] {
-  const refs: Reference[] = [];
-  const seen = new Set<string>();
-  const push = (to: string | null, type: Reference['type']): void => {
-    if (to && to !== filePath && !seen.has(to)) {
-      seen.add(to);
-      refs.push({ from: filePath, to, type });
+/** Como findRustFile pero solo bajo los directorios base dados (sin sufijo global). */
+function findRustFileStrict(
+  baseDirs: string[],
+  segments: string[],
+  allPaths: Set<string>
+): { path: string; matchedLen: number } | null {
+  for (let len = segments.length; len >= 1; len--) {
+    const prefix = segments.slice(0, len).join('/');
+    for (const base of baseDirs) {
+      const stem = base ? `${base}/${prefix}` : prefix;
+      if (allPaths.has(`${stem}.rs`)) return { path: `${stem}.rs`, matchedLen: len };
+      if (allPaths.has(`${stem}/mod.rs`)) return { path: `${stem}/mod.rs`, matchedLen: len };
     }
+  }
+  return null;
+}
+
+/**
+ * Enmascara comentarios y literales (cadenas, raw strings y caracteres)
+ * con espacios, conservando índices y líneas: lo que aparezca dentro de
+ * un comentario o una cadena nunca genera una relación.
+ */
+export function maskRustSource(content: string): string {
+  const out = content.split('');
+  const blank = (idx: number): void => {
+    if (out[idx] !== '\n') out[idx] = ' ';
+  };
+  let i = 0;
+  while (i < content.length) {
+    const ch = content[i];
+    const next = content[i + 1] ?? '';
+
+    if (ch === '/' && next === '/') {
+      while (i < content.length && content[i] !== '\n') blank(i++);
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      let depth = 0;
+      while (i < content.length) {
+        if (content[i] === '/' && content[i + 1] === '*') {
+          blank(i); blank(i + 1); i += 2; depth++;
+        } else if (content[i] === '*' && content[i + 1] === '/') {
+          blank(i); blank(i + 1); i += 2; depth--;
+          if (depth === 0) break;
+        } else {
+          blank(i++);
+        }
+      }
+      continue;
+    }
+
+    // Raw strings: r"..." r#"..."# br#"..."#
+    const rawPrefix = (i === 0 || !/[\w]/.test(content[i - 1]))
+      ? /^(?:br|r)(#*)"/.exec(content.slice(i, i + 32))
+      : null;
+    if (rawPrefix) {
+      const terminator = `"${'#'.repeat(rawPrefix[1].length)}`;
+      for (let k = 0; k < rawPrefix[0].length; k++) blank(i + k);
+      i += rawPrefix[0].length;
+      while (i < content.length) {
+        if (content.startsWith(terminator, i)) {
+          for (let k = 0; k < terminator.length; k++) blank(i + k);
+          i += terminator.length;
+          break;
+        }
+        blank(i++);
+      }
+      continue;
+    }
+
+    // Cadenas normales y byte strings b"..."
+    if (ch === '"' || (ch === 'b' && next === '"')) {
+      if (ch === 'b') blank(i++);
+      blank(i++);
+      while (i < content.length) {
+        const c = content[i];
+        if (c === '\\') {
+          blank(i);
+          if (i + 1 < content.length) blank(i + 1);
+          i += 2;
+          continue;
+        }
+        blank(i++);
+        if (c === '"' || c === '\n') break;
+      }
+      continue;
+    }
+
+    // Literales de carácter; los lifetimes ('a, 'static) no coinciden.
+    if (ch === "'") {
+      const charLiteral = /^'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'/.exec(content.slice(i, i + 16));
+      if (charLiteral) {
+        for (let k = 0; k < charLiteral[0].length; k++) blank(i + k);
+        i += charLiteral[0].length;
+        continue;
+      }
+    }
+
+    i++;
+  }
+  return out.join('');
+}
+
+/**
+ * Nombres de crate locales declarados en los Cargo.toml leídos
+ * (`[package]`/`[lib]`/`[[bin]]`, con `-` → `_` como en Rust) y nombres
+ * de dependencias externas, para no tratar crates externos como locales.
+ */
+interface RustIndex {
+  crateNameToSrcDirs: Map<string, string[]>;
+  externalNames: Set<string>;
+}
+
+function rustCrateIdent(name: string): string {
+  return name.replace(/-/g, '_');
+}
+
+function buildRustIndex(files: Record<string, string>): RustIndex {
+  const crateNameToSrcDirs = new Map<string, string[]>();
+  const externalNames = new Set<string>();
+
+  for (const [path, content] of Object.entries(files)) {
+    if (baseNameOf(path) !== 'Cargo.toml') continue;
+    const dir = dirOf(path);
+    const srcDir = dir ? `${dir}/src` : 'src';
+    let section = '';
+    for (const rawLine of content.split('\n')) {
+      const line = rawLine.trim();
+      const header = /^\[\[?([^\]]+?)\]?\]/.exec(line);
+      if (header) {
+        section = header[1].trim();
+        continue;
+      }
+      const nameMatch = /^name\s*=\s*"([^"]+)"/.exec(line);
+      if (nameMatch && (section === 'package' || section === 'lib' || section === 'bin')) {
+        const ident = rustCrateIdent(nameMatch[1]);
+        const dirs = crateNameToSrcDirs.get(ident) || [];
+        if (!dirs.includes(srcDir)) dirs.push(srcDir);
+        crateNameToSrcDirs.set(ident, dirs);
+        continue;
+      }
+      const depMatch = /^([A-Za-z0-9_-]+)\s*(?:=|\{)/.exec(line);
+      if (depMatch && /^(dev-|build-)?dependencies(\.|$)/.test(section)) {
+        externalNames.add(rustCrateIdent(depMatch[1]));
+      }
+    }
+  }
+
+  return { crateNameToSrcDirs, externalNames };
+}
+
+/** ¿El contenido define un ítem con alguno de estos nombres? */
+function rustItemDefined(fileContent: string, names: string[]): boolean {
+  return names.some((name) => {
+    const item = new RegExp(
+      `(?:\\b(?:fn|struct|enum|trait|const|static|type|mod|union)\\s+${name}\\b` +
+      `|\\bimpl(?:\\s*<[^>]*>)?\\s+${name}\\b|\\b${name}\\s*::\\s*new\\s*\\()`
+    );
+    return item.test(fileContent);
+  });
+}
+
+/**
+ * Extrae módulos, `use` y llamadas cualificadas de Rust
+ */
+function extractRustModules(
+  content: string,
+  filePath: string,
+  allPaths: Set<string>,
+  rustIndex: RustIndex,
+  files: Record<string, string>
+): Reference[] {
+  const refs: Reference[] = [];
+  const seenPlain = new Set<string>();
+  const seenReexport = new Set<string>();
+  const reexportTargets = new Set<string>();
+  const push = (to: string | null, type: Reference['type'], index?: number): void => {
+    if (!to || to === filePath) return;
+    if (type === 'reexport') {
+      // Un `pub use` aporta su propia relación aunque `mod` o un `use`
+      // previo ya apuntaran al mismo archivo; deduplica por destino+línea.
+      const key = `${to}\0${index !== undefined ? lineOf(content, index) : ''}`;
+      if (seenReexport.has(key)) return;
+      seenReexport.add(key);
+      reexportTargets.add(to);
+    } else {
+      // mod/use: deduplica por destino; si un reexport anterior ya cubre
+      // el destino, no se emite otro `use` duplicado (comportamiento previo).
+      if (seenPlain.has(to) || reexportTargets.has(to)) return;
+      seenPlain.add(to);
+    }
+    const ref: Reference = { from: filePath, to, type };
+    if (index !== undefined) ref.line = lineOf(content, index);
+    refs.push(ref);
   };
 
   const moduleDir = rustModuleDir(filePath);
   const fileDir = dirOf(filePath);
+  // Comentarios y literales enmascarados: nunca generan relaciones.
+  // #[path = "..."] se sigue leyendo del contenido original.
+  const masked = maskRustSource(content);
+  const useSpans: Array<[number, number]> = [];
   let match: RegExpExecArray | null;
 
+  // Módulos hijo declarados en este archivo (`mod foo;`): un `use foo::…`
+  // bare puede nombrarlos (uniform paths) y parte de su `moduleDir`.
+  const childModules = new Set<string>();
+
   // #[path = "..."] mod foo;
-  const pathAttrRegex = /\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[a-zA-Z_][a-zA-Z0-9_]*\s*;/g;
+  const pathAttrRegex = /\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;/g;
   while ((match = pathAttrRegex.exec(content)) !== null) {
+    childModules.add(match[2]);
     const rel = match[1].replace(/^\.\//, '');
     const joined = moduleDir ? `${moduleDir}/${rel}` : rel;
     const norm: string[] = [];
@@ -306,19 +835,23 @@ function extractRustModules(content: string, filePath: string, allPaths: Set<str
       else if (part !== '.' && part !== '') norm.push(part);
     }
     const candidate = norm.join('/');
-    if (allPaths.has(candidate)) push(candidate, 'mod');
+    if (allPaths.has(candidate)) push(candidate, 'mod', match.index);
   }
 
   // mod foo; — solo declaraciones terminadas en `;`, no módulos inline `mod foo { ... }`
   const modRegex = /\bmod\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;/g;
-  while ((match = modRegex.exec(content)) !== null) {
+  while ((match = modRegex.exec(masked)) !== null) {
+    childModules.add(match[1]);
     const bases = [...new Set([moduleDir, fileDir, ''])];
-    push(findRustFile(bases, [match[1]], allPaths, filePath), 'mod');
+    push(findRustFile(bases, [match[1]], allPaths, filePath), 'mod', match.index);
   }
 
-  // use ...; — crate::, self::, super:: (repetido), grupos `{...}` y rutas bare locales
-  const useRegex = /\buse\s+([^;]+);/g;
-  while ((match = useRegex.exec(content)) !== null) {
+  // use ...; — crate::, self::, super:: (repetido), grupos `{...}` y rutas bare locales.
+  // `pub use …;` / `pub(crate) use …;` (reexport): mismo destino con su línea propia.
+  const useRegex = /(?:\bpub(?:\s*\([^)]*\))?\s+)?\buse\s+([^;]+);/g;
+  while ((match = useRegex.exec(masked)) !== null) {
+    useSpans.push([match.index, match.index + match[0].length]);
+    const isReexport = match[0].startsWith('pub');
     const rawPath = match[1].trim();
 
     let basePart = rawPath;
@@ -362,8 +895,13 @@ function extractRustModules(content: string, filePath: string, allPaths: Set<str
       for (let i = 0; i < superCount; i++) md = dirOf(md);
       bases = [md];
     } else {
-      // crate:: y rutas bare (2018) parten de la raíz de la crate
+      // crate:: y rutas bare (2018) parten de la raíz de la crate; una ruta
+      // bare cuyo primer segmento es un `mod` declarado en este archivo
+      // parte primero del `moduleDir` (uniform paths: submódulo propio).
       bases = rustCrateBases(filePath);
+      if (kind === 'bare' && restSegs[0] && childModules.has(restSegs[0])) {
+        bases = [...new Set([moduleDir, ...bases])];
+      }
     }
 
     const segmentLists: string[][] = [];
@@ -385,7 +923,81 @@ function extractRustModules(content: string, filePath: string, allPaths: Set<str
     for (const segs of segmentLists) {
       const cleanSegs = segs.filter((s) => s !== '*');
       if (cleanSegs.length === 0) continue;
-      push(findRustFile(bases, cleanSegs, allPaths, filePath), 'use');
+      push(findRustFile(bases, cleanSegs, allPaths, filePath), isReexport ? 'reexport' : 'use', match.index);
+    }
+  }
+
+  // Llamadas cualificadas `ruta::a::funcion(...)`: solo si la ruta se
+  // resuelve a un .rs local. `crate::`/`self::`/`super::` parten del
+  // propio crate; un primer segmento bare solo cuenta si es el nombre
+  // del paquete local (Cargo.toml, o carpeta sobre `src/`) o si el resto
+  // resuelve bajo el `src/` del importador y el ítem destino está
+  // definido en el archivo resuelto leído. Stdlib y dependencias
+  // externas declaradas nunca cuentan como locales.
+  const ownParts = filePath.split('/');
+  const ownSrcIdx = ownParts.indexOf('src');
+  const ownSrcDir = ownSrcIdx >= 0 ? ownParts.slice(0, ownSrcIdx + 1).join('/') : null;
+  const ownCrateName = ownSrcIdx > 0 ? rustCrateIdent(ownParts[ownSrcIdx - 1]) : null;
+  const upModuleDir = (count: number): string => {
+    let dir = moduleDir;
+    for (let k = 0; k < count; k++) dir = dirOf(dir);
+    return dir;
+  };
+  const resolveCall = (segs: string[]): string | null => {
+    // El último identificador es la función. Puede existir un submódulo
+    // homónimo (run_server::run y run_server/run.rs).
+    const first = segs[0];
+    const modules = segs.slice(1, -1);
+    if (!modules.length) return null;
+    if (first === 'crate') {
+      return findRustFileStrict(ownSrcDir ? [ownSrcDir] : rustCrateBases(filePath), modules, allPaths)?.path ?? null;
+    }
+    if (first === 'self') {
+      return findRustFileStrict([moduleDir], modules, allPaths)?.path ?? null;
+    }
+    if (first === 'super') {
+      let count = 0;
+      while (segs[count] === 'super') count++;
+      const rest = segs.slice(count, -1);
+      return rest.length > 0 ? findRustFileStrict([upModuleDir(count)], rest, allPaths)?.path ?? null : null;
+    }
+    if (first === 'std' || first === 'core' || first === 'alloc') return null;
+
+    const knownSrcDirs = rustIndex.crateNameToSrcDirs.get(first)
+      ?? (ownCrateName === first && ownSrcDir ? [ownSrcDir] : undefined);
+    if (knownSrcDirs) {
+      return findRustFileStrict(knownSrcDirs, modules, allPaths)?.path ?? null;
+    }
+    if (rustIndex.externalNames.has(first)) return null;
+
+    // Sin nombre de paquete verificable: el resto debe resolver bajo el
+    // `src/` del propio importador, con el ítem final definido allí.
+    const rest = segs.slice(1);
+    if (rest.length < 2) return null;
+    const strict = findRustFileStrict(ownSrcDir ? [ownSrcDir] : rustCrateBases(filePath), modules, allPaths);
+    if (!strict) return null;
+    const dropped = rest.slice(strict.matchedLen);
+    const targetContent = files[strict.path];
+    if (targetContent !== undefined) {
+      return dropped.length === 0 || rustItemDefined(targetContent, dropped) ? strict.path : null;
+    }
+    return null;
+  };
+
+  const callRegex = /[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*(?:[A-Za-z_][A-Za-z0-9_]*|<[^<>;{}]*>))*\s*\(/g;
+  while ((match = callRegex.exec(masked)) !== null) {
+    const callMatch: RegExpExecArray = match;
+    if (callMatch.index > 0 && /[\w:]/.test(masked[callMatch.index - 1])) continue;
+    if (useSpans.some(([start, end]) => callMatch.index >= start && callMatch.index < end)) continue;
+    const pathText = callMatch[0].replace(/\(\s*$/, '').trim();
+    const segs = pathText
+      .split('::')
+      .map((s) => s.trim())
+      .filter((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s));
+    if (segs.length < 2) continue;
+    const to = resolveCall(segs);
+    if (to && to !== filePath) {
+      refs.push({ from: filePath, to, type: 'call', line: lineOf(content, callMatch.index) });
     }
   }
 
@@ -489,30 +1101,34 @@ function extractGoImports(content: string, filePath: string, index: GoIndex): Re
     })
     .join('\n');
 
-  const importPaths = new Set<string>();
+  const importPaths = new Map<string, number>();
   let match: RegExpExecArray | null;
 
   // Bloques import ( ... ): una spec por línea, alias opcional
   const blockRegex = /\bimport\s*\(([\s\S]*?)\)/g;
   while ((match = blockRegex.exec(stripped)) !== null) {
+    let offset = match.index + match[0].indexOf(match[1]);
     for (const line of match[1].split('\n')) {
       const m = /^\s*(?:[\w.]+\s+)?"([^"]+)"/.exec(line);
-      if (m) importPaths.add(m[1]);
+      if (m && !importPaths.has(m[1])) {
+        importPaths.set(m[1], lineOf(stripped, offset + line.indexOf('"')));
+      }
+      offset += line.length + 1;
     }
   }
 
   // import simple: import "path" / import alias "path"
   const singleRegex = /\bimport\s+(?:[\w.]+\s+)?"([^"]+)"/g;
   while ((match = singleRegex.exec(stripped)) !== null) {
-    importPaths.add(match[1]);
+    if (!importPaths.has(match[1])) importPaths.set(match[1], lineOf(stripped, match.index));
   }
 
-  for (const imp of importPaths) {
+  for (const [imp, line] of importPaths) {
     const targetDir = resolveGoPackageDir(imp, filePath, index);
     if (targetDir === null) continue;
     const pkgFiles = index.filesByDir.get(targetDir) || [];
     for (const f of pkgFiles) {
-      if (f !== filePath) refs.push({ from: filePath, to: f, type: 'import' });
+      if (f !== filePath) refs.push({ from: filePath, to: f, type: 'import', line });
     }
   }
 
@@ -593,7 +1209,7 @@ function extractJavaImports(content: string, filePath: string, allPaths: Set<str
       }
       targets.sort();
       for (const t of targets) {
-        if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import' });
+        if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import', line: lineOf(content, match.index) });
       }
       continue;
     }
@@ -612,7 +1228,7 @@ function extractJavaImports(content: string, filePath: string, allPaths: Set<str
     }
 
     if (resolved && resolved !== filePath) {
-      refs.push({ from: filePath, to: resolved, type: 'import' });
+      refs.push({ from: filePath, to: resolved, type: 'import', line: lineOf(content, match.index) });
     }
   }
   return refs;
@@ -713,7 +1329,7 @@ function extractCSharpImports(content: string, filePath: string, allPaths: Set<s
     if (alias || isStatic) {
       const resolved = resolveCSharpClass(dotted, filePath, allPaths, index);
       if (resolved && resolved !== filePath) {
-        refs.push({ from: filePath, to: resolved, type: 'import' });
+        refs.push({ from: filePath, to: resolved, type: 'import', line: lineOf(content, match.index) });
       }
       continue;
     }
@@ -722,7 +1338,7 @@ function extractCSharpImports(content: string, filePath: string, allPaths: Set<s
     const nsFiles = index.namespaceFiles.get(dotted);
     if (nsFiles && nsFiles.length > 0) {
       for (const t of nsFiles) {
-        if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import' });
+        if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import', line: lineOf(content, match.index) });
       }
       continue;
     }
@@ -737,7 +1353,390 @@ function extractCSharpImports(content: string, filePath: string, allPaths: Set<s
     }
     targets.sort();
     for (const t of targets) {
-      if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import' });
+      if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import', line: lineOf(content, match.index) });
+    }
+  }
+  return refs;
+}
+
+/** Cabecera de sección TOML (`[a.b]` / `[[a.b]]`), sin contenido. */
+function tomlSectionHeader(line: string): string | null {
+  const m = /^\s*\[\[?([^\]]+?)\]?\]\s*(?:#.*)?$/.exec(line);
+  return m ? m[1].trim() : null;
+}
+
+/** Valor string simple `key = "..."` / `key = '...'` de una línea TOML. */
+function tomlStringValue(line: string, key: string): string | null {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = new RegExp(`^\\s*${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(line);
+  return m ? (m[1] ?? m[2] ?? null) : null;
+}
+
+const SPAWN_TOML_SECTIONS = new Set(['project.scripts', 'project.gui-scripts', 'tool.poetry.scripts']);
+
+/** ¿`attr` está definido o importado en el módulo Python (líneas lógicas)? */
+function pythonAttrDefined(content: string, attr: string): boolean {
+  const searchable = pythonLogicalLines(content).map((l) => l.text).join('\n');
+  return (
+    new RegExp(`(?:^|\\n)\\s*(?:async\\s+)?(?:def|class)\\s+${attr}\\b`).test(searchable) ||
+    new RegExp(`(?:^|\\n)\\s*${attr}\\s*(?::[^=\\n]+)?=(?!=)`).test(searchable) ||
+    new RegExp(`(?:^|\\n)\\s*from\\s+[\\w.]+\\s+import\\s+[^\\n]*\\b${attr}\\b`).test(searchable) ||
+    new RegExp(`\\bimport\\s+[^\\n]*\\bas\\s+${attr}\\b`).test(searchable)
+  );
+}
+
+/**
+ * Scripts de `pyproject.toml` → Python (`spawn`): entradas
+ * `nombre = "modulo:attr"` de `[project[.gui-]scripts]` y del legacy
+ * `[tool.poetry.scripts]` (más la tabla inline de una línea en
+ * `[project]`/`[tool.poetry]`). Conservador: exige `modulo:attr`
+ * válido, archivo `.py`/`__init__.py` existente en `allPaths` bajo el
+ * directorio del manifiesto o su `src/`, y —si el contenido del destino
+ * fue leído— que `attr` esté definido/importado allí.
+ */
+function extractPyprojectSpawn(
+  content: string,
+  filePath: string,
+  allPaths: Set<string>,
+  files: Record<string, string>
+): Reference[] {
+  const refs: Reference[] = [];
+  const seen = new Set<string>();
+  const dir = dirOf(filePath);
+
+  const push = (rawValue: string, line: number): void => {
+    const value = rawValue.trim().replace(/\s*\[[^\]]*\]\s*$/, '');
+    const m = /^([\w]+(?:\.[\w]+)*):([\w]+(?:\.[\w]+)*)$/.exec(value);
+    if (!m) return;
+    const rel = m[1].replace(/\./g, '/');
+    const bases = [...new Set([joinProjectPath(dir, rel), joinProjectPath(dir, 'src', rel)])];
+    let target: string | null = null;
+    for (const base of bases) {
+      if (allPaths.has(`${base}.py`)) { target = `${base}.py`; break; }
+      if (allPaths.has(`${base}/__init__.py`)) { target = `${base}/__init__.py`; break; }
+    }
+    if (!target || target === filePath) return;
+    const key = `${target}\0${line}`;
+    if (seen.has(key)) return;
+    const targetContent = files[target];
+    if (targetContent !== undefined && !pythonAttrDefined(targetContent, m[2].split('.')[0])) return;
+    seen.add(key);
+    refs.push({ from: filePath, to: target, type: 'spawn', line });
+  };
+
+  let section = '';
+  const lines = content.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const header = tomlSectionHeader(line);
+    if (header !== null) {
+      section = header;
+      continue;
+    }
+    if (SPAWN_TOML_SECTIONS.has(section)) {
+      const m = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/.exec(line);
+      if (m) push(m[4] ?? m[5] ?? '', i + 1);
+      continue;
+    }
+    if (section === 'project' || section === 'tool.poetry') {
+      const m = /^\s*((?:gui-)?scripts)\s*=\s*\{([^{}]*)\}\s*(?:#.*)?$/.exec(line);
+      if (!m || (section === 'tool.poetry' && m[1].startsWith('gui-'))) continue;
+      const pairRegex = /(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      let pair: RegExpExecArray | null;
+      while ((pair = pairRegex.exec(m[2])) !== null) push(pair[1] ?? pair[2] ?? '', i + 1);
+    }
+  }
+  return refs;
+}
+
+/** Extensión nativa PyO3 verificable en los archivos recibidos. */
+interface Pyo3Extension {
+  cargoPath: string;
+  targetPath: string;
+  leaves: Set<string>;
+  fullModule: string | null;
+}
+
+interface Pyo3Index {
+  extensions: Pyo3Extension[];
+  byFull: Map<string, Pyo3Extension>;
+  byLeaf: Map<string, Pyo3Extension[]>;
+}
+
+interface MaturinEntry {
+  fullModule: string;
+  manifestPath: string | null;
+}
+
+/** Nombres de `#[pymodule] fn …` en Rust enmascarado (sin comentarios/cadenas). */
+function rustPymoduleNames(maskedContent: string): string[] {
+  const names: string[] = [];
+  const re = /#\[\s*pymodule(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(maskedContent)) !== null) {
+    if (!names.includes(m[1])) names.push(m[1]);
+  }
+  return names;
+}
+
+/**
+ * Índice de extensiones PyO3 desde los manifiestos leídos: `[tool.maturin]`
+ * `module-name`/`manifest-path` de pyproject.toml y `Cargo.toml` con
+ * dependencia `pyo3` + `crate-type = ["cdylib", …]` y/o `#[pymodule]` en el
+ * `.rs` destino (si su contenido fue leído). Sin esa verificación no hay
+ * extensión: nada se inventa desde el nombre de un archivo suelto.
+ */
+function buildPyo3ExtensionIndex(files: Record<string, string>, allPaths: Set<string>): Pyo3Index {
+  const extensions: Pyo3Extension[] = [];
+  const maturinEntries: MaturinEntry[] = [];
+
+  for (const [path, content] of Object.entries(files)) {
+    if (baseNameOf(path) !== 'pyproject.toml') continue;
+    let section = '';
+    let moduleName: string | null = null;
+    let manifestRaw: string | null = null;
+    for (const line of content.split('\n')) {
+      const header = tomlSectionHeader(line);
+      if (header !== null) {
+        section = header;
+        continue;
+      }
+      if (section !== 'tool.maturin') continue;
+      moduleName ??= tomlStringValue(line, 'module-name');
+      manifestRaw ??= tomlStringValue(line, 'manifest-path');
+    }
+    if (moduleName && /^[\w]+(?:\.[\w]+)*$/.test(moduleName)) {
+      maturinEntries.push({
+        fullModule: moduleName,
+        manifestPath: manifestRaw ? joinProjectPath(dirOf(path), manifestRaw) : null,
+      });
+    }
+  }
+
+  for (const [path, content] of Object.entries(files)) {
+    if (baseNameOf(path) !== 'Cargo.toml') continue;
+    const dir = dirOf(path);
+    const srcDir = dir ? `${dir}/src` : 'src';
+    let section = '';
+    let libName = '';
+    let libPath = '';
+    let hasPyo3 = false;
+    const libLines: string[] = [];
+    for (const rawLine of content.split('\n')) {
+      const header = tomlSectionHeader(rawLine);
+      if (header !== null) {
+        section = header;
+        continue;
+      }
+      if (section === 'lib') {
+        libLines.push(rawLine);
+        libName ||= tomlStringValue(rawLine, 'name') ?? '';
+        libPath ||= tomlStringValue(rawLine, 'path') ?? '';
+      }
+      if (/(?:^|\.)(?:dev-|build-)?dependencies(?:\.|$)/.test(section) && /^pyo3\s*=/.test(rawLine.trim())) {
+        hasPyo3 = true;
+      }
+    }
+    const isCdylib = /crate-type\s*=\s*\[([\s\S]*?)\]/.exec(libLines.join('\n'))?.[1].includes('cdylib') ?? false;
+    const defaultTarget = libPath ? joinProjectPath(dir, libPath) : joinProjectPath(dir, 'src/lib.rs');
+
+    // `#[pymodule]` en el destino por defecto; si no, único hit bajo `src/`.
+    let targetPath: string | null = null;
+    let pymoduleNames: string[] = [];
+    const defaultContent = files[defaultTarget];
+    if (defaultContent !== undefined) pymoduleNames = rustPymoduleNames(maskRustSource(defaultContent));
+    if (pymoduleNames.length > 0) {
+      targetPath = defaultTarget;
+    } else {
+      const hits: Array<{ path: string; names: string[] }> = [];
+      for (const [rsPath, rsContent] of Object.entries(files)) {
+        if (!rsPath.endsWith('.rs') || !(rsPath === srcDir || rsPath.startsWith(srcDir + '/'))) continue;
+        const names = rustPymoduleNames(maskRustSource(rsContent));
+        if (names.length > 0) hits.push({ path: rsPath, names });
+      }
+      if (hits.length === 1) {
+        targetPath = hits[0].path;
+        pymoduleNames = hits[0].names;
+      }
+    }
+    if (!targetPath && hasPyo3 && isCdylib && allPaths.has(defaultTarget)) targetPath = defaultTarget;
+    if (!targetPath || !allPaths.has(targetPath)) continue;
+    if (!pymoduleNames.length && !(hasPyo3 && isCdylib)) continue;
+
+    const leaves = new Set<string>();
+    if (libName) leaves.add(rustCrateIdent(libName));
+    for (const name of pymoduleNames) leaves.add(name);
+    extensions.push({ cargoPath: path, targetPath, leaves, fullModule: null });
+  }
+
+  // Nombre completo (maturin): primero el `manifest-path` exacto; si ese
+  // Cargo no está entre los recibidos, el único con la hoja coincidente.
+  const assignedEntries = new Set<number>();
+  const assignedFull = new Map<Pyo3Extension, string>();
+  maturinEntries.forEach((entry, idx) => {
+    if (!entry.manifestPath) return;
+    const matches = extensions.filter((e) => e.cargoPath === entry.manifestPath);
+    if (matches.length === 1) {
+      assignedFull.set(matches[0], entry.fullModule);
+      assignedEntries.add(idx);
+    }
+  });
+  maturinEntries.forEach((entry, idx) => {
+    if (assignedEntries.has(idx)) return;
+    const leaf = entry.fullModule.split('.').pop() || entry.fullModule;
+    const candidates = extensions.filter((e) => !assignedFull.has(e) && e.leaves.has(leaf));
+    if (candidates.length === 1) assignedFull.set(candidates[0], entry.fullModule);
+  });
+  for (const ext of extensions) {
+    const full = assignedFull.get(ext);
+    if (full) {
+      ext.fullModule = full;
+      ext.leaves.add(full.split('.').pop() || full);
+    }
+  }
+
+  const byFull = new Map<string, Pyo3Extension>();
+  const fullCounts = new Map<string, number>();
+  for (const ext of extensions) {
+    if (ext.fullModule) fullCounts.set(ext.fullModule, (fullCounts.get(ext.fullModule) ?? 0) + 1);
+  }
+  for (const ext of extensions) {
+    if (ext.fullModule && fullCounts.get(ext.fullModule) === 1) byFull.set(ext.fullModule, ext);
+  }
+  const byLeaf = new Map<string, Pyo3Extension[]>();
+  for (const ext of extensions) {
+    for (const leaf of ext.leaves) {
+      const arr = byLeaf.get(leaf) ?? [];
+      arr.push(ext);
+      byLeaf.set(leaf, arr);
+    }
+  }
+  return { extensions, byFull, byLeaf };
+}
+
+/** ¿`parent` coincide con los últimos segmentos de `dir`? */
+function pathEndsWith(dir: string, parent: string): boolean {
+  if (!parent) return true;
+  const d = dir.split('/').filter(Boolean);
+  const p = parent.split('/').filter(Boolean);
+  if (p.length > d.length) return false;
+  return p.every((seg, i) => d[d.length - p.length + i] === seg);
+}
+
+/**
+ * Imports estáticos de Python → extensión PyO3 (`ffi`). Solo cuentan si
+ * la extensión está verificada en el índice y ningún `.py` local resuelve
+ * el mismo módulo (un shim Python gana al nativo). Coincidencia por
+ * nombre completo de maturin, o por hoja única con paquete padre
+ * verificable (en `allPaths` o conteniendo al importador). Los imports
+ * dinámicos (`importlib.import_module`) no se detectan.
+ */
+function extractPythonFfiImports(
+  content: string,
+  filePath: string,
+  allPaths: Set<string>,
+  index: Pyo3Index
+): Reference[] {
+  if (index.extensions.length === 0) return [];
+  const refs: Reference[] = [];
+  const seen = new Set<string>();
+  const physical = content.split('\n');
+  const importerDir = dirOf(filePath);
+  const importerDirSegs = importerDir ? importerDir.split('/').filter(Boolean) : [];
+
+  const push = (ext: Pyo3Extension | null, line: number, logicalStart: number): void => {
+    if (!ext || ext.targetPath === filePath) return;
+    const key = `${ext.targetPath}\0${logicalStart}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push({ from: filePath, to: ext.targetPath, type: 'ffi', line });
+  };
+
+  const pythonShadowed = (bases: string[]): boolean =>
+    bases.some((b) => allPaths.has(`${b}.py`) || allPaths.has(`${b}/__init__.py`));
+
+  const parentVerifiable = (parentPath: string): boolean =>
+    parentPath === '' ||
+    allPaths.has(`${parentPath}/__init__.py`) ||
+    allPaths.has(`src/${parentPath}/__init__.py`) ||
+    pathEndsWith(importerDir, parentPath);
+
+  const resolveAbsolute = (dotted: string): Pyo3Extension | null => {
+    if (!/^[\w]+(?:\.[\w]+)*$/.test(dotted)) return null;
+    const rel = dotted.replace(/\./g, '/');
+    const bases = [...new Set([rel, `src/${rel}`, importerDir ? `${importerDir}/${rel}` : ''].filter(Boolean))];
+    if (pythonShadowed(bases)) return null;
+    const full = index.byFull.get(dotted);
+    if (full) return full;
+    const segs = dotted.split('.');
+    const candidates = index.byLeaf.get(segs[segs.length - 1]) ?? [];
+    if (candidates.length !== 1) return null;
+    return parentVerifiable(segs.slice(0, -1).join('/')) ? candidates[0] : null;
+  };
+
+  const resolveRelativePath = (candidatePath: string): Pyo3Extension | null => {
+    if (!candidatePath || pythonShadowed([candidatePath])) return null;
+    for (const ext of index.extensions) {
+      if (!ext.fullModule) continue;
+      const modulePath = ext.fullModule.replace(/\./g, '/');
+      if (candidatePath === modulePath || candidatePath === `src/${modulePath}`) return ext;
+    }
+    const segs = candidatePath.split('/').filter(Boolean);
+    const candidates = index.byLeaf.get(segs[segs.length - 1] ?? '') ?? [];
+    if (candidates.length !== 1) return null;
+    return parentVerifiable(segs.slice(0, -1).join('/')) ? candidates[0] : null;
+  };
+
+  for (const logical of pythonLogicalLines(content)) {
+    const text = logical.text;
+    if (!text) continue;
+
+    const fromMatch = /^from\s+([.\w]+)\s+import\s+(.+)$/.exec(text);
+    if (fromMatch) {
+      const moduleToken = fromMatch[1];
+      let namesPart = fromMatch[2].trim();
+      if (namesPart.startsWith('(')) namesPart = namesPart.slice(1);
+      if (namesPart.endsWith(')')) namesPart = namesPart.slice(0, -1);
+      const names = namesPart
+        .split(',')
+        .map((s) => s.trim().split(/\s+as\s+/)[0].trim())
+        .filter(Boolean);
+
+      const leadingDots = /^(\.+)/.exec(moduleToken)?.[1].length ?? 0;
+      if (leadingDots > 0) {
+        const up = leadingDots - 1;
+        if (up > importerDirSegs.length) continue;
+        const baseSegs = [...importerDirSegs.slice(0, importerDirSegs.length - up)];
+        const rest = moduleToken.slice(leadingDots);
+        if (rest) baseSegs.push(...rest.split('.').filter(Boolean));
+        const candidatePath = baseSegs.join('/');
+        push(resolveRelativePath(candidatePath), logical.startLine, logical.startLine);
+        for (const name of names) {
+          if (name === '*' || !/^[\w]+$/.test(name)) continue;
+          const subPath = candidatePath ? `${candidatePath}/${name}` : name;
+          push(resolveRelativePath(subPath), pythonSpanLine(physical, logical, name), logical.startLine);
+        }
+      } else {
+        push(resolveAbsolute(moduleToken), logical.startLine, logical.startLine);
+        for (const name of names) {
+          if (name === '*' || !/^[\w]+$/.test(name)) continue;
+          push(resolveAbsolute(`${moduleToken}.${name}`), pythonSpanLine(physical, logical, name), logical.startLine);
+        }
+      }
+      continue;
+    }
+
+    const importMatch = /^import\s+(.+)$/.exec(text);
+    if (importMatch) {
+      const items = importMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
+      for (const item of items) {
+        const dotted = item.split(/\s+as\s+/)[0].trim().split(/\s+/)[0];
+        if (!/^[\w.]+$/.test(dotted)) continue;
+        const line = items.length > 1
+          ? pythonSpanLine(physical, logical, dotted.split('.').pop() || dotted)
+          : logical.startLine;
+        push(resolveAbsolute(dotted), line, logical.startLine);
+      }
     }
   }
   return refs;
@@ -747,6 +1746,7 @@ function extractCSharpImports(content: string, filePath: string, allPaths: Set<s
  * Detecta el lenguaje por extensión
  */
 function getLanguage(filePath: string): string {
+  if (baseNameOf(filePath) === 'pyproject.toml') return 'pyproject';
   const ext = filePath.split('.').pop()?.toLowerCase();
   switch (ext) {
     case 'ts':
@@ -782,7 +1782,12 @@ export function buildSourceIndex(
   const javaIndex = buildJavaIndex(files);
   const csharpIndex = buildCSharpIndex(files);
   const goIndex = buildGoIndex(files, allPathsSet);
+  const rustIndex = buildRustIndex(files);
+  const pyo3Index = buildPyo3ExtensionIndex(files, allPathsSet);
+  const tsAliasPatterns = buildTsAliasPatterns(files);
   const allReferences: Reference[] = [];
+  const relations: DetectedRelation[] = [];
+  const seenRelations = new Set<string>();
   const referencesByFile: Record<string, string[]> = {};
 
   // Extraer referencias de cada archivo
@@ -792,13 +1797,19 @@ export function buildSourceIndex(
 
     switch (lang) {
       case 'tsjs':
-        refs = extractTsJsImports(content, filePath, allPathsSet);
+        refs = extractTsJsImports(content, filePath, allPathsSet, tsAliasPatterns);
         break;
       case 'python':
-        refs = extractPythonImports(content, filePath, allPathsSet);
+        refs = [
+          ...extractPythonImports(content, filePath, allPathsSet),
+          ...extractPythonFfiImports(content, filePath, allPathsSet, pyo3Index),
+        ];
+        break;
+      case 'pyproject':
+        refs = extractPyprojectSpawn(content, filePath, allPathsSet, files);
         break;
       case 'rust':
-        refs = extractRustModules(content, filePath, allPathsSet);
+        refs = extractRustModules(content, filePath, allPathsSet, rustIndex, files);
         break;
       case 'go':
         refs = extractGoImports(content, filePath, goIndex);
@@ -811,9 +1822,40 @@ export function buildSourceIndex(
         break;
     }
 
-    if (refs.length > 0) {
-      referencesByFile[filePath] = refs.map(r => r.to);
-      allReferences.push(...refs);
+    // Toda referencia alimenta `relations` distinguiendo la clase; los
+    // conteos históricos conservan los imports repetidos sin añadir sus llamadas.
+    const countingRefs: Reference[] = [];
+    const countedTargets = new Set<string>();
+    for (const ref of refs) {
+      const kind: DetectedRelation['kind'] = ref.type === 'mod'
+        ? 'module'
+        : ref.type === 'call'
+          ? 'call'
+          : ref.type === 'spawn'
+            ? 'spawn'
+            : ref.type === 'ffi'
+              ? 'ffi'
+              : 'import';
+      const relationKey = `${ref.from}\0${ref.to}\0${kind}\0${ref.line ?? ''}`;
+      if (!seenRelations.has(relationKey)) {
+        seenRelations.add(relationKey);
+        const relation: DetectedRelation = { fromPath: ref.from, toPath: ref.to, kind };
+        if (ref.line !== undefined) relation.line = ref.line;
+        relations.push(relation);
+      }
+      // call/reexport/spawn/ffi no suman dos veces el mismo (origen, destino)
+      // en los conteos históricos; sus relaciones conservan su línea.
+      if (
+        (ref.type === 'call' || ref.type === 'reexport' || ref.type === 'spawn' || ref.type === 'ffi') &&
+        countedTargets.has(ref.to)
+      ) continue;
+      countedTargets.add(ref.to);
+      countingRefs.push(ref);
+    }
+
+    if (countingRefs.length > 0) {
+      referencesByFile[filePath] = countingRefs.map(r => r.to);
+      allReferences.push(...countingRefs);
     }
   }
 
@@ -886,5 +1928,6 @@ export function buildSourceIndex(
     indexText,
     coreModules,
     referencesByFile,
+    relations,
   };
 }

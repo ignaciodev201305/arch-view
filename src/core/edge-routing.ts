@@ -34,6 +34,7 @@ const CARD_WIDTH = 230;
 const CARD_HEIGHT = 74;
 /** Tolerancia para ortogonalidad y extremos (las coords ELK son float). */
 const EPS = 0.5;
+const POINT_EPS = 0.01; // Umbral de puntos duplicados, distinto de la tolerancia de los handles.
 const CLEARANCE = 12;
 const STUB = 14;
 const LANE_STEP = 12;
@@ -60,7 +61,7 @@ function simplify(points: Pt[]): Pt[] {
   const deduped: Pt[] = [];
   for (const p of points) {
     const last = deduped[deduped.length - 1];
-    if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 0.01) {
+    if (!last || Math.hypot(p.x - last.x, p.y - last.y) > POINT_EPS) {
       deduped.push({ x: p.x, y: p.y });
     }
   }
@@ -71,8 +72,8 @@ function simplify(points: Pt[]): Pt[] {
       const a = out[out.length - 3];
       const b = out[out.length - 2];
       const c = out[out.length - 1];
-      const vertical = Math.abs(a.x - b.x) <= 0.01 && Math.abs(b.x - c.x) <= 0.01;
-      const horizontal = Math.abs(a.y - b.y) <= 0.01 && Math.abs(b.y - c.y) <= 0.01;
+      const vertical = Math.abs(a.x - b.x) <= POINT_EPS && Math.abs(b.x - c.x) <= POINT_EPS;
+      const horizontal = Math.abs(a.y - b.y) <= POINT_EPS && Math.abs(b.y - c.y) <= POINT_EPS;
       if (vertical || horizontal) {
         out.splice(out.length - 2, 1);
       } else {
@@ -156,7 +157,7 @@ function validateRoute(points: Pt[], src: Card, tgt: Card, boxes: Box[]): boolea
     const dx = points[i + 1].x - points[i].x;
     const dy = points[i + 1].y - points[i].y;
     if (Math.abs(dx) > EPS && Math.abs(dy) > EPS) return false;
-    if (Math.hypot(dx, dy) <= EPS) return false;
+    if (Math.hypot(dx, dy) <= POINT_EPS) return false;
   }
   const firstDx = points[1].x - first.x;
   const firstDy = points[1].y - first.y;
@@ -312,7 +313,7 @@ function extractRawPoints(entry: ElkEdgeEntry): Pt[] | undefined {
       if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return undefined;
       const pt = { x: p.x + entry.ox, y: p.y + entry.oy };
       const last = points[points.length - 1];
-      if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) > 0.01) {
+      if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) > POINT_EPS) {
         points.push(pt);
       }
     }

@@ -211,20 +211,13 @@ function findCallSiteLines(content: string): number[] {
   // Extraer nombres de funciones/módulos importados directamente del contenido
   const importedNames = extractImportedSymbols(content);
 
-  // Buscar llamadas a estos nombres
+  // Compilar una vez por símbolo, incluso en archivos de miles de líneas.
+  const patterns = importedNames.filter(Boolean).map(name => {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\s*\\(|\\b${escaped}\\.|await\\s+${escaped}\\b`);
+  });
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    for (const name of importedNames) {
-      if (!name) continue;
-      // Llamada simple: name(... o name. o await name
-      // Escapar nombre para regex
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const callPattern = new RegExp(`\\b${escaped}\\s*\\(|\\b${escaped}\\.|await\\s+${escaped}\\b`);
-      if (callPattern.test(line)) {
-        callLines.push(i);
-        break;
-      }
-    }
+    if (patterns.some(pattern => pattern.test(lines[i]))) callLines.push(i);
   }
 
   return callLines;

@@ -15,6 +15,10 @@ import type {
   SequenceFlowRecord,
   SubsystemWiki,
 } from "../types";
+import { isNoise, isSensitive } from "../core/scoring";
+import { runtimeLinks } from "../core/runtime-links";
+import { enrichLocalGraph, runtimeCandidates } from "../core/graph-bridges";
+import { architectureIndex, isRuntimeLink } from "../core/graph-quality";
 import { SelectionTracker, type SelectionToken } from "./selection-guard";
 import {
   buildArchitectureSystemPrompt,
@@ -63,6 +67,7 @@ interface PreparedContext {
   treeText: string;
   files: Record<string, string>;
   indexText: string;
+  relations: ReturnType<typeof buildSourceIndex>["relations"];
   coreModules: string[];
   sourceFilesText: string;
   totalChars: number;
@@ -155,6 +160,16 @@ export interface UseDiagramOptions {
   locale?: Locale;
 }
 
+async function withLocalConnections(graph: ArchitectureGraph, scan: ProjectScan) {
+  try {
+    return await enrichLocalGraph(graph, scan.files, relativePaths =>
+      invoke<Record<string, string>>("read_project_files", { projectPath: scan.projectPath, relativePaths }));
+  } catch {
+    console.warn("[ArchView] No se pudo ampliar el grafo localmente");
+    return graph;
+  }
+}
+
 export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
   const contextLocale = useContextLocale();
   const locale: Locale = options?.locale ?? contextLocale ?? "es";
@@ -194,20 +209,23 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
   const configRef = useRef<AppConfig | null>(null);
   configRef.current = config;
 
-  const applyCached = useCallback((item: CachedDiagram) => {
+  const applyCached = useCallback(async (item: CachedDiagram, scan: ProjectScan | null, token: SelectionToken) => {
     try {
       const parsed = JSON.parse(item.graphJson) as ArchitectureGraph;
-      setGraph(parsed);
-      setMermaidCode(compileGraphToMermaid(parsed));
+      const display = scan ? await withLocalConnections(parsed, scan) : parsed;
+      if (!isCurrent(token)) return;
+      setGraph(display);
+      setMermaidCode(compileGraphToMermaid(display));
       setExplanation(item.explanation);
       setStatus("ready");
       setError(null);
     } catch {
+      if (!isCurrent(token)) return;
       setGraph(null);
       setMermaidCode(null);
       setExplanation(null);
     }
-  }, []);
+  }, [isCurrent]);
 
   const refreshProjects = useCallback(async (overrideRootDir?: string) => {
     const rootDir = overrideRootDir ?? configRef.current?.rootDir;
@@ -343,8 +361,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       );
       setStale(isStale);
       if (cachedItem) {
-        applyCached(cachedItem);
-        setStatus("ready");
+        await applyCached(cachedItem, isStale ? null : scanResult, token);
       } else {
         setStatus("idle");
         setStageDetail("");
@@ -399,7 +416,10 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     // los inboundCounts (qué módulos son más referenciados).
     setStatus("indexing");
     setStageDetail("Leyendo candidatos e indexando (pasada 1)…");
-    const candidatePaths = selectCandidatePathsForIndex(scanResult.files);
+    const candidates = selectCandidatePathsForIndex(scanResult.files);
+    const runtime = runtimeCandidates(scanResult.files.filter(f => !f.isDir && f.size <= 512 * 1024 &&
+      !isNoise(f.path) && !isSensitive(f.path)).map(f => f.path));
+    const candidatePaths = [...new Set([...runtime, ...candidates])].slice(0, 80);
     const candidateFiles = await invoke<Record<string, string>>("read_project_files", {
       projectPath: project.path,
       relativePaths: candidatePaths,
@@ -409,7 +429,12 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
     // Pasada 2: seleccionar archivos de contexto usando los inboundCounts y
     // leer solo los que falten respecto a los candidatos ya leídos.
-    const selection = selectFilesForContext(scanResult.files, firstIndex.inboundCounts);
+    const priority = { ...firstIndex.inboundCounts };
+    const boundaries = runtimeLinks(candidateFiles, allPaths, firstIndex.relations);
+    for (const r of [...boundaries, ...firstIndex.relations.filter(isRuntimeLink)]) {
+      priority[r.fromPath] = priority[r.toPath] = 8;
+    }
+    const selection = selectFilesForContext(scanResult.files, priority);
     const readPaths = [...new Set([...selection.excerptPaths, ...selection.referencePaths])];
     const missingPaths = readPaths.filter((p) => !(p in candidateFiles));
     let files = candidateFiles;
@@ -425,7 +450,9 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
     setStageDetail("Construyendo índice final y excerpts…");
     const finalIndex = buildSourceIndex(files, allPaths);
-    const excerpts = buildExcerpts(files, selection.excerptPaths, finalIndex.indexText);
+    const detected = [...runtimeLinks(files, allPaths, finalIndex.relations), ...finalIndex.relations];
+    const evidence = architectureIndex(detected, selection.treeText, selection.excerptPaths);
+    const excerpts = buildExcerpts(files, selection.excerptPaths, evidence.indexText);
 
     // Redactar secretos también del README antes de enviarlo.
     const redactedReadme = scanResult.readme
@@ -449,7 +476,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
     const preview = buildAuditPreview(
       scanResult,
-      selection.excerptPaths,
+      excerpts.includedPaths,
       selection.referencePaths,
       finalIndex.coreModules,
       excerpts.totalChars,
@@ -457,7 +484,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         redactedSecretCount,
         payloadTree: selection.treeText,
         payloadReadme: redactedReadme.text,
-        payloadIndex: finalIndex.indexText,
+        payloadIndex: redactSecrets(evidence.indexText).text,
         payloadExcerpts: excerpts.sourceFilesText,
         provider,
         model,
@@ -469,11 +496,12 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
     const prepared: PreparedContext = {
       scan: scanResult,
-      excerptPaths: selection.excerptPaths,
+      excerptPaths: excerpts.includedPaths,
       referencePaths: selection.referencePaths,
       treeText: selection.treeText,
       files,
-      indexText: finalIndex.indexText,
+      indexText: evidence.indexText,
+      relations: evidence.relations,
       coreModules: finalIndex.coreModules,
       sourceFilesText: excerpts.sourceFilesText,
       totalChars: excerpts.totalChars,
@@ -557,7 +585,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       setStageDetail(`Generando arquitectura con ${providerDisplayName(prepared.provider)}…`);
       // La API key nunca sale de Rust; mistral_chat actúa como proxy y recibe
       // el proveedor aprobado. El envío inicial usa los prompts del snapshot.
-      const graphResult = await generateArchitectureGraph({
+      const generated = await generateArchitectureGraph({
         apiKey: "__TAURI_PROXY__",
         provider: prepared.provider,
         model: prepared.model,
@@ -567,6 +595,8 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         treeText: prepared.treeText,
         readme: prepared.readme,
         sourceFilesText: prepared.sourceFilesText,
+        relations: prepared.relations,
+        onQuality: report => console.info("[ArchView] graph quality", report),
         knownPaths: new Set(prepared.scan.files.map((f) => f.path)),
         customInstructions: prepared.customInstructions,
         locale: prepared.locale,
@@ -581,6 +611,8 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
       setStatus("compiling");
       setStageDetail("Compilando diagrama Mermaid…");
+      const graphResult = await withLocalConnections(generated, prepared.scan);
+      if (controller.signal.aborted || !isCurrent(token)) return;
       const mermaid = compileGraphToMermaid(graphResult);
 
       const item: CachedDiagram = {
@@ -627,7 +659,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         setStatus(cached ? "ready" : "idle");
         setStageDetail("");
       } else {
-        setStatus("error");
+        setStatus(cached ? "ready" : "error");
         setError(errorMessage(err));
       }
     } finally {

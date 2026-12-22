@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { FileEntry } from '../../types';
-import { scoreFile, selectCandidatePathsForIndex, selectFilesForContext } from '../scoring';
+import { filePathsOf, scoreFile, selectCandidatePathsForIndex, selectFilesForContext } from '../scoring';
 
 function file(path: string): FileEntry {
   return { path, size: 100, isDir: false };
@@ -134,5 +134,22 @@ describe('selección de contexto en repositorios grandes', () => {
       expect(candidates).not.toContain(path);
       expect(result.listedPaths).not.toContain(path);
     }
+  });
+});
+
+describe('filePathsOf (universo de archivos para tier y cobertura)', () => {
+  it('excluye directorios y deduplica rutas', () => {
+    const files: FileEntry[] = [
+      { path: 'src', size: 0, isDir: true },
+      { path: 'src/core', size: 0, isDir: true },
+      file('src/a.ts'),
+      file('src/b.ts'),
+      file('src/a.ts'),
+      { path: 'docs', size: 0, isDir: true },
+      file('README.md'),
+    ];
+    const paths = filePathsOf(files);
+    expect(paths.size).toBe(3);
+    expect([...paths].sort()).toEqual(['README.md', 'src/a.ts', 'src/b.ts']);
   });
 });

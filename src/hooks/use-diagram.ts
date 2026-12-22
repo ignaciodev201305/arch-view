@@ -36,6 +36,7 @@ import {
   compileSequenceToMermaid,
   deriveSubgraph,
   buildPathScopeContext,
+  filePathsOf,
   pathWikiGroupId,
   effectiveCustomInstructions,
   GENERATION_VERSION,
@@ -277,11 +278,11 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
   // Cobertura del grafo vigente: calculada en vivo con el escaneo actual
   // cuando está disponible; si no, se reutiliza la persistida en quality.
+  // Mismo universo de archivos que el tier de generación (filePathsOf).
   const coverage = useMemo(() => {
     if (!graph) return null;
     if (scan) {
-      const known = new Set(scan.files.filter((f) => !f.isDir).map((f) => f.path));
-      const report = graphCoverage(graph, known);
+      const report = graphCoverage(graph, filePathsOf(scan.files));
       return { covered: report.coveredPaths.length, total: report.knownCount };
     }
     const persisted = graph.quality?.coverage;
@@ -543,8 +544,9 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
     // Snapshot único: los prompts aprobados se construyen una sola vez desde
     // las piezas preparadas y alimentan tanto la vista previa como el envío.
-    // El prompt del sistema escala con el tier de tamaño del proyecto.
-    const knownCount = new Set(scanResult.files.map((f) => f.path)).size;
+    // El prompt del sistema escala con el tier de tamaño del proyecto, contado
+    // sobre los mismos archivos que luego alimentan knownPaths y la cobertura.
+    const knownCount = filePathsOf(scanResult.files).size;
     const systemPrompt = buildArchitectureSystemPrompt(locale, graphTierBudget(knownCount));
     const customInstructions = effectiveCustomInstructions(instructionsRef.current);
     const readmeText = scanResult.readme ? redactedReadme.text : null;
@@ -668,7 +670,12 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       setStageDetail(`Generando arquitectura con ${providerDisplayName(prepared.provider)}…`);
       // La API key nunca sale de Rust; mistral_chat actúa como proxy y recibe
       // el proveedor aprobado. El envío inicial usa los prompts del snapshot.
-      const knownPaths = new Set(prepared.scan.files.map((f) => f.path));
+      // Universo de archivos (sin directorios): el mismo conjunto alimenta la
+      // validación, el tier de generación, quality.tier y la cobertura, para
+      // que no discrepen cerca de los límites 50/150 en proyectos con muchos
+      // directorios. El árbol que ve el modelo solo lista archivos, así que la
+      // validación no cambia en la práctica.
+      const knownPaths = filePathsOf(prepared.scan.files);
       // Buzón para el reporte de calidad: TS no rastrea asignaciones en closures.
       const qualityReports: GraphAttempt[] = [];
       const generated = await generateArchitectureGraph({
@@ -715,14 +722,11 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         qualityReport = report;
         attempts = attempt;
       }
-      const knownFilePaths = new Set(
-        prepared.scan.files.filter((f) => !f.isDir).map((f) => f.path),
-      );
       const persistedGraph: ArchitectureGraph = {
         ...graphResult,
         quality: {
           report: qualityReport,
-          coverage: graphCoverage(graphResult, knownFilePaths),
+          coverage: graphCoverage(graphResult, knownPaths),
           attempts,
           tier: graphTierIndex(knownPaths.size),
           generationVersion: GENERATION_VERSION,

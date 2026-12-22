@@ -389,6 +389,15 @@ export function selectFilesForContext(
 
 export { isNoise, isSensitive, scoreFile };
 
+/**
+ * Rutas de archivos (sin directorios) de un escaneo. Es el universo único
+ * que comparten el tier de generación, la cobertura persistida y la
+ * cobertura visible, para que no discrepen cerca de los límites 50/150.
+ */
+export function filePathsOf(files: FileEntry[]): Set<string> {
+  return new Set(files.filter((f) => !f.isDir).map((f) => f.path));
+}
+
 /** Reservar espacio por categoría y redistribuir lo sobrante por relevancia. */
 function buildContextTree(
   listed: string[], ranked: string[], excerpts: string[], references: string[],

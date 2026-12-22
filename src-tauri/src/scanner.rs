@@ -850,8 +850,10 @@ fn opens_multiline_quoted_secret(line: &str) -> Option<char> {
             .or_else(|| left.strip_suffix('\''))
             .unwrap_or(left);
         let key_start = unquoted
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let key = &unquoted[key_start..];
         if key.is_empty() || !is_secret_key_identifier(key) {
@@ -1244,6 +1246,29 @@ mod tests {
     }
 
     #[test]
+    fn multiline_secret_detection_preserves_ascii_and_handles_multibyte_delimiters() {
+        // Reproduce el corte en el byte 568, dentro del espacio no separable.
+        let ordinary = format!("{}\u{a0}name = 1", "a".repeat(567));
+        assert_eq!(opens_multiline_quoted_secret(&ordinary), None);
+        assert_eq!(
+            opens_multiline_quoted_secret("const api_key = \"sin cierre"),
+            Some('"')
+        );
+        assert_eq!(
+            opens_multiline_quoted_secret("\"api_key\": 'sin cierre"),
+            Some('\'')
+        );
+        assert_eq!(
+            opens_multiline_quoted_secret("const\u{a0}api_key = \"sin cierre"),
+            Some('"')
+        );
+        assert_eq!(
+            opens_multiline_quoted_secret("const\u{a0}api_key = \"cerrado\""),
+            None
+        );
+    }
+
+    #[test]
     fn search_redacts_multiline_quoted_secret_assignments() {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("demo");
@@ -1270,6 +1295,29 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].line, 5);
         assert!(hits[0].text.contains("despues"));
+    }
+
+    #[test]
+    fn search_redacts_multiline_secret_after_multibyte_delimiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("demo");
+        write(
+            &proj.join("src/config.ts"),
+            "const\u{a0}api_key = \"marker-start\n\
+             marker-body\n\
+             marker-end\";\n\
+             export const marker = 2;\n",
+        );
+
+        let hits = search_project_code(&proj, "marker", 10).unwrap();
+        assert_eq!(hits.len(), 4, "{hits:?}");
+        for (index, hit) in hits.iter().enumerate() {
+            assert_eq!(hit.line, index + 1);
+        }
+        for hit in &hits[..3] {
+            assert_eq!(hit.text, "[REDACTED_SECRET]");
+        }
+        assert_eq!(hits[3].text, "export const marker = 2;");
     }
 
     fn synthetic_store(proj: &Path) -> PathBuf {

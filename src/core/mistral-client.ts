@@ -49,6 +49,15 @@ const graphBudgets = [
 type GraphBudget = (typeof graphBudgets)[number];
 
 /**
+ * Índice de tier por tamaño de proyecto según la cantidad de rutas conocidas
+ * (0: ≤50, 1: ≤150, 2: >150). La fase de presupuestos adaptativos usa este
+ * índice para escalar nodos, aristas, grupos y tokens.
+ */
+export function graphTierIndex(knownCount: number): number {
+  return knownCount <= 50 ? 0 : knownCount <= 150 ? 1 : 2;
+}
+
+/**
  * Construye el JSON Schema para response_format
  */
 function buildJsonSchema(budget?: GraphBudget) {

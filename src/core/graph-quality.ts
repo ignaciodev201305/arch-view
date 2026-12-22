@@ -14,6 +14,56 @@ export interface GraphQualityReport {
   warnings: string[];
 }
 
+/** Reporte de cobertura de archivos conocidos por los nodos del grafo. */
+export interface GraphCoverageReport {
+  /** Rutas de nodos que existen en knownPaths (sin duplicados, ordenadas). */
+  coveredPaths: string[];
+  /** Rutas conocidas sin nodo, agrupadas por primer segmento de directorio. */
+  missingPaths: Record<string, string[]>;
+  /** Proporción de rutas conocidas cubiertas (0 si no hay rutas conocidas). */
+  coverageRatio: number;
+  /** Cantidad total de rutas conocidas evaluadas. */
+  knownCount: number;
+}
+
+/**
+ * Cobertura de archivos: intersección de las rutas de los nodos con knownPaths.
+ * Los nodos con path null o fuera de knownPaths no cuentan como cobertura.
+ */
+export function graphCoverage(graph: ArchitectureGraph, knownPaths: Set<string>): GraphCoverageReport {
+  const covered = new Set<string>();
+  for (const node of graph.nodes) {
+    if (node.path && knownPaths.has(node.path)) covered.add(node.path);
+  }
+  const missingPaths: Record<string, string[]> = {};
+  for (const path of [...knownPaths].sort()) {
+    if (covered.has(path)) continue;
+    const segment = path.split('/')[0];
+    (missingPaths[segment] ??= []).push(path);
+  }
+  const knownCount = knownPaths.size;
+  return {
+    coveredPaths: [...covered].sort(),
+    missingPaths,
+    coverageRatio: knownCount ? covered.size / knownCount : 0,
+    knownCount,
+  };
+}
+
+/** Metadatos de generación persistidos dentro del graphJson cacheado. */
+export interface GraphQualityMetadata {
+  /** Reporte de calidad del intento que produjo el grafo persistido. */
+  report: GraphQualityReport;
+  /** Cobertura de archivos conocidos por los nodos del grafo. */
+  coverage: GraphCoverageReport;
+  /** Intento (1-based) que produjo el grafo final. */
+  attempts: number;
+  /** Tier de tamaño del proyecto (0: ≤50, 1: ≤150, 2: >150 rutas conocidas). */
+  tier: number;
+  /** Versión del generador; si difiere de la actual, el caché se trata como obsoleto. */
+  generationVersion?: number;
+}
+
 /** Componentes débiles. Un bucle no conecta dos módulos distintos. */
 export function graphQuality(
   graph: ArchitectureGraph,

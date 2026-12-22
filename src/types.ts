@@ -3,6 +3,8 @@
  * Rust structs use `#[serde(rename_all = "camelCase")]` to match these exact keys.
  */
 
+import type { GraphQualityMetadata } from './core/graph-quality';
+
 export type AiProvider = "mistral" | "openrouter";
 
 export interface AppConfig {
@@ -85,6 +87,8 @@ export interface ArchitectureGraph {
   groups: DiagramGroup[];
   nodes: DiagramNode[];
   edges: DiagramEdge[];
+  /** Calidad y cobertura al generarse; ausente en grafos cacheados legacy (válido). */
+  quality?: GraphQualityMetadata;
 }
 
 export interface CacheReview {

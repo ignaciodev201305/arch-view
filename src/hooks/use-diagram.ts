@@ -18,7 +18,13 @@ import type {
 import { isNoise, isSensitive } from "../core/scoring";
 import { runtimeLinks } from "../core/runtime-links";
 import { enrichLocalGraph, runtimeCandidates } from "../core/graph-bridges";
-import { architectureIndex, isRuntimeLink } from "../core/graph-quality";
+import {
+  architectureIndex,
+  graphCoverage,
+  graphQuality,
+  isRuntimeLink,
+  type GraphQualityReport,
+} from "../core/graph-quality";
 import { SelectionTracker, type SelectionToken } from "./selection-guard";
 import {
   buildArchitectureSystemPrompt,
@@ -32,6 +38,7 @@ import {
   generateArchitectureGraph,
   generateSequenceDiagram,
   generateSubsystemWiki,
+  graphTierIndex,
   isAuditApprovalCurrent,
   normalizeAiProvider,
   normalizeFlowKey,
@@ -41,6 +48,7 @@ import {
   selectCandidatePathsForIndex,
   selectFilesForContext,
   selectFilesForFlow,
+  type GraphAttempt,
 } from "../core";
 import { useContextLocale, type Locale } from "../i18n";
 
@@ -585,6 +593,9 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       setStageDetail(`Generando arquitectura con ${providerDisplayName(prepared.provider)}…`);
       // La API key nunca sale de Rust; mistral_chat actúa como proxy y recibe
       // el proveedor aprobado. El envío inicial usa los prompts del snapshot.
+      const knownPaths = new Set(prepared.scan.files.map((f) => f.path));
+      // Buzón para el reporte de calidad: TS no rastrea asignaciones en closures.
+      const qualityReports: GraphAttempt[] = [];
       const generated = await generateArchitectureGraph({
         apiKey: "__TAURI_PROXY__",
         provider: prepared.provider,
@@ -596,8 +607,11 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         readme: prepared.readme,
         sourceFilesText: prepared.sourceFilesText,
         relations: prepared.relations,
-        onQuality: report => console.info("[ArchView] graph quality", report),
-        knownPaths: new Set(prepared.scan.files.map((f) => f.path)),
+        onQuality: report => {
+          qualityReports.push(report);
+          console.info("[ArchView] graph quality", report);
+        },
+        knownPaths,
         customInstructions: prepared.customInstructions,
         locale: prepared.locale,
         signal: controller.signal,
@@ -615,14 +629,38 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       if (controller.signal.aborted || !isCurrent(token)) return;
       const mermaid = compileGraphToMermaid(graphResult);
 
+      // Adjuntar el reporte de calidad real (el de onQuality) y la cobertura
+      // calculada sobre los archivos del proyecto, para que queden persistidos
+      // dentro del graphJson existente (sin migración de caché).
+      let qualityReport: GraphQualityReport = graphQuality(graphResult);
+      let attempts = 1;
+      const lastReport = qualityReports.at(-1);
+      if (lastReport) {
+        const { attempt, repair, finishReason, invalidEndpoints, ...report } = lastReport;
+        qualityReport = report;
+        attempts = attempt;
+      }
+      const knownFilePaths = new Set(
+        prepared.scan.files.filter((f) => !f.isDir).map((f) => f.path),
+      );
+      const persistedGraph: ArchitectureGraph = {
+        ...graphResult,
+        quality: {
+          report: qualityReport,
+          coverage: graphCoverage(graphResult, knownFilePaths),
+          attempts,
+          tier: graphTierIndex(knownPaths.size),
+        },
+      };
+
       const item: CachedDiagram = {
         projectPath: project.path,
         treeHash: prepared.scan.treeHash,
         contentHash: prepared.scan.contentHash,
         scanHash: prepared.scan.scanHash,
         model: prepared.model,
-        explanation: graphResult.explanation,
-        graphJson: JSON.stringify(graphResult),
+        explanation: persistedGraph.explanation,
+        graphJson: JSON.stringify(persistedGraph),
         mermaidCode: mermaid,
         sourcePathsJson: JSON.stringify(prepared.excerptPaths),
         updatedAt: Date.now(),
@@ -639,9 +677,9 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       // pertenece a la selección vigente.
       if (!isCurrent(token)) return;
 
-      setGraph(graphResult);
+      setGraph(persistedGraph);
       setMermaidCode(mermaid);
-      setExplanation(graphResult.explanation);
+      setExplanation(persistedGraph.explanation);
       setCached(saved);
       setStale(false);
       setStatus("ready");

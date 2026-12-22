@@ -57,6 +57,10 @@ pub struct ArchitectureGraph {
     pub groups: Vec<DiagramGroup>,
     pub nodes: Vec<DiagramNode>,
     pub edges: Vec<DiagramEdge>,
+    /// Metadatos de calidad/cobertura que la app persiste junto al grafo
+    /// (espeja `quality?` en src/types.ts). Se conserva opaco al validar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2806,6 +2810,28 @@ mod tests {
         assert!(save_desktop_diagram(&conn, &item)
             .unwrap_err()
             .contains("sin componentes"));
+    }
+
+    #[test]
+    fn graph_with_persisted_quality_round_trips() {
+        // La app persiste metadatos de calidad dentro del graphJson
+        // (Fase 0 del plan de diagramas); el contrato estricto debe aceptarlos.
+        let mut value = serde_json::to_value(graph()).unwrap();
+        value["quality"] = serde_json::json!({
+            "report": {"nodeCount": 2},
+            "coverage": {"knownCount": 2, "coveredCount": 2},
+            "attempts": 1,
+            "tier": 2,
+            "generationVersion": 1
+        });
+        let json = serde_json::to_string(&value).unwrap();
+        let parsed = parse_graph_json(&json).unwrap();
+        let reparsed = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(reparsed["quality"]["generationVersion"], 1);
+        assert_eq!(reparsed["quality"]["tier"], 2);
+        // Sin quality (grafos legacy), la serialización no cambia.
+        let legacy = serde_json::to_string(&graph()).unwrap();
+        assert!(!legacy.contains("\"quality\""));
     }
 
     #[test]

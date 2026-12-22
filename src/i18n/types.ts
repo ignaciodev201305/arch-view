@@ -63,6 +63,7 @@ export type MessageKey =
   | 'canvas.zoomIn'
   | 'canvas.fitView'
   | 'canvas.searchNode'
+  | 'canvas.focusNeighborhood'
   | 'canvas.exportPng'
   | 'canvas.copyMermaid'
   | 'canvas.mermaidCopied'

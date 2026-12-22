@@ -23,8 +23,11 @@ export default function App() {
   const [focusRequest, setFocusRequest] = useState<{ nodeId: string; seq: number } | null>(null);
 
   const activeGraph = d.activeSequence ? null : (d.activeSubsystem?.graph ?? d.graph);
-  const activeMermaid =
-    d.activeSequence?.mermaidCode ?? d.activeSubsystem?.mermaidCode ?? d.mermaidCode;
+  // El canvas recibe el grafo derivado (vista de vecindad) cuando el foco está
+  // activo; los paneles y el chat siguen usando el grafo base completo.
+  const canvasGraph = d.activeSequence ? null : (d.activeSubsystem?.graph ?? d.displayGraph);
+  const canvasMermaid =
+    d.activeSequence?.mermaidCode ?? d.activeSubsystem?.mermaidCode ?? d.displayMermaidCode;
   const selectedNode =
     activeGraph?.nodes.find((n) => n.id === d.selectedNodeId) ?? null;
 
@@ -153,8 +156,8 @@ export default function App() {
               </div>
             )}
             <DiagramCanvas
-              mermaidCode={activeMermaid}
-              graph={activeGraph}
+              mermaidCode={canvasMermaid}
+              graph={canvasGraph}
               status={d.status}
               stageDetail={d.stageDetail}
               stale={
@@ -183,6 +186,11 @@ export default function App() {
                     : void d.regenerate()
               }
               onCancel={d.cancel}
+              neighborhoodFocus={d.neighborhoodFocus}
+              canFocusNeighborhood={
+                d.selectedNodeId !== null && !d.activeSubsystem && !d.activeSequence
+              }
+              onToggleNeighborhoodFocus={d.toggleNeighborhoodFocus}
             />
           </>
         )}

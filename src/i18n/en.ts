@@ -61,6 +61,7 @@ export const en: Dictionary = {
   'canvas.zoomIn': 'Zoom in (+)',
   'canvas.fitView': 'Fit full view (0)',
   'canvas.searchNode': 'Search node (Ctrl+K)',
+  'canvas.focusNeighborhood': 'Node neighborhood view (2 hops)',
   'canvas.exportPng': 'Export PNG',
   'canvas.copyMermaid': 'Copy .mmd',
   'canvas.mermaidCopied': 'Copied',

@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   FileSearch,
+  Focus,
   HeartPulse,
   Info,
   Loader2,
@@ -114,6 +115,9 @@ interface DiagramCanvasProps {
   onAudit: () => void;
   onRegenerate: () => void;
   onCancel: () => void;
+  neighborhoodFocus: boolean;
+  canFocusNeighborhood: boolean;
+  onToggleNeighborhoodFocus: () => void;
 }
 
 function extractNodeId(elementId: string): string | null {
@@ -363,6 +367,9 @@ export default function DiagramCanvas({
   onAudit,
   onRegenerate,
   onCancel,
+  neighborhoodFocus,
+  canFocusNeighborhood,
+  onToggleNeighborhoodFocus,
 }: DiagramCanvasProps) {
   const { t } = useI18n();
   const { viewport, containerRef, bind, consumeSuppressClick, zoomIn, zoomOut, fit, focusElement } =
@@ -806,6 +813,13 @@ export default function DiagramCanvas({
           </ToolbarButton>
           <ToolbarButton title={t("canvas.searchNode")} onClick={onOpenSearch} disabled={!graph}>
             <Search className="h-4 w-4" />
+          </ToolbarButton>
+          <ToolbarButton
+            title={t("canvas.focusNeighborhood")}
+            onClick={onToggleNeighborhoodFocus}
+            disabled={!canFocusNeighborhood}
+          >
+            <Focus className={`h-4 w-4 ${neighborhoodFocus ? "text-indigo-400" : ""}`} />
           </ToolbarButton>
           <button
             type="button"

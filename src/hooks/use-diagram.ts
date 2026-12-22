@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AiProvider,
@@ -34,6 +34,7 @@ import {
   buildUserPrompt,
   compileGraphToMermaid,
   compileSequenceToMermaid,
+  deriveSubgraph,
   effectiveCustomInstructions,
   GENERATION_VERSION,
   generateArchitectureGraph,
@@ -113,6 +114,11 @@ export interface UseDiagramResult {
   auditPreview: AuditPreview | null;
   auditOpen: boolean;
   selectedNodeId: string | null;
+  /** Grafo para el canvas: vista de vecindad derivada cuando el foco está activo. */
+  displayGraph: ArchitectureGraph | null;
+  /** Mermaid recompilado localmente cuando el canvas muestra el grafo derivado. */
+  displayMermaidCode: string | null;
+  neighborhoodFocus: boolean;
   customInstructions: string;
   cachedWikiGroupIds: string[];
   activeSubsystem: ActiveSubsystem | null;
@@ -135,6 +141,7 @@ export interface UseDiagramResult {
   exitSequence: () => void;
   cancel: () => void;
   selectNode: (id: string | null) => void;
+  toggleNeighborhoodFocus: () => void;
   readFiles: (relativePaths: string[]) => Promise<Record<string, string>>;
   openInEditor: (relativePath: string, line?: number) => Promise<void>;
 }
@@ -221,6 +228,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
   const [auditPreview, setAuditPreview] = useState<AuditPreview | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [neighborhoodFocus, setNeighborhoodFocus] = useState(false);
   const [customInstructions, setCustomInstructions] = useState("");
   const [cachedWikiGroupIds, setCachedWikiGroupIds] = useState<string[]>([]);
   const [activeSubsystem, setActiveSubsystem] = useState<ActiveSubsystem | null>(null);
@@ -239,6 +247,24 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
   );
   const configRef = useRef<AppConfig | null>(null);
   configRef.current = config;
+
+  // Vista enfocada determinista: vecindad de 2 saltos alrededor del nodo
+  // seleccionado, derivada del grafo cacheado (sin llamadas al proveedor).
+  // Si la selección ya no existe en el grafo vigente, se muestra el grafo base.
+  const displayGraph = useMemo<ArchitectureGraph | null>(() => {
+    if (!neighborhoodFocus || !selectedNodeId || !graph) return graph;
+    if (!graph.nodes.some((n) => n.id === selectedNodeId)) return graph;
+    return deriveSubgraph(graph, { nodeId: selectedNodeId, hops: 2 }, locale).graph;
+  }, [neighborhoodFocus, selectedNodeId, graph, locale]);
+
+  const displayMermaidCode = useMemo(() => {
+    if (displayGraph === graph || !displayGraph) return mermaidCode;
+    return compileGraphToMermaid(displayGraph);
+  }, [displayGraph, graph, mermaidCode]);
+
+  const toggleNeighborhoodFocus = useCallback(() => {
+    setNeighborhoodFocus((v) => !v);
+  }, []);
 
   const applyCached = useCallback(async (item: CachedDiagram, scan: ProjectScan | null, token: SelectionToken) => {
     try {
@@ -334,6 +360,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         setAuditPreview(null);
         setAuditOpen(false);
         setSelectedNodeId(null);
+        setNeighborhoodFocus(false);
         setActiveSubsystem(null);
         setCachedWikiGroupIds([]);
         setActiveSequence(null);
@@ -352,6 +379,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     abortRef.current = null;
     setSelectedProject(project);
     setSelectedNodeId(null);
+    setNeighborhoodFocus(false);
     setError(null);
     setAuditPreview(null);
     setAuditOpen(false);
@@ -1175,6 +1203,9 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     auditPreview,
     auditOpen,
     selectedNodeId,
+    displayGraph,
+    displayMermaidCode,
+    neighborhoodFocus,
     customInstructions,
     cachedWikiGroupIds,
     activeSubsystem,
@@ -1197,6 +1228,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     exitSequence,
     cancel,
     selectNode,
+    toggleNeighborhoodFocus,
     readFiles,
     openInEditor,
   };

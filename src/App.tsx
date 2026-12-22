@@ -282,6 +282,10 @@ export default function App() {
               setRightPanelOpen(true);
               void d.openSubsystem(groupId);
             }}
+            onOpenPathDetail={(prefix) => {
+              setRightPanelOpen(true);
+              void d.openPathWiki(prefix);
+            }}
             onTraceFlow={(q) => {
               setRightPanelOpen(true);
               void d.traceFlow(q);

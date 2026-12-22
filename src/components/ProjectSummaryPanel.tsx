@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { BookOpen, Boxes, ChevronDown, ChevronRight, GitCommitHorizontal, GitFork, Layers, MessageSquare, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { BookOpen, Boxes, ChevronDown, ChevronRight, FolderOpen, GitCommitHorizontal, GitFork, Layers, MessageSquare, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import type { ArchitectureGraph, DiagramNode, SequenceFlowRecord } from "../types";
 import type { ChatMessageRecord, TurnTrace } from "../harness";
 import ProjectChatPanel from "./ProjectChatPanel";
 import CopyAgentContextButton from "./CopyAgentContextButton";
 import { formatProjectContextForAgent } from "../core/agent-context";
+import { directoryOfPath } from "../core/path-scope";
 import { useI18n } from "../i18n";
 
 interface ProjectSummaryPanelProps {
@@ -35,7 +36,52 @@ interface ProjectSummaryPanelProps {
   onTraceFlow: (query: string) => void;
   onOpenSequenceFlow: (flowKey: string) => void;
   onSelectNode: (id: string) => void;
+  /** Detalle LLM por carpeta (drill-down); también abre las wikis `path:*` cacheadas. */
+  onOpenPathDetail?: (prefix: string) => void;
   onClose: () => void;
+}
+
+/** Fila de componente: selección del nodo + acción de detalle por carpeta. */
+function NodeRow({
+  node,
+  onSelectNode,
+  onOpenPathDetail,
+}: {
+  node: DiagramNode;
+  onSelectNode: (id: string) => void;
+  onOpenPathDetail?: (prefix: string) => void;
+}) {
+  const { t } = useI18n();
+  const dir = node.path ? directoryOfPath(node.path) : null;
+  return (
+    <li className="flex items-center gap-1">
+      <button
+        type="button"
+        onClick={() => onSelectNode(node.id)}
+        className="flex min-w-0 flex-1 flex-col rounded-md border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:border-indigo-500/40 hover:bg-zinc-900"
+      >
+        <span className="truncate text-xs font-medium text-zinc-200">
+          {node.label}
+        </span>
+        {node.path && (
+          <span className="truncate font-mono text-[10px] text-zinc-500">
+            {node.path}
+          </span>
+        )}
+      </button>
+      {dir && onOpenPathDetail && (
+        <button
+          type="button"
+          onClick={() => onOpenPathDetail(dir)}
+          title={t("wiki.folderDetail", { path: dir })}
+          aria-label={t("wiki.folderDetail", { path: dir })}
+          className="shrink-0 rounded-md border border-zinc-800/80 bg-zinc-900/40 p-1.5 text-zinc-500 transition-colors hover:border-indigo-500/40 hover:text-indigo-300"
+        >
+          <FolderOpen className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </li>
+  );
 }
 
 export default function ProjectSummaryPanel({
@@ -66,6 +112,7 @@ export default function ProjectSummaryPanel({
   onTraceFlow,
   onOpenSequenceFlow,
   onSelectNode,
+  onOpenPathDetail,
   onClose,
 }: ProjectSummaryPanelProps) {
   const { t, locale } = useI18n();
@@ -360,22 +407,12 @@ export default function ProjectSummaryPanel({
                 </div>
                 <ul className="space-y-1">
                   {nodes.map((node) => (
-                    <li key={node.id}>
-                      <button
-                        type="button"
-                        onClick={() => onSelectNode(node.id)}
-                        className="flex w-full flex-col rounded-md border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:border-indigo-500/40 hover:bg-zinc-900"
-                      >
-                        <span className="truncate text-xs font-medium text-zinc-200">
-                          {node.label}
-                        </span>
-                        {node.path && (
-                          <span className="truncate font-mono text-[10px] text-zinc-500">
-                            {node.path}
-                          </span>
-                        )}
-                      </button>
-                    </li>
+                    <NodeRow
+                      key={node.id}
+                      node={node}
+                      onSelectNode={onSelectNode}
+                      onOpenPathDetail={onOpenPathDetail}
+                    />
                   ))}
                 </ul>
               </div>
@@ -389,22 +426,12 @@ export default function ProjectSummaryPanel({
               </p>
               <ul className="space-y-1">
                 {ungrouped.map((node) => (
-                  <li key={node.id}>
-                    <button
-                      type="button"
-                      onClick={() => onSelectNode(node.id)}
-                      className="flex w-full flex-col rounded-md border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:border-indigo-500/40 hover:bg-zinc-900"
-                    >
-                      <span className="truncate text-xs font-medium text-zinc-200">
-                        {node.label}
-                      </span>
-                      {node.path && (
-                        <span className="truncate font-mono text-[10px] text-zinc-500">
-                          {node.path}
-                        </span>
-                      )}
-                    </button>
-                  </li>
+                  <NodeRow
+                    key={node.id}
+                    node={node}
+                    onSelectNode={onSelectNode}
+                    onOpenPathDetail={onOpenPathDetail}
+                  />
                 ))}
               </ul>
             </div>

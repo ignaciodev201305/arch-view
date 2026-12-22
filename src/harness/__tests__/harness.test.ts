@@ -814,7 +814,7 @@ describe('runHarnessTurn · síntesis y recuperación (Fase 2)', () => {
     // El system prompt de la síntesis incluye la instrucción de cierre
     const systemMsg = (payloads[1].messages as Array<{ role: string; content: string }>)[0];
     expect(systemMsg.content).toContain('Responde ahora a la pregunta original');
-    // La instrucción solo se добав una vez
+    // La instrucción solo se agrega una vez
     expect(systemMsg.content.split('Responde ahora').length - 1).toBe(1);
   });
 
@@ -837,7 +837,7 @@ describe('runHarnessTurn · síntesis y recuperación (Fase 2)', () => {
 
     expect(result.answer).toBe('Respuesta recuperada tras el reintento.');
     expect(result.trace.recoveryCount).toBe(1);
-    expect(result.trace.outcome).toBe('answered');
+    expect(result.trace.outcome).toBe('recovered');
     expect(result.trace.attempts).toHaveLength(2);
     // El segundo envío es de recuperación, sin herramientas
     expect(result.trace.attempts![1].phase).toBe('recovery');
@@ -1132,5 +1132,354 @@ describe('runHarnessTurn · síntesis y recuperación (Fase 2)', () => {
     expect(transport).toHaveBeenCalledTimes(1);
     const systemMsg = (payloads[0].messages as Array<{ role: string; content: string }>)[0];
     expect(systemMsg.content).not.toContain('Responde ahora a la pregunta original');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fase 3 · Seis rondas con presupuestos globales
+// ---------------------------------------------------------------------------
+
+describe('runHarnessTurn · presupuestos globales (Fase 3)', () => {
+  it('el máximo predeterminado de rondas es 6 (no 3)', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    let sendCount = 0;
+    const transport = vi.fn().mockImplementation(async () => {
+      sendCount++;
+      // Las primeras 6 respuestas piden herramientas; la 7ª (síntesis) responde
+      if (sendCount <= 6) {
+        return makeToolCallResponse([
+          { id: `c${sendCount}`, name: 'search_code', args: { query: `q${sendCount}` } },
+        ]);
+      }
+      return makeTextResponse('Respuesta tras 6 rondas.');
+    });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Investiga a fondo',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+      })
+    );
+
+    expect(result.answer).toBe('Respuesta tras 6 rondas.');
+    // 6 rondas de investigación + 1 síntesis = 7 envíos
+    expect(transport).toHaveBeenCalledTimes(7);
+    expect(result.trace.rounds).toBe(6);
+    expect(result.trace.toolCalls).toHaveLength(6);
+  });
+
+  it('respeta valores menores de maxRounds en configuración', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    let sendCount = 0;
+    const transport = vi.fn().mockImplementation(async () => {
+      sendCount++;
+      if (sendCount <= 2) {
+        return makeToolCallResponse([
+          { id: `c${sendCount}`, name: 'search_code', args: { query: `q${sendCount}` } },
+        ]);
+      }
+      return makeTextResponse('Respuesta tras 2 rondas.');
+    });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Investiga',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+        maxRounds: 2,
+      })
+    );
+
+    expect(result.answer).toBe('Respuesta tras 2 rondas.');
+    // 2 rondas + 1 síntesis = 3 envíos
+    expect(transport).toHaveBeenCalledTimes(3);
+    expect(result.trace.rounds).toBe(2);
+  });
+
+  it('capa maxRounds en 6 aunque se configure un valor mayor', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    let sendCount = 0;
+    const transport = vi.fn().mockImplementation(async () => {
+      sendCount++;
+      if (sendCount <= 6) {
+        return makeToolCallResponse([
+          { id: `c${sendCount}`, name: 'search_code', args: { query: `q${sendCount}` } },
+        ]);
+      }
+      return makeTextResponse('Respuesta tras el tope.');
+    });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Investiga',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+        maxRounds: 20,
+      })
+    );
+
+    // Con maxRounds=20 pero tope en 6: 6 rondas + 1 síntesis = 7 envíos
+    expect(transport).toHaveBeenCalledTimes(7);
+    expect(result.trace.rounds).toBe(6);
+  });
+
+  it('el techo global de herramientas (12) fuerza la síntesis al agotarse', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    let sendCount = 0;
+    const transport = vi.fn().mockImplementation(async () => {
+      sendCount++;
+      // Cada ronda pide 4 herramientas (el máximo por ronda)
+      if (sendCount <= 3) {
+        return makeToolCallResponse([
+          { id: `c${sendCount}a`, name: 'search_code', args: { query: 'a' } },
+          { id: `c${sendCount}b`, name: 'search_code', args: { query: 'b' } },
+          { id: `c${sendCount}c`, name: 'search_code', args: { query: 'c' } },
+          { id: `c${sendCount}d`, name: 'search_code', args: { query: 'd' } },
+        ]);
+      }
+      return makeTextResponse('Síntesis tras agotar herramientas.');
+    });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Investiga todo',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+      })
+    );
+
+    // 3 rondas × 4 herramientas = 12 (techo alcanzado) → síntesis en el 4º envío
+    expect(result.trace.toolCalls).toHaveLength(12);
+    expect(result.answer).toBe('Síntesis tras agotar herramientas.');
+    // No se ejecutan más de 12 herramientas aunque el modelo siga pidiendo
+    expect(executors.searchCode).toHaveBeenCalledTimes(12);
+  });
+
+  it('el techo global de envíos (8) detiene el turno', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    // El modelo siempre pide herramientas; nunca responde texto
+    const transport = vi.fn().mockImplementation(async () =>
+      makeToolCallResponse([{ id: 'c1', name: 'search_code', args: { query: 'x' } }])
+    );
+
+    const result = await runHarnessTurn({
+      question: 'Investiga sin fin',
+      model: 'mistral-large-latest',
+      history: [],
+      context: makeContext(),
+      executors,
+      transport,
+      maxRounds: 6,
+      maxTotalToolCalls: 100, // techo alto para aislar el límite de envíos
+    });
+
+    // Con maxRounds=6: 6 investigación + 1 síntesis + 1 recuperación = 8 envíos máximo.
+    // La síntesis y la recuperación también piden herramientas (fuera de fase),
+    // lo que consume la recuperación y luego falla.
+    expect(transport.mock.calls.length).toBeLessThanOrEqual(8);
+    expect(result.ok).toBe(false);
+  });
+
+  it('respeta un maxSends configurado menor', async () => {
+    const transport = vi.fn().mockImplementation(async () =>
+      makeToolCallResponse([{ id: 'c1', name: 'search_code', args: { query: 'x' } }])
+    );
+
+    const result = await runHarnessTurn({
+      question: 'Investiga',
+      model: 'mistral-large-latest',
+      history: [],
+      context: makeContext(),
+      executors: {
+        searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+        readFile: vi.fn(),
+      },
+      transport,
+      maxSends: 3,
+    });
+
+    expect(transport).toHaveBeenCalledTimes(3);
+    expect(result.ok).toBe(false);
+  });
+
+  it('el corte de investigación por tiempo pasa a síntesis sin agotar rondas', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    let sendCount = 0;
+    const payloads: Array<Record<string, unknown>> = [];
+    const transport = vi.fn().mockImplementation(async (payload: Record<string, unknown>) => {
+      payloads.push(payload);
+      sendCount++;
+      if (sendCount === 1) {
+        return makeToolCallResponse([{ id: 'c1', name: 'search_code', args: { query: 'x' } }]);
+      }
+      return makeTextResponse('Síntesis por corte de tiempo.');
+    });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Investiga',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+        // Corte inmediato: la investigación se cierra antes de la 2ª ronda
+        investigationCutoffMs: 0,
+      })
+    );
+
+    expect(result.answer).toBe('Síntesis por corte de tiempo.');
+    // El segundo envío es síntesis (sin tools) aunque no se agotaron las rondas
+    expect(payloads[1]).not.toHaveProperty('tools');
+    expect(result.trace.rounds).toBeLessThan(6);
+  });
+
+  it('la recuperación no se admite sin el tiempo mínimo restante', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(makeTextResponse(null)); // vacío en investigación
+
+    const result = expectFailure(
+      await runHarnessTurn({
+        question: 'Hola',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+        timeoutMs: 1000,
+        // Exigir 2s restantes para recuperar con un timeout de 1s: imposible
+        minRecoveryRemainingMs: 2000,
+      })
+    );
+
+    // El primer vacío intenta pasar a recuperación, pero no queda tiempo suficiente.
+    // Como el chequeo de tiempo ocurre al inicio del loop, la recuperación se
+    // rechaza y el turno termina acotado.
+    expect(result.error.kind).toBe('budget_exhausted');
+    expect(result.trace.recoveryCount).toBe(0);
+    // Solo se hizo un envío: no hubo recuperación
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it('seis rondas + síntesis vacía + recuperación: máximo 8 envíos', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    let sendCount = 0;
+    const transport = vi.fn().mockImplementation(async () => {
+      sendCount++;
+      if (sendCount <= 6) {
+        // 6 rondas de investigación con herramientas
+        return makeToolCallResponse([
+          { id: `c${sendCount}`, name: 'search_code', args: { query: `q${sendCount}` } },
+        ]);
+      }
+      // Síntesis (7º) y recuperación (8º): ambas vacías
+      return makeTextResponse(null);
+    });
+
+    const result = expectFailure(
+      await runHarnessTurn({
+        question: 'Investiga a fondo',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+      })
+    );
+
+    // 6 investigación + 1 síntesis + 1 recuperación = 8 envíos exactos
+    expect(transport).toHaveBeenCalledTimes(8);
+    expect(result.error.kind).toBe('empty_after_recovery');
+    expect(result.trace.recoveryCount).toBe(1);
+    expect(result.trace.toolCalls).toHaveLength(6);
+    // Ninguna lectura se repite por el reintento
+    expect(executors.searchCode).toHaveBeenCalledTimes(6);
+  });
+});
+
+describe('límites y respuestas inesperadas del proveedor', () => {
+  const base = { question: 'consulta', model: 'demo', history: [], context: makeContext() };
+  const tool = makeToolCallResponse([{ id: 'a', name: 'search_code', args: { query: 'demo' } }]);
+
+  it.each([null, { choices: [{ message: null }] }, { choices: [{ message: { content: [] } }] },
+    { choices: [{ message: { tool_calls: [null] } }] }])('rechaza una estructura no válida %#', async body => {
+    const transport = vi.fn().mockResolvedValue({ status: 200, body: JSON.stringify(body) });
+    const result = expectFailure(await runHarnessTurn({ ...base, transport }));
+    expect(result.error.kind).toBe('protocol_error');
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it('no reintenta un rechazo explícito', async () => {
+    const transport = vi.fn().mockResolvedValue({
+      status: 200, body: JSON.stringify({ choices: [{ message: { refusal: 'Bloqueado' } }] }),
+    });
+    const result = expectFailure(await runHarnessTurn({ ...base, transport }));
+    expect(result.error.kind).toBe('blocked');
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it('el modo directo no puede saltarse el presupuesto ni ejecutar herramientas', async () => {
+    const transport = vi.fn().mockResolvedValueOnce({ status: 422, body: '' });
+    const limited = expectFailure(await runHarnessTurn({ ...base, transport, maxSends: 1 }));
+    expect(limited.error.kind).toBe('budget_exhausted');
+    expect(transport).toHaveBeenCalledTimes(1);
+    transport.mockResolvedValueOnce({ status: 400, body: '' }).mockResolvedValueOnce(tool)
+      .mockResolvedValueOnce(makeTextResponse('ok'));
+    const executors = { searchCode: vi.fn(), readFile: vi.fn() };
+    const result = expectSuccess(await runHarnessTurn({ ...base, transport, executors }));
+    expect(result.trace.attempts?.map(a => a.phase)).toEqual(['investigation', 'fallback', 'recovery']);
+    expect(executors.searchCode).not.toHaveBeenCalled();
+  });
+
+  it('cierra aunque la lectura siga pendiente, sin dejar llamadas huérfanas', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = vi.fn().mockResolvedValueOnce(tool).mockResolvedValueOnce(makeTextResponse('parcial'));
+      const executors = { searchCode: vi.fn(() => new Promise<never>(() => {})), readFile: vi.fn() };
+      const turn = runHarnessTurn({ ...base, transport, executors });
+      await vi.advanceTimersByTimeAsync(35_001);
+      const result = expectSuccess(await turn);
+      expect(executors.searchCode).toHaveBeenCalledOnce();
+      expect(result.trace.outcome).toBe('answered_partial');
+      expect(transport.mock.calls[1][0].messages.map((m: { role: string }) => m.role)).toEqual(['system', 'user']);
+      expect(transport.mock.calls[1][0]).not.toHaveProperty('tools');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

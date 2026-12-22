@@ -172,14 +172,24 @@ export interface RunHarnessOptions {
   context: HarnessContext;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Máximo de rondas de investigación con herramientas. Tope: 6. Defecto: 6. */
   maxRounds?: number;
   maxToolCallsPerRound?: number;
+  /** Techo global de herramientas ejecutadas por turno. Defecto: 12. */
+  maxTotalToolCalls?: number;
+  /** Techo global de envíos al proveedor por turno (incluye fallback). Defecto: 8. */
+  maxSends?: number;
+  /** Desde este tiempo transcurrido se cierra la investigación y se pasa a síntesis. Defecto: 35000 ms. */
+  investigationCutoffMs?: number;
+  /** Tiempo mínimo restante exigido para admitir la recuperación única. Defecto: 5000 ms. */
+  minRecoveryRemainingMs?: number;
   executors?: HarnessToolExecutors;
   transport?: HarnessChatTransport;
 }
 
 /** Causa tipada de un fallo de turno. */
 export type HarnessErrorKind =
+  | 'budget_exhausted'
   | 'protocol_error'
   | 'http_error'
   | 'blocked'

@@ -223,6 +223,21 @@ export default function App() {
             readFiles={d.readFiles}
             openInEditor={d.openInEditor}
           />
+        ) : d.activePathWiki ? (
+          <SubsystemWikiPanel
+            groupLabel={d.activePathWiki.groupLabel}
+            markdown={d.activePathWiki.wiki.markdown}
+            graph={d.activePathWiki.graph}
+            model={d.activePathWiki.wiki.model}
+            stale={d.activePathWiki.stale}
+            busy={d.status !== "idle" && d.status !== "ready" && d.status !== "error"}
+            backLabel={d.activeSubsystem ? t("wiki.backToSubsystem") : undefined}
+            onBackToOverview={d.exitPathWiki}
+            onRegenerate={() => void d.openPathWiki(d.activePathWiki!.groupLabel, true)}
+            onSelectNode={(id) => handleSelectNode(id, true)}
+            onOpenPathDetail={(prefix) => void d.openPathWiki(prefix)}
+            onClose={() => setRightPanelOpen(false)}
+          />
         ) : d.activeSubsystem ? (
           <SubsystemWikiPanel
             groupLabel={d.activeSubsystem.groupLabel}
@@ -234,6 +249,7 @@ export default function App() {
             onBackToOverview={d.exitSubsystem}
             onRegenerate={() => void d.openSubsystem(d.activeSubsystem!.groupId, true)}
             onSelectNode={(id) => handleSelectNode(id, true)}
+            onOpenPathDetail={(prefix) => void d.openPathWiki(prefix)}
             onClose={() => setRightPanelOpen(false)}
           />
         ) : activeGraph ? (

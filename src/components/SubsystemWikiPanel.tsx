@@ -1,7 +1,8 @@
-import { ArrowLeft, BookOpen, Boxes, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, BookOpen, Boxes, FolderOpen, RefreshCw, X } from "lucide-react";
 import type { ArchitectureGraph } from "../types";
 import CopyAgentContextButton from "./CopyAgentContextButton";
 import { formatSubsystemContextForAgent } from "../core/agent-context";
+import { directoryOfPath } from "../core/path-scope";
 import { useI18n } from "../i18n";
 
 interface SubsystemWikiPanelProps {
@@ -11,9 +12,13 @@ interface SubsystemWikiPanelProps {
   model: string | null;
   stale: boolean;
   busy: boolean;
+  /** Etiqueta del botón de volver; por defecto "Volver al mapa completo". */
+  backLabel?: string;
   onBackToOverview: () => void;
   onRegenerate: () => void;
   onSelectNode: (nodeId: string) => void;
+  /** Acción de detalle LLM por carpeta (drill-down por prefijo de ruta). */
+  onOpenPathDetail?: (prefix: string) => void;
   onClose: () => void;
 }
 
@@ -108,9 +113,11 @@ export default function SubsystemWikiPanel({
   model,
   stale,
   busy,
+  backLabel,
   onBackToOverview,
   onRegenerate,
   onSelectNode,
+  onOpenPathDetail,
   onClose,
 }: SubsystemWikiPanelProps) {
   const { t, locale } = useI18n();
@@ -124,7 +131,7 @@ export default function SubsystemWikiPanel({
             className="mb-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 transition-colors hover:text-indigo-300"
           >
             <ArrowLeft className="h-3 w-3" />
-            {t("wiki.backToOverview")}
+            {backLabel ?? t("wiki.backToOverview")}
           </button>
           <div className="flex items-center gap-1.5">
             <BookOpen className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
@@ -181,24 +188,38 @@ export default function SubsystemWikiPanel({
             {t("wiki.componentsCount", { count: graph.nodes.length })}
           </h3>
           <ul className="space-y-1">
-            {graph.nodes.map((node) => (
-              <li key={node.id}>
-                <button
-                  type="button"
-                  onClick={() => onSelectNode(node.id)}
-                  className="flex w-full flex-col rounded-md border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:border-indigo-500/40 hover:bg-zinc-900"
-                >
-                  <span className="truncate text-xs font-medium text-zinc-200">
-                    {node.label}
-                  </span>
-                  {node.path && (
-                    <span className="truncate font-mono text-[10px] text-zinc-500">
-                      {node.path}
+            {graph.nodes.map((node) => {
+              const dir = node.path ? directoryOfPath(node.path) : null;
+              return (
+                <li key={node.id} className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onSelectNode(node.id)}
+                    className="flex min-w-0 flex-1 flex-col rounded-md border border-zinc-800/80 bg-zinc-900/40 px-2.5 py-1.5 text-left transition-colors hover:border-indigo-500/40 hover:bg-zinc-900"
+                  >
+                    <span className="truncate text-xs font-medium text-zinc-200">
+                      {node.label}
                     </span>
+                    {node.path && (
+                      <span className="truncate font-mono text-[10px] text-zinc-500">
+                        {node.path}
+                      </span>
+                    )}
+                  </button>
+                  {dir && onOpenPathDetail && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenPathDetail(dir)}
+                      title={t("wiki.folderDetail", { path: dir })}
+                      aria-label={t("wiki.folderDetail", { path: dir })}
+                      className="shrink-0 rounded-md border border-zinc-800/80 bg-zinc-900/40 p-1.5 text-zinc-500 transition-colors hover:border-indigo-500/40 hover:text-indigo-300"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    </button>
                   )}
-                </button>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         </div>
       </div>

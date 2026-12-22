@@ -207,6 +207,8 @@ export const en: Dictionary = {
   'wiki.hidePanel': 'Hide panel',
   'wiki.copySubsystemContext': 'Copy subsystem context for agent',
   'wiki.componentsCount': 'Subsystem components ({count})',
+  'wiki.folderDetail': 'Folder detail: {path}',
+  'wiki.backToSubsystem': 'Back to subsystem',
   // sequence
   'sequence.backToOverview': 'Back to full map',
   'sequence.codeChanged': 'code changed',

@@ -197,6 +197,8 @@ export type MessageKey =
   | 'wiki.hidePanel'
   | 'wiki.copySubsystemContext'
   | 'wiki.componentsCount'
+  | 'wiki.folderDetail'
+  | 'wiki.backToSubsystem'
   | 'sequence.backToOverview'
   | 'sequence.codeChanged'
   | 'sequence.regenerate'

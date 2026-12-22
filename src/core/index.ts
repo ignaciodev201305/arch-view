@@ -6,6 +6,7 @@ export * from './source-excerpt';
 export * from './graph-schema';
 export * from './mistral-client';
 export * from './subgraph';
+export * from './path-scope';
 export * from './mermaid-compiler';
 export * from './mermaid-security';
 export * from './elk-layout';

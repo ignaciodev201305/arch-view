@@ -35,6 +35,8 @@ import {
   compileGraphToMermaid,
   compileSequenceToMermaid,
   deriveSubgraph,
+  buildPathScopeContext,
+  pathWikiGroupId,
   effectiveCustomInstructions,
   GENERATION_VERSION,
   generateArchitectureGraph,
@@ -122,6 +124,8 @@ export interface UseDiagramResult {
   customInstructions: string;
   cachedWikiGroupIds: string[];
   activeSubsystem: ActiveSubsystem | null;
+  /** Detalle LLM por carpeta (drill-down); no reemplaza el grafo base del canvas. */
+  activePathWiki: ActiveSubsystem | null;
   sequenceFlows: SequenceFlowRecord[];
   activeSequence: ActiveSequence | null;
   loadConfig: () => Promise<void>;
@@ -135,6 +139,8 @@ export interface UseDiagramResult {
   saveInstructionsAndRegenerate: (instructions: string) => Promise<void>;
   openSubsystem: (groupId: string, forceRegenerate?: boolean) => Promise<void>;
   exitSubsystem: () => void;
+  openPathWiki: (prefix: string, forceRegenerate?: boolean) => Promise<void>;
+  exitPathWiki: () => void;
   traceFlow: (query: string, forceRegenerate?: boolean) => Promise<void>;
   openSequenceFlow: (flowKey: string) => Promise<void>;
   deleteSequenceFlow: (flowKey: string) => Promise<void>;
@@ -232,6 +238,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
   const [customInstructions, setCustomInstructions] = useState("");
   const [cachedWikiGroupIds, setCachedWikiGroupIds] = useState<string[]>([]);
   const [activeSubsystem, setActiveSubsystem] = useState<ActiveSubsystem | null>(null);
+  const [activePathWiki, setActivePathWiki] = useState<ActiveSubsystem | null>(null);
   const [sequenceFlows, setSequenceFlows] = useState<SequenceFlowRecord[]>([]);
   const [activeSequence, setActiveSequence] = useState<ActiveSequence | null>(null);
   const instructionsRef = useRef("");
@@ -362,6 +369,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         setSelectedNodeId(null);
         setNeighborhoodFocus(false);
         setActiveSubsystem(null);
+        setActivePathWiki(null);
         setCachedWikiGroupIds([]);
         setActiveSequence(null);
         setSequenceFlows([]);
@@ -392,6 +400,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     setCached(null);
     setStale(false);
     setActiveSubsystem(null);
+    setActivePathWiki(null);
     setCachedWikiGroupIds([]);
     setActiveSequence(null);
     setSequenceFlows([]);
@@ -806,6 +815,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       const groupLabel = group?.label ?? groupId;
       setError(null);
       setSelectedNodeId(null);
+      setActivePathWiki(null);
 
       let scanResult = scanRef.current;
       if (!scanResult || scanResult.projectPath !== project.path) {
@@ -956,6 +966,164 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     setSelectedNodeId(null);
   }, []);
 
+  const exitPathWiki = useCallback(() => {
+    setActivePathWiki(null);
+  }, []);
+
+  /**
+   * Detalle LLM bajo demanda por carpeta (alcance por prefijo de ruta).
+   * Reutiliza generateSubsystemWiki y persiste con group_id `path:<prefijo>`
+   * en los comandos subsystem_wiki_* existentes (sin cambios en Rust).
+   * El resultado se muestra como drill-down en el panel: no reemplaza el
+   * grafo base del canvas.
+   */
+  const openPathWiki = useCallback(
+    async (prefix: string, forceRegenerate = false) => {
+      const project = selectedProject;
+      const cfg = configRef.current;
+      if (!project) return;
+      const token = selectionRef.current.token();
+      const normalized = prefix.replace(/\/+$/, "");
+      if (!normalized) return;
+      const groupId = pathWikiGroupId(normalized);
+      const groupLabel = normalized;
+      setError(null);
+      setSelectedNodeId(null);
+
+      let scanResult = scanRef.current;
+      if (!scanResult || scanResult.projectPath !== project.path) {
+        scanResult = await invoke<ProjectScan>("scan_project", { projectPath: project.path });
+        if (!isCurrent(token)) return;
+        scanRef.current = scanResult;
+        setScan(scanResult);
+      }
+
+      if (!forceRegenerate) {
+        const cachedWiki = await invoke<SubsystemWiki | null>("subsystem_wiki_get", {
+          projectPath: project.path,
+          groupId,
+        }).catch(() => null);
+        if (!isCurrent(token)) return;
+        if (cachedWiki) {
+          try {
+            const subGraph = JSON.parse(cachedWiki.graphJson) as ArchitectureGraph;
+            setActivePathWiki({
+              groupId,
+              groupLabel,
+              wiki: cachedWiki,
+              graph: subGraph,
+              mermaidCode: compileGraphToMermaid(subGraph),
+              stale: isRecordStale(cachedWiki, scanResult),
+            });
+            return;
+          } catch {
+            // Si el JSON cacheado está corrupto, regenera.
+          }
+        }
+      }
+
+      const wikiProvider = normalizeAiProvider(cfg?.provider);
+      if (!cfg?.hasApiKey) {
+        setError(
+          `Falta la API key de ${providerDisplayName(wikiProvider)}. Configúrala en ajustes.`
+        );
+        setStatus("error");
+        return;
+      }
+      const wikiModel = resolveModelForProvider(wikiProvider, cfg.model);
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        setStatus("indexing");
+        setStageDetail(`Leyendo archivos de ${groupLabel}…`);
+
+        // Alcance por prefijo: focales, árbol, índice y excerpts solo de la carpeta.
+        const scope = await buildPathScopeContext({
+          files: scanResult.files,
+          prefix: normalized,
+          read: (paths) =>
+            invoke<Record<string, string>>("read_project_files", {
+              projectPath: project.path,
+              relativePaths: paths,
+            }),
+        });
+        if (controller.signal.aborted || !isCurrent(token)) return;
+        if (!scope) {
+          setStatus("ready");
+          setStageDetail("");
+          setError(`No hay archivos bajo ${normalized}.`);
+          return;
+        }
+
+        setStatus("generating");
+        setStageDetail(`Generando detalle de ${groupLabel}…`);
+
+        const result = await generateSubsystemWiki({
+          apiKey: "__TAURI_PROXY__",
+          provider: wikiProvider,
+          model: wikiModel,
+          projectName: scanResult.projectName,
+          groupLabel: scope.groupLabel,
+          focusPaths: scope.focusPaths,
+          treeText: scope.treeText,
+          sourceFilesText: scope.sourceFilesText,
+          knownPaths: scope.knownPaths,
+          locale,
+          signal: controller.signal,
+          onStage: (stage, detail) => {
+            if (!isCurrent(token)) return;
+            setStatus(stage);
+            if (detail) setStageDetail(detail);
+          },
+        });
+        if (controller.signal.aborted || !isCurrent(token)) return;
+
+        const subMermaid = compileGraphToMermaid(result.graph);
+        const item: SubsystemWiki = {
+          projectPath: project.path,
+          groupId,
+          treeHash: scanResult.treeHash,
+          contentHash: scanResult.contentHash,
+          model: wikiModel,
+          markdown: result.markdown,
+          graphJson: JSON.stringify(result.graph),
+          mermaidCode: subMermaid,
+          updatedAt: Date.now(),
+        };
+        await invoke("subsystem_wiki_put", { item });
+
+        if (!isCurrent(token)) return;
+
+        setActivePathWiki({
+          groupId,
+          groupLabel,
+          wiki: item,
+          graph: result.graph,
+          mermaidCode: subMermaid,
+          stale: false,
+        });
+        setCachedWikiGroupIds((prev) => (prev.includes(groupId) ? prev : [...prev, groupId]));
+        setStatus("ready");
+        setStageDetail("");
+      } catch (err) {
+        if (!isCurrent(token)) return;
+        if (isAbortError(err)) {
+          setStatus("ready");
+          setStageDetail("");
+        } else {
+          setStatus("error");
+          setError(errorMessage(err));
+        }
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+      }
+    },
+    [isCurrent, locale, selectedProject],
+  );
+
   const openSequenceFlow = useCallback(
     async (flowKey: string) => {
       const project = selectedProject;
@@ -970,6 +1138,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         const sequence = JSON.parse(record.sequenceJson) as SequenceDiagram;
         const currentScan = scanRef.current;
         setActiveSubsystem(null);
+        setActivePathWiki(null);
         setSelectedNodeId(null);
         setActiveSequence({
           record,
@@ -1015,6 +1184,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
           try {
             const sequence = JSON.parse(existing.sequenceJson) as SequenceDiagram;
             setActiveSubsystem(null);
+            setActivePathWiki(null);
             setActiveSequence({
               record: existing,
               sequence,
@@ -1107,6 +1277,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         if (!isCurrent(token)) return;
 
         setActiveSubsystem(null);
+        setActivePathWiki(null);
         setActiveSequence({
           record,
           sequence,
@@ -1209,6 +1380,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     customInstructions,
     cachedWikiGroupIds,
     activeSubsystem,
+    activePathWiki,
     sequenceFlows,
     activeSequence,
     loadConfig,
@@ -1222,6 +1394,8 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     saveInstructionsAndRegenerate,
     openSubsystem,
     exitSubsystem,
+    openPathWiki,
+    exitPathWiki,
     traceFlow,
     openSequenceFlow,
     deleteSequenceFlow,

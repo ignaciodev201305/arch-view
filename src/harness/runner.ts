@@ -11,8 +11,14 @@ import {
   getAvailableTools,
 } from './tools';
 import type {
+  HarnessAttemptPhase,
+  HarnessAttemptTrace,
   HarnessChatTransport,
+  HarnessClassificationInput,
+  HarnessFinishReason,
+  HarnessResponseClassification,
   HarnessResult,
+  HarnessTurnOutcome,
   LlmChatMessage,
   LlmChatResponse,
   LlmToolCall,
@@ -28,6 +34,7 @@ const MAX_HISTORY_MESSAGES = 6; // Últimos 3 turnos completos (3 user + 3 assis
 
 interface ParsedChatCompletion {
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       content?: string | null;
       tool_calls?: LlmToolCall[];
@@ -38,6 +45,40 @@ interface ParsedChatCompletion {
     completion_tokens?: number;
     total_tokens?: number;
   };
+}
+
+/** Normaliza el `finish_reason` crudo del proveedor a un valor conocido. */
+export function normalizeFinishReason(raw: string | null | undefined): HarnessFinishReason {
+  switch (raw) {
+    case 'stop':
+      return 'stop';
+    case 'length':
+      return 'length';
+    case 'tool_calls':
+      return 'tool_calls';
+    case 'content_filter':
+      return 'content_filter';
+    default:
+      return 'unknown';
+  }
+}
+
+/**
+ * Clasifica la señal recibida del proveedor según la tabla de decisión del plan:
+ * texto útil, llamadas válidas, vacío recuperable, llamadas fuera de fase,
+ * bloqueo explícito o error de protocolo diferenciado.
+ */
+export function classifyResponse(
+  input: HarnessClassificationInput
+): HarnessResponseClassification {
+  if (!input.hasChoice || !input.hasMessage) return 'protocol_error';
+  if (input.finishReason === 'content_filter') return 'blocked';
+  if (input.toolCallsRequested > 0 && !input.toolsAllowed) return 'tools_out_of_phase';
+  if (input.toolCallsRequested > 0) return 'tool_calls';
+  if (input.hasText) {
+    return input.finishReason === 'length' ? 'answer_partial' : 'answer';
+  }
+  return 'empty';
 }
 
 /**
@@ -188,6 +229,9 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
 
   const toolCallsTrace: ToolCallTrace[] = [];
   const filesReadSet = new Set<string>();
+  const attempts: HarnessAttemptTrace[] = [];
+  let requestIndex = 0;
+  let recoveryCount = 0;
   let redactedCount = 0;
   let promptTokens = 0;
   let completionTokens = 0;
@@ -202,11 +246,29 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
     totalTokens += usage.total_tokens ?? (usage.prompt_tokens ?? 0) + (usage.completion_tokens ?? 0);
   };
 
+  const buildTrace = (outcome: HarnessTurnOutcome, closeCause: string): TurnTrace => ({
+    model: options.model,
+    rounds,
+    durationMs: Math.round(performance.now() - startedAt),
+    toolCalls: toolCallsTrace,
+    filesRead: Array.from(filesReadSet),
+    redactedCount,
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    usedFallback,
+    attempts,
+    outcome,
+    closeCause,
+    recoveryCount,
+  });
+
   for (let round = 1; round <= maxRounds + 1; round++) {
     assertNotAborted();
 
     rounds = round;
     const allowTools = !usedFallback && round <= maxRounds;
+    const attemptPhase: HarnessAttemptPhase = allowTools ? 'investigation' : 'synthesis';
     const payload: Record<string, unknown> = {
       model: options.model,
       messages,
@@ -218,10 +280,25 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
       payload.tool_choice = 'auto';
     }
 
+    const attemptStartedAt = performance.now();
     let response = await callTransport(payload);
 
     // Si el modelo o proveedor rechaza `tools` en ronda 1 (sin mensajes role:tool aún), reintenta directo.
     if (allowTools && round === 1 && (response.status === 400 || response.status === 422)) {
+      // Registrar el envío rechazado antes del fallback.
+      attempts.push({
+        phase: 'investigation',
+        requestIndex: ++requestIndex,
+        round,
+        httpStatus: response.status,
+        finishReason: 'unknown',
+        hasText: false,
+        toolCallsRequested: 0,
+        toolCallsExecuted: 0,
+        durationMs: Math.round(performance.now() - attemptStartedAt),
+        promptTokens: null,
+        completionTokens: null,
+      });
       usedFallback = true;
       const fallbackPayload: Record<string, unknown> = {
         model: options.model,
@@ -233,6 +310,19 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
     }
 
     if (response.status < 200 || response.status >= 300) {
+      attempts.push({
+        phase: usedFallback ? 'fallback' : attemptPhase,
+        requestIndex: ++requestIndex,
+        round,
+        httpStatus: response.status,
+        finishReason: 'unknown',
+        hasText: false,
+        toolCallsRequested: 0,
+        toolCallsExecuted: 0,
+        durationMs: Math.round(performance.now() - attemptStartedAt),
+        promptTokens: null,
+        completionTokens: null,
+      });
       throw new Error(
         `Error del proveedor (HTTP ${response.status}): ${response.body.slice(0, 240)}`
       );
@@ -242,31 +332,78 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
     try {
       parsed = JSON.parse(response.body) as ParsedChatCompletion;
     } catch {
+      attempts.push({
+        phase: usedFallback ? 'fallback' : attemptPhase,
+        requestIndex: ++requestIndex,
+        round,
+        httpStatus: response.status,
+        finishReason: 'unknown',
+        hasText: false,
+        toolCallsRequested: 0,
+        toolCallsExecuted: 0,
+        durationMs: Math.round(performance.now() - attemptStartedAt),
+        promptTokens: null,
+        completionTokens: null,
+      });
       throw new Error('Respuesta JSON inválida del proveedor.');
     }
 
     accumulateUsage(parsed.usage);
-    const assistantMsg = parsed.choices?.[0]?.message;
+    const choice = parsed.choices?.[0];
+    const assistantMsg = choice?.message;
+    const finishReason = normalizeFinishReason(choice?.finish_reason);
+    const rawText = (assistantMsg?.content ?? '').trim();
+    const hasText = rawText.length > 0;
+    const toolCallsRequested = assistantMsg?.tool_calls?.length ?? 0;
     const toolCalls = allowTools ? assistantMsg?.tool_calls ?? [] : [];
 
+    const classification = classifyResponse({
+      hasChoice: choice !== undefined,
+      hasMessage: assistantMsg !== undefined,
+      hasText,
+      toolCallsRequested,
+      toolsAllowed: allowTools,
+      finishReason,
+    });
+
+    const attemptEntry: HarnessAttemptTrace = {
+      phase: usedFallback ? 'fallback' : attemptPhase,
+      requestIndex: ++requestIndex,
+      round,
+      httpStatus: response.status,
+      finishReason,
+      hasText,
+      toolCallsRequested,
+      toolCallsExecuted: 0,
+      durationMs: Math.round(performance.now() - attemptStartedAt),
+      promptTokens: parsed.usage?.prompt_tokens ?? null,
+      completionTokens: parsed.usage?.completion_tokens ?? null,
+    };
+    attempts.push(attemptEntry);
+
     if (toolCalls.length === 0) {
-      const answer = (assistantMsg?.content ?? '').trim() || 'No recibí una respuesta del modelo.';
-      const trace: TurnTrace = {
-        model: options.model,
-        rounds,
-        durationMs: Math.round(performance.now() - startedAt),
-        toolCalls: toolCallsTrace,
-        filesRead: Array.from(filesReadSet),
-        redactedCount,
-        promptTokens,
-        completionTokens,
-        totalTokens,
-        usedFallback,
-      };
-      return { answer, trace };
+      const answer = rawText || 'No recibí una respuesta del modelo.';
+      const outcome: HarnessTurnOutcome =
+        classification === 'answer_partial'
+          ? 'answered_partial'
+          : classification === 'empty'
+            ? 'empty_response'
+            : classification === 'blocked'
+              ? 'blocked'
+              : 'answered';
+      const closeCause =
+        classification === 'empty'
+          ? 'Respuesta vacía del modelo sin texto ni herramientas.'
+          : classification === 'blocked'
+            ? 'Respuesta bloqueada por filtro de contenido del proveedor.'
+            : finishReason === 'length'
+              ? 'Respuesta entregada con corte por longitud (parcial).'
+              : 'Respuesta final del modelo.';
+      return { answer, trace: buildTrace(outcome, closeCause) };
     }
 
     const boundedCalls = toolCalls.slice(0, maxToolCallsPerRound);
+    attemptEntry.toolCallsExecuted = boundedCalls.length;
     messages.push({
       role: 'assistant',
       content: assistantMsg?.content ?? '',
@@ -297,21 +434,12 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
     }
   }
 
-  const trace: TurnTrace = {
-    model: options.model,
-    rounds,
-    durationMs: Math.round(performance.now() - startedAt),
-    toolCalls: toolCallsTrace,
-    filesRead: Array.from(filesReadSet),
-    redactedCount,
-    promptTokens,
-    completionTokens,
-    totalTokens,
-    usedFallback,
-  };
   return {
     answer: 'Se alcanzó el límite de rondas de inspección sin respuesta final.',
-    trace,
+    trace: buildTrace(
+      'rounds_exhausted',
+      'Se agotaron las rondas de inspección sin respuesta final del modelo.'
+    ),
   };
   } catch (err) {
     if (timedOut) {

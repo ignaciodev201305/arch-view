@@ -17,6 +17,48 @@ export interface ToolCallTrace {
   summary: string;
 }
 
+/** Fases de una petición dentro de un turno del harness. */
+export type HarnessAttemptPhase = 'investigation' | 'synthesis' | 'recovery' | 'fallback';
+
+/** `finish_reason` normalizado; `unknown` cubre valores ausentes o no reconocidos. */
+export type HarnessFinishReason =
+  | 'stop'
+  | 'length'
+  | 'tool_calls'
+  | 'content_filter'
+  | 'unknown';
+
+/**
+ * Diagnóstico por petición enviado al proveedor. Solo metadatos seguros:
+ * nunca prompts, fragmentos de código, argumentos, cuerpos HTTP ni razonamiento.
+ * Los campos de tokens son `null` cuando el proveedor no los reportó (ausente ≠ cero).
+ */
+export interface HarnessAttemptTrace {
+  phase: HarnessAttemptPhase;
+  requestIndex: number;
+  round: number;
+  httpStatus: number | null;
+  finishReason: HarnessFinishReason;
+  hasText: boolean;
+  toolCallsRequested: number;
+  toolCallsExecuted: number;
+  durationMs: number;
+  promptTokens: number | null;
+  completionTokens: number | null;
+}
+
+/** Resultado final clasificado del turno. */
+export type HarnessTurnOutcome =
+  | 'answered'
+  | 'answered_partial'
+  | 'empty_response'
+  | 'rounds_exhausted'
+  | 'protocol_error'
+  | 'http_error'
+  | 'blocked'
+  | 'cancelled'
+  | 'timeout';
+
 export interface TurnTrace {
   model: string;
   rounds: number;
@@ -28,6 +70,14 @@ export interface TurnTrace {
   completionTokens: number;
   totalTokens: number;
   usedFallback: boolean;
+  /** Diagnóstico por petición. Opcional: las trazas antiguas no lo tienen. */
+  attempts?: HarnessAttemptTrace[];
+  /** Resultado final clasificado. Opcional por compatibilidad con trazas antiguas. */
+  outcome?: HarnessTurnOutcome;
+  /** Causa de cierre legible. Opcional por compatibilidad. */
+  closeCause?: string;
+  /** Cuántas recuperaciones por vacío se ejecutaron. Opcional por compatibilidad. */
+  recoveryCount?: number;
 }
 
 export interface ChatMessageRecord {
@@ -129,4 +179,24 @@ export interface RunHarnessOptions {
 export interface HarnessResult {
   answer: string;
   trace: TurnTrace;
+}
+
+/** Clasificación de la señal recibida del proveedor en una petición. */
+export type HarnessResponseClassification =
+  | 'answer'
+  | 'answer_partial'
+  | 'tool_calls'
+  | 'empty'
+  | 'tools_out_of_phase'
+  | 'blocked'
+  | 'protocol_error';
+
+/** Entrada del clasificador de respuestas del proveedor. */
+export interface HarnessClassificationInput {
+  hasChoice: boolean;
+  hasMessage: boolean;
+  hasText: boolean;
+  toolCallsRequested: number;
+  toolsAllowed: boolean;
+  finishReason: HarnessFinishReason;
 }

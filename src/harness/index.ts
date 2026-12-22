@@ -7,18 +7,29 @@ export {
   compactMemorySystemPrompt,
 } from './prompts';
 export type { Locale } from '../i18n/types';
-export { compactConversationMemory, runHarnessTurn } from './runner';
+export {
+  classifyResponse,
+  compactConversationMemory,
+  normalizeFinishReason,
+  runHarnessTurn,
+} from './runner';
 export type {
   ChatMemoryRecord,
   ChatMessageRecord,
   ChatStateRecord,
   CodeSearchHit,
+  HarnessAttemptPhase,
+  HarnessAttemptTrace,
   HarnessChatTransport,
+  HarnessClassificationInput,
   HarnessContext,
+  HarnessFinishReason,
   HarnessHistoryItem,
+  HarnessResponseClassification,
   HarnessResult,
   HarnessRole,
   HarnessToolExecutors,
+  HarnessTurnOutcome,
   LlmChatMessage,
   LlmChatResponse,
   LlmToolCall,

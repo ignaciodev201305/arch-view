@@ -35,9 +35,11 @@ import {
   compileGraphToMermaid,
   compileSequenceToMermaid,
   effectiveCustomInstructions,
+  GENERATION_VERSION,
   generateArchitectureGraph,
   generateSequenceDiagram,
   generateSubsystemWiki,
+  graphTierBudget,
   graphTierIndex,
   isAuditApprovalCurrent,
   normalizeAiProvider,
@@ -155,6 +157,27 @@ function isRecordStale(
   }
   // Legacy artifact without a reviewed content fingerprint.
   return record.treeHash !== scan.treeHash;
+}
+
+/**
+ * Frescura del grafo cacheado. Si quality.generationVersion existe y difiere
+ * de la actual, el grafo se trata como obsoleto por el flujo existente de
+ * treeHash; si está ausente (grafo legacy), NO se fuerza la regeneración.
+ * Exportada para pruebas unitarias sin renderizar el hook.
+ */
+export function isCachedGraphStale(item: CachedDiagram, scan: ProjectScan): boolean {
+  try {
+    const parsed = JSON.parse(item.graphJson) as ArchitectureGraph;
+    const version = parsed.quality?.generationVersion;
+    if (typeof version === "number" && version !== GENERATION_VERSION) return true;
+  } catch {
+    // JSON corrupto: applyCached ya lo maneja al cargar.
+  }
+  if (item.contentHash && scan.contentHash) {
+    return item.contentHash !== scan.contentHash;
+  }
+  // Artefacto legacy sin huella de contenido revisada.
+  return item.treeHash !== scan.treeHash;
 }
 
 function errorMessage(err: unknown): string {
@@ -362,11 +385,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       setCustomInstructions(savedInstructions);
       setCachedWikiGroupIds(wikiGroups);
       setSequenceFlows(flows);
-      const isStale = cachedItem !== null && (
-        cachedItem.contentHash && scanResult.contentHash
-          ? cachedItem.contentHash !== scanResult.contentHash
-          : cachedItem.treeHash !== scanResult.treeHash
-      );
+      const isStale = cachedItem !== null && isCachedGraphStale(cachedItem, scanResult);
       setStale(isStale);
       if (cachedItem) {
         await applyCached(cachedItem, isStale ? null : scanResult, token);
@@ -470,7 +489,9 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
     // Snapshot único: los prompts aprobados se construyen una sola vez desde
     // las piezas preparadas y alimentan tanto la vista previa como el envío.
-    const systemPrompt = buildArchitectureSystemPrompt(locale);
+    // El prompt del sistema escala con el tier de tamaño del proyecto.
+    const knownCount = new Set(scanResult.files.map((f) => f.path)).size;
+    const systemPrompt = buildArchitectureSystemPrompt(locale, graphTierBudget(knownCount));
     const customInstructions = effectiveCustomInstructions(instructionsRef.current);
     const readmeText = scanResult.readme ? redactedReadme.text : null;
     const userPrompt = buildUserPrompt({
@@ -650,6 +671,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
           coverage: graphCoverage(graphResult, knownFilePaths),
           attempts,
           tier: graphTierIndex(knownPaths.size),
+          generationVersion: GENERATION_VERSION,
         },
       };
 

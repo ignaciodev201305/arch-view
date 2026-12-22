@@ -28,9 +28,10 @@ const DiagramEdgeSchema = z.object({
 
 const ArchitectureGraphSchema = z.object({
   explanation: z.string().min(10, 'explanation must be >= 10 chars').max(2000, 'explanation must be <= 2000 chars'),
-  groups: z.array(DiagramGroupSchema).max(15, 'max 15 groups'),
+  // Los topes cubren el tier de generación más grande (60 nodos / 110 aristas / 25 grupos).
+  groups: z.array(DiagramGroupSchema).max(25, 'max 25 groups'),
   nodes: z.array(DiagramNodeSchema).max(60, 'max 60 nodes'),
-  edges: z.array(DiagramEdgeSchema).max(100, 'max 100 edges'),
+  edges: z.array(DiagramEdgeSchema).max(110, 'max 110 edges'),
 });
 
 /**

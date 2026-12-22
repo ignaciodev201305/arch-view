@@ -48,6 +48,8 @@ describe('reintentos de arquitectura por el proxy de escritorio', () => {
     const budgets = invoke.mock.calls.map(([, { body }], index) => {
       expect(body.messages[1].content).toBe(params.userPrompt);
       expect(JSON.stringify(body)).not.toContain('MARCADOR_');
+      // Los tokens del tier no degradan entre intentos.
+      expect(body.max_tokens).toBe(16384);
       const { nodes, edges } = body.response_format.json_schema.schema.properties;
       if (index > 0) {
         expect(body.messages[0].content).not.toContain('14-22');
@@ -55,7 +57,7 @@ describe('reintentos de arquitectura por el proxy de escritorio', () => {
       }
       return [nodes.maxItems, edges.maxItems];
     });
-    expect(budgets).toEqual([[25, 45], [18, 30], [12, 20]]);
+    expect(budgets).toEqual([[25, 45], [18, 32], [11, 20]]);
   });
 
   it('preserva texto JSON válido y limpia rutas y conexiones sin evidencia real', async () => {
@@ -75,12 +77,12 @@ describe('reintentos de arquitectura por el proxy de escritorio', () => {
   it('conserva json_object tras un rechazo y aplica los límites localmente', async () => {
     invoke.mockResolvedValueOnce({ status: 422, body: 'unsupported schema' });
     reply(JSON.stringify(graph(26)));
-    reply(JSON.stringify({ ...graph(), edges: Array(31).fill({ from: 'node_0', to: 'node_0' }) }));
+    reply(JSON.stringify({ ...graph(), edges: Array(33).fill({ from: 'node_0', to: 'node_0' }) }));
     reply(JSON.stringify(graph()));
     await expect(generateArchitectureGraph({ ...params, locale: 'en' })).resolves.toEqual(graph());
     expect(invoke.mock.calls.map(([, { body }]) => body.response_format.type))
       .toEqual(['json_schema', 'json_object', 'json_object', 'json_object']);
-    expect(invoke.mock.calls[3][1].body.messages[0].content).toContain('12 nodes and 20 edges');
+    expect(invoke.mock.calls[3][1].body.messages[0].content).toContain('11 nodes and 20 edges');
   });
 
   it('distingue JSON inválido, límite de tokens y errores estructurales al agotar los intentos', async () => {

@@ -191,7 +191,7 @@ export function restoreConnections(graph: ArchitectureGraph, relations: Detected
   };
   for (const bridgesOnly of [true, false]) {
     for (const { from, to, kind } of links) {
-      if (edges.length >= Math.min(maxEdges, 100)) break;
+      if (edges.length >= maxEdges) break;
       if (bridgesOnly && root(from) === root(to)) continue;
       if (edges.some(e => e.from === from && e.to === to)) continue;
       edges.push({ from, to, style: 'solid', label: kind === 'spawn' && nodes.get(from)!.path?.endsWith('pyproject.toml') ? 'entry point' : labels[kind],

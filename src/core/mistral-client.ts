@@ -40,22 +40,56 @@ export function resolveModelForProvider(provider: AiProvider, model?: string | n
   return trimmed || defaultModelForProvider(provider);
 }
 
-const graphBudgets = [
-  { nodes: 25, edges: 45 },
-  { nodes: 18, edges: 30 },
-  { nodes: 12, edges: 20 },
-] as const;
-
-type GraphBudget = (typeof graphBudgets)[number];
-
 /**
  * Índice de tier por tamaño de proyecto según la cantidad de rutas conocidas
- * (0: ≤50, 1: ≤150, 2: >150). La fase de presupuestos adaptativos usa este
- * índice para escalar nodos, aristas, grupos y tokens.
+ * (0: ≤50, 1: ≤150, 2: >150). Los presupuestos de generación escalan con él.
  */
 export function graphTierIndex(knownCount: number): number {
   return knownCount <= 50 ? 0 : knownCount <= 150 ? 1 : 2;
 }
+
+/** Presupuesto de generación de grafo para un tier de tamaño de proyecto. */
+export interface GraphBudget {
+  nodes: number;
+  edges: number;
+  groups: number;
+  tokens: number;
+}
+
+/** Versión del contrato de generación; se persiste en quality del grafo cacheado. */
+export const GENERATION_VERSION = 1;
+
+/** Presupuesto base de cada tier según la cantidad de rutas conocidas. */
+export function graphTierBudget(knownCount: number): GraphBudget {
+  const tier = graphTierIndex(knownCount);
+  if (tier === 0) return { nodes: 25, edges: 45, groups: 15, tokens: 16384 };
+  if (tier === 1) return { nodes: 40, edges: 75, groups: 20, tokens: 24576 };
+  return { nodes: 60, edges: 110, groups: 25, tokens: 32768 };
+}
+
+/** Presupuesto por defecto (tier pequeño) para prompts construidos sin contexto. */
+const DEFAULT_GRAPH_BUDGET: GraphBudget = { nodes: 25, edges: 45, groups: 15, tokens: 16384 };
+
+/** Porcentajes de degradación relativos de la escalera de intentos (100/70/45%). */
+const TIER_RUNGS = [100, 70, 45] as const;
+
+/**
+ * Escalera de intentos sobre el tier base: 100%, 70% y 45% (redondeado) en
+ * nodos, aristas y grupos. Los tokens no degradan: todos los intentos del
+ * tier usan los mismos. La aritmética usa porcentajes enteros para que el
+ * redondeo de mitades (p. ej. 31.5) sea determinista.
+ */
+export function graphBudgetLadder(base: GraphBudget): GraphBudget[] {
+  return TIER_RUNGS.map((percent) => ({
+    nodes: Math.max(1, Math.round((base.nodes * percent) / 100)),
+    edges: Math.max(1, Math.round((base.edges * percent) / 100)),
+    groups: Math.max(1, Math.round((base.groups * percent) / 100)),
+    tokens: base.tokens,
+  }));
+}
+
+/** Tope duro de aristas crudas antes de validar (cubre el tier más grande). */
+const MAX_RAW_EDGES = 110;
 
 /**
  * Construye el JSON Schema para response_format
@@ -70,7 +104,7 @@ function buildJsonSchema(budget?: GraphBudget) {
         explanation: { type: 'string', ...(budget && { maxLength: 2000 }) },
         groups: {
           type: 'array',
-          ...(budget && { maxItems: 15 }),
+          ...(budget && { maxItems: budget.groups }),
           items: {
             type: 'object',
             properties: {
@@ -122,13 +156,21 @@ function buildJsonSchema(budget?: GraphBudget) {
 }
 
 /**
- * Construye el prompt del sistema de la solicitud de arquitectura
+ * Construye el prompt del sistema de la solicitud de arquitectura.
+ * El texto objetivo ("apunta a X-Y nodos") escala con el tier: ~55-80% del
+ * máximo de nodos. Con `isRetry`, usa las instrucciones compactas de reintento.
  */
-export function buildArchitectureSystemPrompt(locale: Locale = 'es', budget: GraphBudget = graphBudgets[0]): string {
+export function buildArchitectureSystemPrompt(
+  locale: Locale = 'es',
+  budget: GraphBudget = DEFAULT_GRAPH_BUDGET,
+  isRetry = false,
+): string {
   const isEn = locale === 'en';
-  const nodeBudgetRule = budget !== graphBudgets[0] ? retryInstructions(budget, locale) : isEn
-    ? `Aim for 14 to 22 nodes (maximum ${budget.nodes}). Group related components by subsystem. Use one short sentence per summary.`
-    : `Apunta a 14-22 nodos (máximo ${budget.nodes}). Agrupa componentes por subsistema. Usa una frase breve por resumen.`;
+  const aimLow = Math.max(1, Math.round(budget.nodes * 0.55));
+  const aimHigh = Math.max(aimLow, Math.round(budget.nodes * 0.8));
+  const nodeBudgetRule = isRetry ? retryInstructions(budget, locale) : isEn
+    ? `Aim for ${aimLow} to ${aimHigh} nodes (maximum ${budget.nodes}). Group related components by subsystem. Use one short sentence per summary.`
+    : `Apunta a ${aimLow}-${aimHigh} nodos (máximo ${budget.nodes}). Agrupa componentes por subsistema. Usa una frase breve por resumen.`;
   const docsRule = isEn
     ? 'Do NOT include documentation example files (docs_src/, docs/, examples/, example/, samples/, benchmarks/, demo/, demos/, tutorials/) or test directories (__tests__/, tests/, test/) as nodes in the main architecture map; they must not consume the node budget.'
     : 'NO incluyas archivos de ejemplos de documentación (docs_src/, docs/, examples/, example/, samples/, benchmarks/, demo/, demos/, tutorials/) ni directorios de pruebas (__tests__/, tests/, test/) como nodos en el mapa de arquitectura principal; no deben consumir el presupuesto de nodos.';
@@ -140,7 +182,7 @@ export function buildArchitectureSystemPrompt(locale: Locale = 'es', budget: Gra
 REGLAS CRÍTICAS:
 1. SOLO usa rutas de archivo EXACTAS del árbol proporcionado (<file_tree>). NO inventes rutas.
 2. Cada nodo DEBE tener un "summary" de una frase breve explicando qué hace el componente.
-3. Los "groups" son subsistemas lógicos (máx 15). Los "nodes" son componentes/procesos. ${nodeBudgetRule}
+3. Los "groups" son subsistemas lógicos (máx ${budget.groups}). Los "nodes" son componentes/procesos. ${nodeBudgetRule}
 4. Incluye las relaciones verificables entre los componentes. Usa exactamente los id de nodes en from y to. Una importación no demuestra una llamada. Los "edges" representan flujos de datos/control (máx ${budget.edges}). Usa "style": "solid" para llamadas directas, "dashed" para async/eventos.
 5. "evidencePath" debe ser un archivo real donde ocurre la conexión.
 6. IDs: solo minúsculas, números, underscore. Empiezan con letra. Ej: "api_gateway", "user_service".
@@ -258,7 +300,8 @@ async function requestCompletion(
   jsonSchema: object,
   signal?: AbortSignal,
   provider?: AiProvider,
-  jsonObjectOnly = false
+  jsonObjectOnly = false,
+  maxTokens = 16384
 ) {
   const buildBody = (responseFormat: object) => ({
     model,
@@ -268,7 +311,7 @@ async function requestCompletion(
     ],
     response_format: responseFormat,
     temperature: 0.1,
-    max_tokens: 16384,
+    max_tokens: maxTokens,
   });
 
   const doRequest = async (
@@ -440,7 +483,10 @@ export async function generateArchitectureGraph(params: {
   } = params;
 
   const locale = params.locale ?? 'es';
-  const defaultPrompt = buildArchitectureSystemPrompt(locale);
+  // Tier por tamaño de proyecto y escalera de degradación relativa sobre él.
+  const baseBudget = graphTierBudget(knownPaths.size);
+  const ladder = graphBudgetLadder(baseBudget);
+  const defaultPrompt = buildArchitectureSystemPrompt(locale, baseBudget);
   const systemPrompt = params.systemPrompt ?? defaultPrompt;
   const userPrompt =
     params.userPrompt ??
@@ -450,8 +496,8 @@ export async function generateArchitectureGraph(params: {
   const failures: string[] = [];
   let repair: EdgeRepair | undefined;
 
-  for (const [index, budget] of graphBudgets.entries()) {
-    const attempt = `${index + 1}/${graphBudgets.length}`;
+  for (const [index, budget] of ladder.entries()) {
+    const attempt = `${index + 1}/${ladder.length}`;
     const edgeRequest = repair && repairRequest(repair, budget, en, userPrompt);
     if (edgeRequest) {
       onStage?.('repairing', en ? `Repairing connections (${attempt})` : `Reparando conexiones (${attempt})`);
@@ -465,13 +511,14 @@ export async function generateArchitectureGraph(params: {
     let instructions = systemPrompt;
     if (index > 0) {
       instructions = systemPrompt === defaultPrompt
-        ? buildArchitectureSystemPrompt(locale, budget)
+        ? buildArchitectureSystemPrompt(locale, budget, true)
         : `${systemPrompt}\n\n${retryInstructions(budget, locale)}`;
     }
     try {
       const response = await requestCompletion(
         apiKey, model, edgeRequest?.instructions ?? instructions, userPrompt,
-        edgeRequest?.schema ?? buildJsonSchema(budget), signal, provider, jsonObjectOnly
+        edgeRequest?.schema ?? buildJsonSchema(budget), signal, provider, jsonObjectOnly,
+        budget.tokens
       );
       jsonObjectOnly = response.jsonObjectOnly;
       if (response.finishReason === 'length') {
@@ -505,7 +552,7 @@ export async function generateArchitectureGraph(params: {
         graph.edges = (sanitizeRawGraphEdges(combined) as ArchitectureGraph).edges;
       }
       const approved = (params.relations ?? []).filter(r => userPrompt.includes(r.fromPath) && userPrompt.includes(r.toPath));
-      const restored = restoreConnections(graph, approved, graphBudgets[0].edges);
+      const restored = restoreConnections(graph, approved, baseBudget.edges);
       const rawQuality = graphQuality(graph, rawCount + (repair?.graph.edges.length ?? 0));
       const quality = graphQuality(restored, rawQuality.rawEdgeCount + restored.edges.length - graph.edges.length);
       const ids = new Set(graph.nodes.map(node => node.id));
@@ -533,7 +580,7 @@ export async function generateArchitectureGraph(params: {
       if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
       const detail = error instanceof Error ? error.message : String(error);
       failures.push(`${attempt}: ${detail}`);
-      if (index + 1 < graphBudgets.length) onStage?.('repairing', detail);
+      if (index + 1 < ladder.length) onStage?.('repairing', detail);
     }
   }
   const message = en ? 'Could not generate a valid architecture graph' : 'No se pudo generar un grafo de arquitectura válido';
@@ -800,8 +847,9 @@ export async function generateSubsystemWiki(params: {
 }
 
 /**
- * Sanitiza aristas colgantes, duplicadas o excedentes (>100) devueltas por el LLM
- * en repositorios grandes antes de la validación estricta de esquema.
+ * Sanitiza aristas colgantes, duplicadas o excedentes (tope MAX_RAW_EDGES)
+ * devueltas por el LLM en repositorios grandes antes de la validación estricta
+ * de esquema.
  */
 function sanitizeRawGraphEdges(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -828,7 +876,7 @@ function sanitizeRawGraphEdges(raw: unknown): unknown {
     if (seenEdges.has(key)) continue;
     seenEdges.add(key);
     cleanedEdges.push(edge);
-    if (cleanedEdges.length >= 100) break;
+    if (cleanedEdges.length >= MAX_RAW_EDGES) break;
   }
   return { ...record, edges: cleanedEdges };
 }

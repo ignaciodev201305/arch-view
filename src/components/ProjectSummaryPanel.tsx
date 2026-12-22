@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { BookOpen, Boxes, ChevronDown, ChevronRight, GitCommitHorizontal, GitFork, Layers, MessageSquare, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import type { ArchitectureGraph, DiagramNode, SequenceFlowRecord } from "../types";
-import type { ChatMessageRecord } from "../harness";
+import type { ChatMessageRecord, TurnTrace } from "../harness";
 import ProjectChatPanel from "./ProjectChatPanel";
 import CopyAgentContextButton from "./CopyAgentContextButton";
 import { formatProjectContextForAgent } from "../core/agent-context";
@@ -22,6 +22,8 @@ interface ProjectSummaryPanelProps {
   chatModel: string;
   chatLoading: boolean;
   chatError: string | null;
+  chatFailureTrace?: TurnTrace | null;
+  failedQuestion?: string | null;
   busy: boolean;
   onChangeChatModel: (provider: "mistral" | "openrouter", model: string) => void;
   onSendChat: (question: string) => void;
@@ -51,6 +53,8 @@ export default function ProjectSummaryPanel({
   chatModel,
   chatLoading,
   chatError,
+  chatFailureTrace,
+  failedQuestion,
   busy,
   onChangeChatModel,
   onSendChat,
@@ -169,6 +173,8 @@ export default function ProjectSummaryPanel({
           knownPaths={knownPaths}
           loading={chatLoading}
           error={chatError}
+          failureTrace={chatFailureTrace}
+          failedQuestion={failedQuestion}
           onChangeModel={onChangeChatModel}
           onSend={onSendChat}
           onCancel={onCancelChat}

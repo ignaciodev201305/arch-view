@@ -7,6 +7,7 @@ import {
   type ChatMemoryRecord,
   type ChatMessageRecord,
   type ChatStateRecord,
+  type TurnTrace,
 } from "../harness";
 import {
   isMessageInSession,
@@ -41,6 +42,9 @@ export interface UseProjectChatResult {
   setChatModelConfig: (provider: "mistral" | "openrouter", model: string) => void;
   loading: boolean;
   error: string | null;
+  /** Traza temporal del último fallo tipado; no se persiste ni entra al historial. */
+  failureTrace: TurnTrace | null;
+  failedQuestion: string | null;
   sendMessage: (question: string) => Promise<void>;
   cancel: () => void;
   clear: () => Promise<void>;
@@ -73,6 +77,10 @@ export function useProjectChat({
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{
+    question: string;
+    trace: TurnTrace | null;
+  } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const compactionAbortRef = useRef<AbortController | null>(null);
@@ -143,6 +151,7 @@ export function useProjectChat({
     compactionAbortRef.current = null;
     setLoading(false);
     setError(null);
+    setFailure(null);
 
     // Nueva época y refs vacíos de inmediato: una lectura concurrente jamás
     // ve el historial o la memoria del proyecto anterior.
@@ -202,6 +211,7 @@ export function useProjectChat({
     abortRef.current?.abort();
     abortRef.current = null;
     setLoading(false);
+    setFailure(null);
   }, []);
 
   const clear = useCallback(async () => {
@@ -217,6 +227,7 @@ export function useProjectChat({
     compactionAbortRef.current = null;
     setLoading(false);
     setError(null);
+    setFailure(null);
     messagesRef.current = [];
     memoryRef.current = null;
     setMessages([]);
@@ -291,7 +302,9 @@ export function useProjectChat({
       abortRef.current = controller;
       setLoading(true);
       setError(null);
+      setFailure(null);
 
+      let writingHistory = false;
       try {
         // Lecturas vinculadas a esta sesión: proyecto y generación exactos.
         const persistedBefore = messagesRef.current.filter(
@@ -341,8 +354,21 @@ export function useProjectChat({
           return;
         }
 
+        // Fallo tipado del turno: se gestiona ANTES de la primera escritura.
+        // La pregunta no se persiste, el fallo no entra al historial ni a la
+        // compactación; solo se muestra el motivo y la traza temporal.
+        if (!result.ok) {
+          if (isCurrent()) {
+            setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+            setError(result.error.message);
+            setFailure({ question: trimmed, trace: result.trace });
+          }
+          return;
+        }
+
         // Escrituras vinculadas a la generación capturada: si SQLite ya no
         // está en esa generación (borrado posterior), descarta sin publicar.
+        writingHistory = true;
         const userRecord = await invoke<ChatMessageRecord | null>("chat_append", {
           projectPath,
           role: "user",
@@ -443,16 +469,15 @@ export function useProjectChat({
       } catch (err) {
         if (isCurrent()) {
           setMessages((prev) => prev.filter((m) => m.id > 0));
-          if (!isAbortError(err)) {
+          if (!controller.signal.aborted && !isAbortError(err)) {
+            if (!writingHistory) setFailure({ question: trimmed, trace: null });
             setError(err instanceof Error ? err.message : String(err));
           }
         }
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null;
-        }
-        if (isCurrent()) {
-          setLoading(false);
+          if (isCurrent()) setLoading(false);
         }
       }
     },
@@ -493,6 +518,8 @@ export function useProjectChat({
     setChatModelConfig,
     loading,
     error,
+    failureTrace: failure?.trace ?? null,
+    failedQuestion: failure?.question ?? null,
     sendMessage,
     cancel,
     clear,

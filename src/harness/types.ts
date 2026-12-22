@@ -51,7 +51,9 @@ export interface HarnessAttemptTrace {
 export type HarnessTurnOutcome =
   | 'answered'
   | 'answered_partial'
+  | 'recovered'
   | 'empty_response'
+  | 'empty_after_recovery'
   | 'rounds_exhausted'
   | 'protocol_error'
   | 'http_error'
@@ -176,10 +178,37 @@ export interface RunHarnessOptions {
   transport?: HarnessChatTransport;
 }
 
-export interface HarnessResult {
+/** Causa tipada de un fallo de turno. */
+export type HarnessErrorKind =
+  | 'protocol_error'
+  | 'http_error'
+  | 'blocked'
+  | 'empty_after_recovery'
+  | 'tools_out_of_phase';
+
+export interface HarnessErrorInfo {
+  kind: HarnessErrorKind;
+  message: string;
+}
+
+export interface HarnessSuccess {
+  ok: true;
   answer: string;
   trace: TurnTrace;
 }
+
+export interface HarnessFailure {
+  ok: false;
+  error: HarnessErrorInfo;
+  trace: TurnTrace;
+}
+
+/**
+ * Resultado de un turno: una respuesta utilizable o un fallo tipado con su
+ * traza. La cancelación y el timeout se propagan como excepciones (flujo de
+ * control), no como resultados.
+ */
+export type HarnessResult = HarnessSuccess | HarnessFailure;
 
 /** Clasificación de la señal recibida del proveedor en una petición. */
 export type HarnessResponseClassification =

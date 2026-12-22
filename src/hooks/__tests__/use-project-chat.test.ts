@@ -754,4 +754,60 @@ describe("useProjectChat con backend simulado y transporte diferido", () => {
     expect(rendered.latest().error).toBeNull();
     expect(rendered.latest().messages.map((m) => m.content)).toEqual(["hola de A"]);
   });
+
+  it("fallo tipado del turno: no se persiste nada, se muestra el motivo y la traza temporal", async () => {
+    backend.seed(PROJECT_A, 0, [
+      { role: "user", content: "pregunta previa" },
+      { role: "assistant", content: "respuesta previa" },
+    ]);
+    rendered = await renderChat(chatParams(PROJECT_A));
+    await flush();
+    expect(rendered.latest().messages).toHaveLength(2);
+
+    const send = startSend("pregunta que fallará");
+    // Primer envío: respuesta vacía → activa recuperación única
+    await waitForTransports(1);
+    resolveTransport(0, "   ");
+    // Segundo envío (recuperación): también vacío → empty_after_recovery
+    await waitForTransports(2);
+    resolveTransport(1, "");
+    await settleSend(send);
+
+    // El error es visible con el motivo del fallo
+    expect(rendered.latest().error).toContain("no devolvió texto tras el reintento");
+    // La traza temporal del fallo está disponible para la UI
+    expect(rendered.latest().failedQuestion).toBe("pregunta que fallará");
+    expect(rendered.latest().failureTrace).not.toBeNull();
+    expect(rendered.latest().failureTrace?.outcome).toBe("empty_after_recovery");
+    expect(rendered.latest().failureTrace?.recoveryCount).toBe(1);
+
+    // Nada se persistió: ni la pregunta ni el aviso entran al historial
+    expect(backend.callsFor("chat_append")).toHaveLength(0);
+    expect(backend.callsFor("chat_memory_set")).toHaveLength(0);
+    expect(backend.listOf(PROJECT_A).map((m) => m.content)).toEqual([
+      "pregunta previa",
+      "respuesta previa",
+    ]);
+
+    // La UI solo muestra los mensajes persistidos previos (sin el optimista)
+    expect(rendered.latest().messages.map((m) => m.content)).toEqual([
+      "pregunta previa",
+      "respuesta previa",
+    ]);
+
+    // Un envío posterior limpia el error y la traza temporal
+    const fresh = startSend("pregunta de seguimiento");
+    await waitForTransports(3);
+    expect(rendered.latest().error).toBeNull();
+    expect(rendered.latest().failedQuestion).toBeNull();
+    expect(rendered.latest().failureTrace).toBeNull();
+    resolveTransport(2, "respuesta de seguimiento");
+    await settleSend(fresh);
+    expect(rendered.latest().messages.map((m) => m.content)).toEqual([
+      "pregunta previa",
+      "respuesta previa",
+      "pregunta de seguimiento",
+      "respuesta de seguimiento",
+    ]);
+  });
 });

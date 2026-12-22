@@ -3,6 +3,7 @@ import {
   MAX_MEMORY_SUMMARY_CHARS,
   buildCompactMemoryUserPrompt,
   buildHarnessSystemPrompt,
+  buildSynthesisInstruction,
   compactMemorySystemPrompt,
 } from './prompts';
 import {
@@ -15,6 +16,7 @@ import type {
   HarnessAttemptTrace,
   HarnessChatTransport,
   HarnessClassificationInput,
+  HarnessErrorKind,
   HarnessFinishReason,
   HarnessResponseClassification,
   HarnessResult,
@@ -239,6 +241,23 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
   let rounds = 0;
   let usedFallback = false;
 
+  // Máquina de fases: investigación (con herramientas) → síntesis (cierre sin
+  // herramientas) → recuperación única (otro cierre sin herramientas).
+  type TurnPhase = 'investigation' | 'synthesis' | 'recovery';
+  let phase: TurnPhase = 'investigation';
+  let completedRounds = 0;
+  let synthesisAdded = false;
+
+  const ensureSynthesisInstruction = () => {
+    if (synthesisAdded) return;
+    const instruction = buildSynthesisInstruction(effectiveLocale);
+    messages[0] = {
+      role: 'system',
+      content: `${messages[0].content ?? ''}\n\n${instruction}`,
+    };
+    synthesisAdded = true;
+  };
+
   const accumulateUsage = (usage?: ParsedChatCompletion['usage']) => {
     if (!usage) return;
     promptTokens += usage.prompt_tokens ?? 0;
@@ -263,12 +282,51 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
     recoveryCount,
   });
 
-  for (let round = 1; round <= maxRounds + 1; round++) {
+  const buildSuccess = (
+    answer: string,
+    outcome: HarnessTurnOutcome,
+    closeCause: string
+  ): HarnessResult => ({
+    ok: true,
+    answer,
+    trace: buildTrace(outcome, closeCause),
+  });
+
+  const buildFailure = (
+    kind: HarnessErrorKind,
+    message: string,
+    outcome: HarnessTurnOutcome,
+    closeCause: string
+  ): HarnessResult => ({
+    ok: false,
+    error: { kind, message },
+    trace: buildTrace(outcome, closeCause),
+  });
+
+  while (true) {
     assertNotAborted();
 
-    rounds = round;
-    const allowTools = !usedFallback && round <= maxRounds;
-    const attemptPhase: HarnessAttemptPhase = allowTools ? 'investigation' : 'synthesis';
+    // Al agotar las rondas de investigación se pasa a síntesis.
+    if (phase === 'investigation' && completedRounds >= maxRounds) {
+      phase = 'synthesis';
+    }
+
+    const allowTools = phase === 'investigation' && !usedFallback;
+    if (phase !== 'investigation') {
+      ensureSynthesisInstruction();
+    }
+
+    const currentRound =
+      phase === 'investigation' ? completedRounds + 1 : Math.max(completedRounds, 1);
+    rounds = currentRound;
+
+    const attemptPhase: HarnessAttemptPhase =
+      phase === 'investigation'
+        ? 'investigation'
+        : phase === 'synthesis'
+          ? 'synthesis'
+          : 'recovery';
+
     const payload: Record<string, unknown> = {
       model: options.model,
       messages,
@@ -282,14 +340,15 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
 
     const attemptStartedAt = performance.now();
     let response = await callTransport(payload);
+    let effectivePhase: HarnessAttemptPhase = attemptPhase;
 
-    // Si el modelo o proveedor rechaza `tools` en ronda 1 (sin mensajes role:tool aún), reintenta directo.
-    if (allowTools && round === 1 && (response.status === 400 || response.status === 422)) {
-      // Registrar el envío rechazado antes del fallback.
+    // Si el proveedor rechaza `tools` en la primera ronda, reintenta sin ellas
+    // aplicando la instrucción de cierre (alternativa marcada como fallback).
+    if (allowTools && completedRounds === 0 && (response.status === 400 || response.status === 422)) {
       attempts.push({
         phase: 'investigation',
         requestIndex: ++requestIndex,
-        round,
+        round: currentRound,
         httpStatus: response.status,
         finishReason: 'unknown',
         hasText: false,
@@ -300,6 +359,8 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
         completionTokens: null,
       });
       usedFallback = true;
+      ensureSynthesisInstruction();
+      effectivePhase = 'fallback';
       const fallbackPayload: Record<string, unknown> = {
         model: options.model,
         messages,
@@ -309,11 +370,12 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
       response = await callTransport(fallbackPayload);
     }
 
+    // Error HTTP → fallo tipado (no se confunde con texto vacío).
     if (response.status < 200 || response.status >= 300) {
       attempts.push({
-        phase: usedFallback ? 'fallback' : attemptPhase,
+        phase: effectivePhase,
         requestIndex: ++requestIndex,
-        round,
+        round: currentRound,
         httpStatus: response.status,
         finishReason: 'unknown',
         hasText: false,
@@ -323,19 +385,23 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
         promptTokens: null,
         completionTokens: null,
       });
-      throw new Error(
-        `Error del proveedor (HTTP ${response.status}): ${response.body.slice(0, 240)}`
+      return buildFailure(
+        'http_error',
+        `Error del proveedor (HTTP ${response.status}): ${response.body.slice(0, 240)}`,
+        'http_error',
+        `Error HTTP ${response.status} del proveedor.`
       );
     }
 
+    // JSON inválido → fallo tipado de protocolo, diferenciado del vacío.
     let parsed: ParsedChatCompletion;
     try {
       parsed = JSON.parse(response.body) as ParsedChatCompletion;
     } catch {
       attempts.push({
-        phase: usedFallback ? 'fallback' : attemptPhase,
+        phase: effectivePhase,
         requestIndex: ++requestIndex,
-        round,
+        round: currentRound,
         httpStatus: response.status,
         finishReason: 'unknown',
         hasText: false,
@@ -345,7 +411,12 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
         promptTokens: null,
         completionTokens: null,
       });
-      throw new Error('Respuesta JSON inválida del proveedor.');
+      return buildFailure(
+        'protocol_error',
+        'Respuesta JSON inválida del proveedor.',
+        'protocol_error',
+        'JSON inválido en la respuesta del proveedor.'
+      );
     }
 
     accumulateUsage(parsed.usage);
@@ -367,9 +438,9 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
     });
 
     const attemptEntry: HarnessAttemptTrace = {
-      phase: usedFallback ? 'fallback' : attemptPhase,
+      phase: effectivePhase,
       requestIndex: ++requestIndex,
-      round,
+      round: currentRound,
       httpStatus: response.status,
       finishReason,
       hasText,
@@ -381,66 +452,112 @@ export async function runHarnessTurn(options: RunHarnessOptions): Promise<Harnes
     };
     attempts.push(attemptEntry);
 
-    if (toolCalls.length === 0) {
-      const answer = rawText || 'No recibí una respuesta del modelo.';
-      const outcome: HarnessTurnOutcome =
-        classification === 'answer_partial'
-          ? 'answered_partial'
-          : classification === 'empty'
-            ? 'empty_response'
-            : classification === 'blocked'
-              ? 'blocked'
-              : 'answered';
-      const closeCause =
-        classification === 'empty'
-          ? 'Respuesta vacía del modelo sin texto ni herramientas.'
-          : classification === 'blocked'
-            ? 'Respuesta bloqueada por filtro de contenido del proveedor.'
-            : finishReason === 'length'
-              ? 'Respuesta entregada con corte por longitud (parcial).'
-              : 'Respuesta final del modelo.';
-      return { answer, trace: buildTrace(outcome, closeCause) };
-    }
+    switch (classification) {
+      case 'answer':
+        return buildSuccess(rawText, 'answered', 'Respuesta final del modelo.');
 
-    const boundedCalls = toolCalls.slice(0, maxToolCallsPerRound);
-    attemptEntry.toolCallsExecuted = boundedCalls.length;
-    messages.push({
-      role: 'assistant',
-      content: assistantMsg?.content ?? '',
-      tool_calls: boundedCalls,
-    });
+      case 'answer_partial':
+        return buildSuccess(
+          rawText,
+          'answered_partial',
+          'Respuesta entregada con corte por longitud (parcial).'
+        );
 
-    for (const call of boundedCalls) {
-      assertNotAborted();
-      const parsedArgs = parseToolArgs(call.function.arguments);
-      const outcome = await executeHarnessTool(
-        call.function.name,
-        parsedArgs,
-        options.context,
-        executors
-      );
-      toolCallsTrace.push(outcome.trace);
-      if (outcome.fileRead) {
-        filesReadSet.add(outcome.fileRead);
+      case 'tool_calls': {
+        // Llamadas válidas durante la investigación: se ejecutan dentro del presupuesto.
+        completedRounds++;
+        const boundedCalls = toolCalls.slice(0, maxToolCallsPerRound);
+        attemptEntry.toolCallsExecuted = boundedCalls.length;
+        messages.push({
+          role: 'assistant',
+          content: assistantMsg?.content ?? '',
+          tool_calls: boundedCalls,
+        });
+        for (const call of boundedCalls) {
+          assertNotAborted();
+          const parsedArgs = parseToolArgs(call.function.arguments);
+          const outcome = await executeHarnessTool(
+            call.function.name,
+            parsedArgs,
+            options.context,
+            executors
+          );
+          toolCallsTrace.push(outcome.trace);
+          if (outcome.fileRead) {
+            filesReadSet.add(outcome.fileRead);
+          }
+          redactedCount += outcome.redactedCount;
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            name: call.function.name,
+            content: outcome.output,
+          });
+        }
+        continue;
       }
-      redactedCount += outcome.redactedCount;
 
-      messages.push({
-        role: 'tool',
-        tool_call_id: call.id,
-        name: call.function.name,
-        content: outcome.output,
-      });
+      case 'empty': {
+        if (phase === 'recovery') {
+          // Segundo vacío: el turno termina acotado, sin guardar aviso como respuesta.
+          const filesMsg =
+            filesReadSet.size > 0
+              ? `Revisé ${filesReadSet.size} archivo${filesReadSet.size === 1 ? '' : 's'}, pero el modelo no devolvió texto tras el reintento. Puedes volver a intentar.`
+              : 'El modelo no devolvió texto tras el reintento. Puedes volver a intentar.';
+          return buildFailure(
+            'empty_after_recovery',
+            filesMsg,
+            'empty_after_recovery',
+            'Segundo vacío tras la recuperación única.'
+          );
+        }
+        // Primer vacío recuperable: recuperación única sin añadir el mensaje vacío.
+        recoveryCount++;
+        phase = 'recovery';
+        ensureSynthesisInstruction();
+        continue;
+      }
+
+      case 'tools_out_of_phase': {
+        // Llamadas durante el cierre: no se ejecutan; se registra el incumplimiento.
+        if (hasText) {
+          return buildSuccess(
+            rawText,
+            'answered_partial',
+            'El modelo solicitó herramientas durante el cierre; se entrega el texto sin ejecutarlas.'
+          );
+        }
+        if (phase === 'recovery') {
+          return buildFailure(
+            'tools_out_of_phase',
+            'El modelo solicitó herramientas durante la recuperación y no aportó texto.',
+            'empty_after_recovery',
+            'Herramientas fuera de fase sin texto durante la recuperación.'
+          );
+        }
+        recoveryCount++;
+        phase = 'recovery';
+        ensureSynthesisInstruction();
+        continue;
+      }
+
+      case 'blocked':
+        return buildFailure(
+          'blocked',
+          rawText || 'El proveedor bloqueó la respuesta por filtro de contenido.',
+          'blocked',
+          'Respuesta bloqueada por filtro de contenido del proveedor.'
+        );
+
+      case 'protocol_error':
+        return buildFailure(
+          'protocol_error',
+          'Respuesta del proveedor sin opciones o sin mensaje.',
+          'protocol_error',
+          'Estructura de respuesta inválida (sin choices o sin message).'
+        );
     }
   }
-
-  return {
-    answer: 'Se alcanzó el límite de rondas de inspección sin respuesta final.',
-    trace: buildTrace(
-      'rounds_exhausted',
-      'Se agotaron las rondas de inspección sin respuesta final del modelo.'
-    ),
-  };
   } catch (err) {
     if (timedOut) {
       throw new Error('Tiempo de espera agotado al consultar el modelo.');

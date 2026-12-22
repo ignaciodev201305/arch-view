@@ -4,6 +4,7 @@ export {
   MAX_MEMORY_SUMMARY_CHARS,
   buildCompactMemoryUserPrompt,
   buildHarnessSystemPrompt,
+  buildSynthesisInstruction,
   compactMemorySystemPrompt,
 } from './prompts';
 export type { Locale } from '../i18n/types';
@@ -23,11 +24,15 @@ export type {
   HarnessChatTransport,
   HarnessClassificationInput,
   HarnessContext,
+  HarnessErrorInfo,
+  HarnessErrorKind,
+  HarnessFailure,
   HarnessFinishReason,
   HarnessHistoryItem,
   HarnessResponseClassification,
   HarnessResult,
   HarnessRole,
+  HarnessSuccess,
   HarnessToolExecutors,
   HarnessTurnOutcome,
   LlmChatMessage,

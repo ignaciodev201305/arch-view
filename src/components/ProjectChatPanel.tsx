@@ -39,6 +39,9 @@ interface ProjectChatPanelProps {
   knownPaths: string[];
   loading: boolean;
   error: string | null;
+  /** Traza temporal del último fallo tipado; no persistida, solo visible en sesión. */
+  failureTrace?: TurnTrace | null;
+  failedQuestion?: string | null;
   onChangeModel: (provider: "mistral" | "openrouter", model: string) => void;
   onSend: (question: string) => void;
   onCancel: () => void;
@@ -210,6 +213,18 @@ function TraceDrawer({
               </span>
             )}
           </div>
+
+          {trace.attempts?.map((attempt) => (
+            <div key={attempt.requestIndex} className="flex flex-wrap gap-x-2 font-mono text-[10px] text-zinc-400">
+              <span>#{attempt.requestIndex} {attempt.phase}</span>
+              <span>HTTP {attempt.httpStatus ?? "—"} · {attempt.finishReason}</span>
+              <span>{attempt.durationMs} ms</span>
+              <span>↑{attempt.promptTokens ?? "—"} ↓{attempt.completionTokens ?? "—"} tok</span>
+              {!attempt.hasText && !attempt.toolCallsRequested && (
+                <span className="text-amber-300">{t("chat.noText")}</span>
+              )}
+            </div>
+          ))}
 
           {trace.toolCalls.length > 0 && (
             <div className="space-y-1">
@@ -438,6 +453,8 @@ export default function ProjectChatPanel({
   knownPaths,
   loading,
   error,
+  failureTrace,
+  failedQuestion,
   onChangeModel,
   onSend,
   onCancel,
@@ -574,6 +591,9 @@ export default function ProjectChatPanel({
                 <p className="whitespace-pre-wrap break-words">{msg.content}</p>
               ) : (
                 <>
+                  {trace?.outcome === "answered_partial" && (
+                    <p className="mb-1 text-[11px] text-amber-300">{t("chat.partialAnswer")}</p>
+                  )}
                   <LinkedText
                     text={msg.content}
                     knownSet={knownSet}
@@ -595,7 +615,19 @@ export default function ProjectChatPanel({
 
         {error && (
           <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">
-            {error}
+            <p role="alert">{error}</p>
+            {failedQuestion && (
+              <button type="button" disabled={loading || !!input.trim()}
+                className="mt-1 underline underline-offset-2 disabled:opacity-50"
+                onClick={() => setInput(failedQuestion)}>
+                {t("chat.restoreQuestion")}
+              </button>
+            )}
+            {failureTrace && (
+              <div className="mt-1.5">
+                <TraceDrawer trace={failureTrace} onOpenFile={onOpenFile} />
+              </div>
+            )}
           </div>
         )}
       </div>

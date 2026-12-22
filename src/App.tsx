@@ -244,6 +244,8 @@ export default function App() {
             chatModel={chat.chatModel}
             chatLoading={chat.loading}
             chatError={chat.error}
+            chatFailureTrace={chat.failureTrace}
+            failedQuestion={chat.failedQuestion}
             busy={d.status !== "idle" && d.status !== "ready" && d.status !== "error"}
             onChangeChatModel={chat.setChatModelConfig}
             onSendChat={(q) => void chat.sendMessage(q)}

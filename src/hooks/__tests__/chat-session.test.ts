@@ -120,6 +120,7 @@ describe("sesión de chat por proyecto y generación", () => {
       transport,
     });
 
+    if (!result.ok) throw new Error(`Se esperaba éxito: ${result.error.message}`);
     expect(result.answer).toBe("Respuesta de B.");
     const sent = JSON.stringify(sentPayload);
     expect(sent).toContain("memoria de B");

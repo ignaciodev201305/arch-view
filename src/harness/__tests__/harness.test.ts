@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildHarnessSystemPrompt,
+  buildSynthesisInstruction,
   classifyResponse,
   compactConversationMemory,
   executeHarnessTool,
   normalizeFinishReason,
   runHarnessTurn,
   type HarnessContext,
+  type HarnessResult,
   type HarnessToolExecutors,
   type TurnTrace,
 } from '../index';
@@ -22,6 +24,61 @@ function makeContext(overrides: Partial<HarnessContext> = {}): HarnessContext {
       'src/main.ts': ['src/auth.ts'],
     },
     ...overrides,
+  };
+}
+
+/** Narrowing helper: falla la prueba si el resultado es un fallo tipado. */
+function expectSuccess(result: HarnessResult): Extract<HarnessResult, { ok: true }> {
+  if (!result.ok) {
+    throw new Error(`Se esperaba éxito, se recibió fallo ${result.error.kind}: ${result.error.message}`);
+  }
+  return result;
+}
+
+/** Narrowing helper: falla la prueba si el resultado es exitoso. */
+function expectFailure(result: HarnessResult): Extract<HarnessResult, { ok: false }> {
+  if (result.ok) {
+    throw new Error(`Se esperaba fallo, se recibió éxito: ${result.answer}`);
+  }
+  return result;
+}
+
+function makeToolCallResponse(
+  calls: Array<{ id: string; name: string; args: Record<string, unknown> }>,
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+): { status: number; body: string } {
+  return {
+    status: 200,
+    body: JSON.stringify({
+      choices: [
+        {
+          finish_reason: 'tool_calls',
+          message: {
+            content: null,
+            tool_calls: calls.map((c) => ({
+              id: c.id,
+              type: 'function',
+              function: { name: c.name, arguments: JSON.stringify(c.args) },
+            })),
+          },
+        },
+      ],
+      ...(usage ? { usage } : {}),
+    }),
+  };
+}
+
+function makeTextResponse(
+  content: string | null,
+  finishReason = 'stop',
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+): { status: number; body: string } {
+  return {
+    status: 200,
+    body: JSON.stringify({
+      choices: [{ finish_reason: finishReason, message: { content } }],
+      ...(usage ? { usage } : {}),
+    }),
   };
 }
 
@@ -147,51 +204,30 @@ describe('runHarnessTurn', () => {
 
     const transport = vi
       .fn()
-      .mockResolvedValueOnce({
-        status: 200,
-        body: JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: null,
-                tool_calls: [
-                  {
-                    id: 'call_1',
-                    type: 'function',
-                    function: {
-                      name: 'search_code',
-                      arguments: JSON.stringify({ query: 'login' }),
-                    },
-                  },
-                ],
-              },
-            },
-          ],
-          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
-        }),
-      })
-      .mockResolvedValueOnce({
-        status: 200,
-        body: JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: 'La función `login` está en `src/auth.ts:1`.',
-              },
-            },
-          ],
-          usage: { prompt_tokens: 140, completion_tokens: 30, total_tokens: 170 },
-        }),
-      });
+      .mockResolvedValueOnce(
+        makeToolCallResponse(
+          [{ id: 'call_1', name: 'search_code', args: { query: 'login' } }],
+          { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+        )
+      )
+      .mockResolvedValueOnce(
+        makeTextResponse('La función `login` está en `src/auth.ts:1`.', 'stop', {
+          prompt_tokens: 140,
+          completion_tokens: 30,
+          total_tokens: 170,
+        })
+      );
 
-    const result = await runHarnessTurn({
-      question: '¿Dónde está login?',
-      model: 'mistral-large-latest',
-      history: [],
-      context: makeContext(),
-      executors,
-      transport,
-    });
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: '¿Dónde está login?',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+      })
+    );
 
     expect(result.answer).toContain('src/auth.ts:1');
     expect(result.trace.rounds).toBe(2);
@@ -205,21 +241,18 @@ describe('runHarnessTurn', () => {
     const transport = vi
       .fn()
       .mockResolvedValueOnce({ status: 400, body: 'tools not supported' })
-      .mockResolvedValueOnce({
-        status: 200,
-        body: JSON.stringify({
-          choices: [{ message: { content: 'Respuesta directa.' } }],
-        }),
-      });
+      .mockResolvedValueOnce(makeTextResponse('Respuesta directa.'));
 
-    const result = await runHarnessTurn({
-      question: 'Resume el proyecto',
-      model: 'some-openrouter-model',
-      history: [],
-      context: makeContext(),
-      executors: { searchCode: vi.fn(), readFile: vi.fn() },
-      transport,
-    });
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Resume el proyecto',
+        model: 'some-openrouter-model',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
 
     expect(result.answer).toBe('Respuesta directa.');
     expect(result.trace.usedFallback).toBe(true);
@@ -252,28 +285,25 @@ describe('runHarnessTurn', () => {
     let sentMessages: Array<{ role: string; content: unknown }> = [];
     const transport = vi.fn().mockImplementation(async (payload: Record<string, unknown>) => {
       sentMessages = payload.messages as Array<{ role: string; content: unknown }>;
-      return {
-        status: 200,
-        body: JSON.stringify({
-          choices: [{ message: { content: 'Respuesta saneada.' } }],
-        }),
-      };
+      return makeTextResponse('Respuesta saneada.');
     });
 
-    const result = await runHarnessTurn({
-      question: 'pregunta nueva',
-      model: 'mistral-large-latest',
-      history: [
-        { role: 'user', content: 'primer mensaje' },
-        { role: 'user', content: 'segundo mensaje consecutivo' },
-        { role: 'assistant', content: 'respuesta intermedia' },
-        { role: 'user', content: 'tercer mensaje' },
-        { role: 'user', content: 'cuarto mensaje final del historial' },
-      ],
-      context: makeContext(),
-      executors: { searchCode: vi.fn(), readFile: vi.fn() },
-      transport,
-    });
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'pregunta nueva',
+        model: 'mistral-large-latest',
+        history: [
+          { role: 'user', content: 'primer mensaje' },
+          { role: 'user', content: 'segundo mensaje consecutivo' },
+          { role: 'assistant', content: 'respuesta intermedia' },
+          { role: 'user', content: 'tercer mensaje' },
+          { role: 'user', content: 'cuarto mensaje final del historial' },
+        ],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
 
     expect(result.answer).toBe('Respuesta saneada.');
     const roles = sentMessages.map((message) => message.role);
@@ -285,7 +315,7 @@ describe('runHarnessTurn', () => {
     expect(sentMessages[3].content).toBe('pregunta nueva');
   });
 
-  it('no dispara el fallback sin tools si HTTP 422 ocurre en ronda 2', async () => {
+  it('HTTP 422 en ronda 2 devuelve fallo tipado http_error sin fallback', async () => {
     const executors: HarnessToolExecutors = {
       searchCode: vi.fn().mockResolvedValue([
         { path: 'src/auth.ts', line: 1, text: 'export function login() {}' },
@@ -294,32 +324,13 @@ describe('runHarnessTurn', () => {
     };
     const transport = vi
       .fn()
-      .mockResolvedValueOnce({
-        status: 200,
-        body: JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: null,
-                tool_calls: [
-                  {
-                    id: 'call_1',
-                    type: 'function',
-                    function: {
-                      name: 'search_code',
-                      arguments: JSON.stringify({ query: 'login' }),
-                    },
-                  },
-                ],
-              },
-            },
-          ],
-        }),
-      })
+      .mockResolvedValueOnce(
+        makeToolCallResponse([{ id: 'call_1', name: 'search_code', args: { query: 'login' } }])
+      )
       .mockResolvedValueOnce({ status: 422, body: 'unprocessable en ronda 2' });
 
-    await expect(
-      runHarnessTurn({
+    const result = expectFailure(
+      await runHarnessTurn({
         question: '¿Dónde está login?',
         model: 'mistral-large-latest',
         history: [],
@@ -327,7 +338,11 @@ describe('runHarnessTurn', () => {
         executors,
         transport,
       })
-    ).rejects.toThrow('HTTP 422');
+    );
+
+    expect(result.error.kind).toBe('http_error');
+    expect(result.error.message).toContain('HTTP 422');
+    expect(result.trace.usedFallback).toBe(false);
     expect(transport).toHaveBeenCalledTimes(2);
   });
 
@@ -342,50 +357,28 @@ describe('runHarnessTurn', () => {
       [];
     const transport = vi
       .fn()
-      .mockImplementationOnce(async () => ({
-        status: 200,
-        body: JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: null,
-                tool_calls: [
-                  {
-                    id: 'call_1',
-                    type: 'function',
-                    function: {
-                      name: 'search_code',
-                      arguments: JSON.stringify({ query: 'login' }),
-                    },
-                  },
-                ],
-              },
-            },
-          ],
-        }),
-      }))
+      .mockImplementationOnce(async () =>
+        makeToolCallResponse([{ id: 'call_1', name: 'search_code', args: { query: 'login' } }])
+      )
       .mockImplementationOnce(async (payload: Record<string, unknown>) => {
         secondPayloadMessages = payload.messages as Array<{
           role: string;
           content: unknown;
           tool_calls?: unknown;
         }>;
-        return {
-          status: 200,
-          body: JSON.stringify({
-            choices: [{ message: { content: 'Respuesta final.' } }],
-          }),
-        };
+        return makeTextResponse('Respuesta final.');
       });
 
-    const result = await runHarnessTurn({
-      question: '¿Dónde está login?',
-      model: 'mistral-large-latest',
-      history: [],
-      context: makeContext(),
-      executors,
-      transport,
-    });
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: '¿Dónde está login?',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+      })
+    );
 
     expect(result.answer).toBe('Respuesta final.');
     const assistantMessage = secondPayloadMessages.find(
@@ -399,22 +392,19 @@ describe('runHarnessTurn', () => {
     let sentTools: Array<{ function: { name: string } }> = [];
     const transport = vi.fn().mockImplementation(async (payload: Record<string, unknown>) => {
       sentTools = (payload.tools ?? []) as Array<{ function: { name: string } }>;
-      return {
-        status: 200,
-        body: JSON.stringify({
-          choices: [{ message: { content: 'Respuesta sin referencias.' } }],
-        }),
-      };
+      return makeTextResponse('Respuesta sin referencias.');
     });
 
-    const result = await runHarnessTurn({
-      question: 'Resume el proyecto',
-      model: 'mistral-large-latest',
-      history: [],
-      context: makeContext({ referencesByFile: {} }),
-      executors: { searchCode: vi.fn(), readFile: vi.fn() },
-      transport,
-    });
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Resume el proyecto',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext({ referencesByFile: {} }),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
 
     expect(result.answer).toBe('Respuesta sin referencias.');
     const toolNames = sentTools.map((tool) => tool.function.name);
@@ -465,12 +455,9 @@ describe('runHarnessTurn', () => {
     expect(prompt).toContain('MEMORIA COMPACTA DE TURNOS ANTERIORES');
     expect(prompt).toContain('auth vive en src/auth.ts');
 
-    const transport = vi.fn().mockResolvedValue({
-      status: 200,
-      body: JSON.stringify({
-        choices: [{ message: { content: '- login en src/auth.ts\n- DB en SQLite' } }],
-      }),
-    });
+    const transport = vi.fn().mockResolvedValue(
+      makeTextResponse('- login en src/auth.ts\n- DB en SQLite')
+    );
     const summary = await compactConversationMemory({
       previousSummary: '- login en src/auth.ts',
       messagesToCompact: [
@@ -626,39 +613,19 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
     };
     const transport = vi
       .fn()
-      .mockResolvedValueOnce({
-        status: 200,
-        body: JSON.stringify({
-          choices: [
-            {
-              finish_reason: 'tool_calls',
-              message: {
-                content: null,
-                tool_calls: [
-                  {
-                    id: 'call_1',
-                    type: 'function',
-                    function: { name: 'search_code', arguments: '{"query":"login"}' },
-                  },
-                ],
-              },
-            },
-          ],
-          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
-        }),
-      })
-      .mockResolvedValueOnce({
-        status: 200,
-        body: JSON.stringify({
-          choices: [
-            {
-              finish_reason: 'stop',
-              message: { content: 'La función está en `src/auth.ts:1`.' },
-            },
-          ],
-          usage: { prompt_tokens: 140, completion_tokens: 30, total_tokens: 170 },
-        }),
-      });
+      .mockResolvedValueOnce(
+        makeToolCallResponse(
+          [{ id: 'call_1', name: 'search_code', args: { query: 'login' } }],
+          { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+        )
+      )
+      .mockResolvedValueOnce(
+        makeTextResponse('La función está en `src/auth.ts:1`.', 'stop', {
+          prompt_tokens: 140,
+          completion_tokens: 30,
+          total_tokens: 170,
+        })
+      );
 
     const result = await runHarnessTurn({
       question: '¿Dónde está login?',
@@ -672,7 +639,6 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
     const attempts = result.trace.attempts;
     expect(attempts).toHaveLength(2);
 
-    // Primer envío: investigation, con tool_calls
     expect(attempts![0].phase).toBe('investigation');
     expect(attempts![0].requestIndex).toBe(1);
     expect(attempts![0].round).toBe(1);
@@ -684,7 +650,6 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
     expect(attempts![0].promptTokens).toBe(100);
     expect(attempts![0].completionTokens).toBe(20);
 
-    // Segundo envío: investigation (ronda 2 con tools), texto final
     expect(attempts![1].phase).toBe('investigation');
     expect(attempts![1].requestIndex).toBe(2);
     expect(attempts![1].round).toBe(2);
@@ -703,7 +668,6 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
       status: 200,
       body: JSON.stringify({
         choices: [{ finish_reason: 'stop', message: { content: 'Respuesta sin usage.' } }],
-        // Sin bloque usage: los tokens deben quedar en null, no en 0
       }),
     });
 
@@ -719,7 +683,6 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
     expect(result.trace.attempts).toHaveLength(1);
     expect(result.trace.attempts![0].promptTokens).toBeNull();
     expect(result.trace.attempts![0].completionTokens).toBeNull();
-    // Los agregados existentes siguen en 0 (comportamiento previo)
     expect(result.trace.promptTokens).toBe(0);
     expect(result.trace.totalTokens).toBe(0);
   });
@@ -728,12 +691,7 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
     const transport = vi
       .fn()
       .mockResolvedValueOnce({ status: 400, body: 'tools not supported' })
-      .mockResolvedValueOnce({
-        status: 200,
-        body: JSON.stringify({
-          choices: [{ finish_reason: 'stop', message: { content: 'Respuesta directa.' } }],
-        }),
-      });
+      .mockResolvedValueOnce(makeTextResponse('Respuesta directa.'));
 
     const result = await runHarnessTurn({
       question: 'Resume el proyecto',
@@ -746,48 +704,17 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
 
     expect(result.trace.usedFallback).toBe(true);
     expect(result.trace.attempts).toHaveLength(2);
-    // Primer intento: investigation rechazado con HTTP 400
     expect(result.trace.attempts![0].phase).toBe('investigation');
     expect(result.trace.attempts![0].httpStatus).toBe(400);
-    // Segundo intento: fallback sin tools
     expect(result.trace.attempts![1].phase).toBe('fallback');
     expect(result.trace.attempts![1].httpStatus).toBe(200);
     expect(result.trace.attempts![1].hasText).toBe(true);
   });
 
-  it('clasifica respuesta vacía como empty_response sin contaminar el resultado', async () => {
-    const transport = vi.fn().mockResolvedValueOnce({
-      status: 200,
-      body: JSON.stringify({
-        choices: [{ finish_reason: 'stop', message: { content: '   ' } }],
-      }),
-    });
-
-    const result = await runHarnessTurn({
-      question: 'Hola',
-      model: 'mistral-large-latest',
-      history: [],
-      context: makeContext(),
-      executors: { searchCode: vi.fn(), readFile: vi.fn() },
-      transport,
-    });
-
-    // Fase 1: el comportamiento legado se conserva (texto de aviso como answer),
-    // pero la traza ahora clasifica el resultado como empty_response.
-    expect(result.trace.outcome).toBe('empty_response');
-    expect(result.trace.attempts![0].hasText).toBe(false);
-    expect(result.trace.attempts![0].finishReason).toBe('stop');
-  });
-
   it('marca answered_partial cuando finish_reason es length con texto', async () => {
-    const transport = vi.fn().mockResolvedValueOnce({
-      status: 200,
-      body: JSON.stringify({
-        choices: [
-          { finish_reason: 'length', message: { content: 'Respuesta truncada por longitud.' } },
-        ],
-      }),
-    });
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(makeTextResponse('Respuesta truncada por longitud.', 'length'));
 
     const result = await runHarnessTurn({
       question: 'Explica todo',
@@ -803,29 +730,7 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
     expect(result.trace.closeCause).toContain('parcial');
   });
 
-  it('clasifica content_filter como blocked', async () => {
-    const transport = vi.fn().mockResolvedValueOnce({
-      status: 200,
-      body: JSON.stringify({
-        choices: [{ finish_reason: 'content_filter', message: { content: null } }],
-      }),
-    });
-
-    const result = await runHarnessTurn({
-      question: 'Algo sensibile',
-      model: 'mistral-large-latest',
-      history: [],
-      context: makeContext(),
-      executors: { searchCode: vi.fn(), readFile: vi.fn() },
-      transport,
-    });
-
-    expect(result.trace.outcome).toBe('blocked');
-    expect(result.trace.attempts![0].finishReason).toBe('content_filter');
-  });
-
   it('las trazas antiguas sin campos nuevos siguen abriendo (compatibilidad)', () => {
-    // Una traza persistida antes de la Fase 1 no tiene attempts/outcome/closeCause/recoveryCount.
     const legacyTraceJson = JSON.stringify({
       model: 'mistral-large-latest',
       rounds: 2,
@@ -844,7 +749,6 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
     expect(parsed.outcome).toBeUndefined();
     expect(parsed.closeCause).toBeUndefined();
     expect(parsed.recoveryCount).toBeUndefined();
-    // Y una traza nueva con los campos opcionales también serializa bien.
     const newTrace: TurnTrace = {
       ...parsed,
       attempts: [],
@@ -856,15 +760,200 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
     expect(roundTripped.outcome).toBe('answered');
     expect(roundTripped.attempts).toEqual([]);
   });
+});
 
-  it('registra rounds_exhausted cuando se agotan las rondas sin respuesta', async () => {
-    // maxRounds=1: ronda 1 con tools (pide herramienta), ronda 2 sin tools (vacía)
+// ---------------------------------------------------------------------------
+// Fase 2 · Síntesis bilingüe, recuperación única y fallos tipados
+// ---------------------------------------------------------------------------
+
+describe('buildSynthesisInstruction', () => {
+  it('devuelve la instrucción en español por defecto', () => {
+    const instruction = buildSynthesisInstruction('es');
+    expect(instruction).toContain('Responde ahora a la pregunta original');
+    expect(instruction).toContain('No solicites más herramientas');
+  });
+
+  it('devuelve la instrucción en inglés para locale en', () => {
+    const instruction = buildSynthesisInstruction('en');
+    expect(instruction).toContain('Answer the original question now');
+    expect(instruction).toContain('Do not request more tools');
+  });
+});
+
+describe('runHarnessTurn · síntesis y recuperación (Fase 2)', () => {
+  it('agrega la instrucción de síntesis al agotar rondas y cierra sin herramientas', async () => {
     const executors: HarnessToolExecutors = {
-      searchCode: vi.fn().mockResolvedValue([
-        { path: 'src/auth.ts', line: 1, text: 'x' },
-      ]),
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
       readFile: vi.fn(),
     };
+    const payloads: Array<Record<string, unknown>> = [];
+    const transport = vi.fn().mockImplementation(async (payload: Record<string, unknown>) => {
+      payloads.push(payload);
+      // ronda 1: tool call; síntesis: texto final
+      if (payloads.length === 1) {
+        return makeToolCallResponse([{ id: 'c1', name: 'search_code', args: { query: 'x' } }]);
+      }
+      return makeTextResponse('Conclusión de síntesis.');
+    });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Investiga y resume',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+        maxRounds: 1,
+      })
+    );
+
+    expect(result.answer).toBe('Conclusión de síntesis.');
+    // La síntesis se envió sin herramientas
+    expect(payloads[1]).not.toHaveProperty('tools');
+    // El system prompt de la síntesis incluye la instrucción de cierre
+    const systemMsg = (payloads[1].messages as Array<{ role: string; content: string }>)[0];
+    expect(systemMsg.content).toContain('Responde ahora a la pregunta original');
+    // La instrucción solo se добав una vez
+    expect(systemMsg.content.split('Responde ahora').length - 1).toBe(1);
+  });
+
+  it('recuperación única: primer vacío → reintento de cierre → texto recuperado', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(makeTextResponse('   ')) // vacío en investigación
+      .mockResolvedValueOnce(makeTextResponse('Respuesta recuperada tras el reintento.'));
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Hola',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
+
+    expect(result.answer).toBe('Respuesta recuperada tras el reintento.');
+    expect(result.trace.recoveryCount).toBe(1);
+    expect(result.trace.outcome).toBe('answered');
+    expect(result.trace.attempts).toHaveLength(2);
+    // El segundo envío es de recuperación, sin herramientas
+    expect(result.trace.attempts![1].phase).toBe('recovery');
+    // El mensaje vacío no se añadió al historial: solo hay system + user
+    const recoveryPayload = transport.mock.calls[1][0] as Record<string, unknown>;
+    const recoveryMessages = recoveryPayload.messages as Array<{ role: string }>;
+    expect(recoveryMessages.filter((m) => m.role === 'assistant')).toHaveLength(0);
+  });
+
+  it('dos vacíos consecutivos → fallo tipado empty_after_recovery con conteo de archivos', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn().mockResolvedValue('contenido del archivo'),
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeToolCallResponse([{ id: 'c1', name: 'read_file', args: { path: 'src/auth.ts' } }])
+      )
+      .mockResolvedValueOnce(makeTextResponse(null)) // síntesis vacía
+      .mockResolvedValueOnce(makeTextResponse('')) // recuperación vacía
+      .mockResolvedValueOnce(makeTextResponse(null)); // por si acaso
+
+    const result = expectFailure(
+      await runHarnessTurn({
+        question: 'Investiga',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+        maxRounds: 1,
+      })
+    );
+
+    expect(result.error.kind).toBe('empty_after_recovery');
+    expect(result.error.message).toContain('Revisé 1 archivo');
+    expect(result.error.message).toContain('no devolvió texto tras el reintento');
+    expect(result.trace.recoveryCount).toBe(1);
+    expect(result.trace.outcome).toBe('empty_after_recovery');
+  });
+
+  it('dos vacíos sin archivos omiten la frase de conteo', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(makeTextResponse(null))
+      .mockResolvedValueOnce(makeTextResponse(''));
+
+    const result = expectFailure(
+      await runHarnessTurn({
+        question: 'Hola',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
+
+    expect(result.error.kind).toBe('empty_after_recovery');
+    expect(result.error.message).not.toContain('Revisé');
+    expect(result.error.message).toContain('no devolvió texto tras el reintento');
+  });
+
+  it('herramientas durante el cierre con texto → respuesta parcial sin ejecutar', async () => {
+    const executors: HarnessToolExecutors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeToolCallResponse([{ id: 'c1', name: 'search_code', args: { query: 'x' } }])
+      )
+      // En síntesis (sin tools), el modelo pide otra herramienta PERO aporta texto
+      .mockResolvedValueOnce({
+        status: 200,
+        body: JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                content: 'Texto parcial con hallazgo.',
+                tool_calls: [
+                  {
+                    id: 'c2',
+                    type: 'function',
+                    function: { name: 'search_code', arguments: '{"query":"y"}' },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Investiga',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors,
+        transport,
+        maxRounds: 1,
+      })
+    );
+
+    expect(result.answer).toBe('Texto parcial con hallazgo.');
+    expect(result.trace.outcome).toBe('answered_partial');
+    // La herramienta fuera de fase NO se ejecutó
+    expect(executors.searchCode).toHaveBeenCalledTimes(1);
+    expect(result.trace.toolCalls).toHaveLength(1);
+  });
+
+  it('herramientas durante el cierre sin texto → recuperación única', async () => {
     const transport = vi
       .fn()
       .mockResolvedValueOnce({
@@ -887,29 +976,161 @@ describe('runHarnessTurn · diagnóstico de intentos', () => {
           ],
         }),
       })
-      .mockResolvedValueOnce({
-        status: 200,
-        body: JSON.stringify({
-          choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [
-            { id: 'c2', type: 'function', function: { name: 'search_code', arguments: '{"query":"y"}' } },
-          ] } }],
-        }),
-      });
+      .mockResolvedValueOnce(makeTextResponse('Respuesta de recuperación.'));
 
-    const result = await runHarnessTurn({
-      question: 'Investiga',
-      model: 'mistral-large-latest',
-      history: [],
-      context: makeContext(),
-      executors,
-      transport,
-      maxRounds: 1,
+    // maxRounds=0 fuerza que la primera petición ya sea de síntesis (sin tools)
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Investiga',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+        maxRounds: 0,
+      })
+    );
+
+    expect(result.answer).toBe('Respuesta de recuperación.');
+    expect(result.trace.recoveryCount).toBe(1);
+  });
+
+  it('content_filter devuelve fallo tipado blocked', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(makeTextResponse(null, 'content_filter'));
+
+    const result = expectFailure(
+      await runHarnessTurn({
+        question: 'Algo sensibile',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
+
+    expect(result.error.kind).toBe('blocked');
+    expect(result.trace.outcome).toBe('blocked');
+    expect(result.trace.attempts![0].finishReason).toBe('content_filter');
+  });
+
+  it('JSON inválido devuelve fallo tipado protocol_error differentiated del vacío', async () => {
+    const transport = vi.fn().mockResolvedValueOnce({
+      status: 200,
+      body: 'esto no es JSON {{{',
     });
 
-    // Con maxRounds=1 el loop hace 2 iteraciones; en la segunda no hay tools
-    // permitidos, así que los tool_calls se ignoran y se devuelve el aviso legado.
-    // La traza debe reflejar los intentos registrados.
-    expect(result.trace.attempts!.length).toBeGreaterThanOrEqual(1);
-    expect(result.trace.outcome).toBeDefined();
+    const result = expectFailure(
+      await runHarnessTurn({
+        question: 'Hola',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
+
+    expect(result.error.kind).toBe('protocol_error');
+    expect(result.error.message).toContain('JSON inválida');
+    expect(result.trace.outcome).toBe('protocol_error');
+  });
+
+  it('respuesta sin choices devuelve fallo tipado protocol_error', async () => {
+    const transport = vi.fn().mockResolvedValueOnce({
+      status: 200,
+      body: JSON.stringify({ choices: [] }),
+    });
+
+    const result = expectFailure(
+      await runHarnessTurn({
+        question: 'Hola',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
+
+    expect(result.error.kind).toBe('protocol_error');
+    expect(result.trace.outcome).toBe('protocol_error');
+  });
+
+  it('HTTP 500 devuelve fallo tipado http_error (no activa fallback)', async () => {
+    const transport = vi.fn().mockResolvedValueOnce({
+      status: 500,
+      body: 'internal server error',
+    });
+
+    const result = expectFailure(
+      await runHarnessTurn({
+        question: 'Hola',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
+
+    expect(result.error.kind).toBe('http_error');
+    expect(result.error.message).toContain('HTTP 500');
+    expect(result.trace.usedFallback).toBe(false);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it('el fallback por HTTP 400 incluye la instrucción de cierre en el system prompt', async () => {
+    const payloads: Array<Record<string, unknown>> = [];
+    const transport = vi.fn().mockImplementation(async (payload: Record<string, unknown>) => {
+      payloads.push(payload);
+      if (payloads.length === 1) {
+        return { status: 400, body: 'tools not supported' };
+      }
+      return makeTextResponse('Respuesta directa con cierre.');
+    });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Resume',
+        model: 'modelo-simulado',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
+
+    expect(result.answer).toBe('Respuesta directa con cierre.');
+    expect(result.trace.usedFallback).toBe(true);
+    // El payload del fallback (segundo envío) lleva la instrucción de síntesis
+    const fallbackSystem = (payloads[1].messages as Array<{ role: string; content: string }>)[0];
+    expect(fallbackSystem.content).toContain('Responde ahora a la pregunta original');
+  });
+
+  it('la respuesta directa en ronda 1 no lleva instrucción de síntesis', async () => {
+    const payloads: Array<Record<string, unknown>> = [];
+    const transport = vi.fn().mockImplementation(async (payload: Record<string, unknown>) => {
+      payloads.push(payload);
+      return makeTextResponse('Respuesta inmediata.');
+    });
+
+    const result = expectSuccess(
+      await runHarnessTurn({
+        question: 'Hola',
+        model: 'mistral-large-latest',
+        history: [],
+        context: makeContext(),
+        executors: { searchCode: vi.fn(), readFile: vi.fn() },
+        transport,
+      })
+    );
+
+    expect(result.answer).toBe('Respuesta inmediata.');
+    expect(transport).toHaveBeenCalledTimes(1);
+    const systemMsg = (payloads[0].messages as Array<{ role: string; content: string }>)[0];
+    expect(systemMsg.content).not.toContain('Responde ahora a la pregunta original');
   });
 });

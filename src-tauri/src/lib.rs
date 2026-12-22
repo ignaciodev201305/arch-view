@@ -17,8 +17,8 @@ use cache_maintenance::{
     CacheDiffReport, CacheOperation, CacheStatusReport, SaveRequest, ValidationReport,
 };
 use models::{
-    AppConfig, CachedDiagram, ChatMemoryRecord, ChatMessageRecord, ChatStateRecord, CodeSearchHit,
-    ProjectScan, ProjectSummary, SequenceFlowRecord, SubsystemWiki,
+    AppConfig, CachedDiagram, ChatFailureRecord, ChatMemoryRecord, ChatMessageRecord,
+    ChatStateRecord, CodeSearchHit, ProjectScan, ProjectSummary, SequenceFlowRecord, SubsystemWiki,
 };
 
 fn lock_conn<'a>(
@@ -529,6 +529,24 @@ fn chat_append(
 }
 
 #[tauri::command]
+fn chat_failure_append(
+    item: ChatFailureRecord,
+    state: State<'_, DbState>,
+) -> Result<ChatFailureRecord, String> {
+    let conn = lock_conn(&state)?;
+    cache::append_chat_failure(&conn, &item)
+}
+
+#[tauri::command]
+fn chat_failure_list(
+    project_path: String,
+    state: State<'_, DbState>,
+) -> Result<Vec<ChatFailureRecord>, String> {
+    let conn = lock_conn(&state)?;
+    cache::list_chat_failures(&conn, &project_path)
+}
+
+#[tauri::command]
 fn chat_clear(project_path: String, state: State<'_, DbState>) -> Result<i64, String> {
     let conn = lock_conn(&state)?;
     cache::clear_chat_messages(&conn, &project_path)
@@ -592,6 +610,8 @@ pub fn run() {
             chat_state_get,
             chat_generation_get,
             chat_append,
+            chat_failure_append,
+            chat_failure_list,
             chat_clear,
             chat_memory_get,
             chat_memory_set

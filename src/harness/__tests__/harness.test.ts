@@ -5,6 +5,7 @@ import {
   classifyResponse,
   compactConversationMemory,
   executeHarnessTool,
+  normalizeAssistantContent,
   normalizeFinishReason,
   runHarnessTurn,
   type HarnessContext,
@@ -78,6 +79,19 @@ function makeTextResponse(
     body: JSON.stringify({
       choices: [{ finish_reason: finishReason, message: { content } }],
       ...(usage ? { usage } : {}),
+    }),
+  };
+}
+
+/** Respuesta cruda con un `message` arbitrario (bloques, campos de razonamiento…). */
+function makeRawResponse(
+  message: Record<string, unknown>,
+  finishReason = 'stop'
+): { status: number; body: string } {
+  return {
+    status: 200,
+    body: JSON.stringify({
+      choices: [{ finish_reason: finishReason, message }],
     }),
   };
 }
@@ -527,7 +541,7 @@ describe('classifyResponse', () => {
     ).toBe('tool_calls');
   });
 
-  it('mensaje válido sin texto ni acciones → empty', () => {
+  it('mensaje válido sin texto ni acciones → provider_empty', () => {
     expect(
       classifyResponse({
         hasChoice: true,
@@ -537,10 +551,10 @@ describe('classifyResponse', () => {
         toolsAllowed: true,
         finishReason: 'stop',
       })
-    ).toBe('empty');
+    ).toBe('provider_empty');
   });
 
-  it('corte por longitud sin texto → empty (recuperable)', () => {
+  it('corte por longitud sin texto → provider_empty (recuperable)', () => {
     expect(
       classifyResponse({
         hasChoice: true,
@@ -550,7 +564,7 @@ describe('classifyResponse', () => {
         toolsAllowed: true,
         finishReason: 'length',
       })
-    ).toBe('empty');
+    ).toBe('provider_empty');
   });
 
   it('llamadas durante el cierre → tools_out_of_phase', () => {
@@ -1436,7 +1450,9 @@ describe('límites y respuestas inesperadas del proveedor', () => {
   const base = { question: 'consulta', model: 'demo', history: [], context: makeContext() };
   const tool = makeToolCallResponse([{ id: 'a', name: 'search_code', args: { query: 'demo' } }]);
 
-  it.each([null, { choices: [{ message: null }] }, { choices: [{ message: { content: [] } }] },
+  // `content: []` ya no es protocol_error: es provider_empty recuperable
+  // (ver la matriz del plan chat-reasoning más abajo).
+  it.each([null, { choices: [{ message: null }] },
     { choices: [{ message: { tool_calls: [null] } }] }])('rechaza una estructura no válida %#', async body => {
     const transport = vi.fn().mockResolvedValue({ status: 200, body: JSON.stringify(body) });
     const result = expectFailure(await runHarnessTurn({ ...base, transport }));
@@ -1481,5 +1497,263 @@ describe('límites y respuestas inesperadas del proveedor', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Plan chat-reasoning · Fase 1: contrato de respuesta y observabilidad
+// ---------------------------------------------------------------------------
+
+describe('normalizeAssistantContent', () => {
+  it('extrae el texto visible de bloques y nunca el razonamiento', () => {
+    const normalized = normalizeAssistantContent({
+      content: [
+        { type: 'thinking', thinking: 'razonamiento privado del modelo' },
+        { type: 'text', text: 'Respuesta visible.' },
+      ],
+    });
+    expect(normalized.text).toBe('Respuesta visible.');
+    expect(normalized.text).not.toContain('razonamiento privado');
+    expect(normalized.reasoningPresent).toBe(true);
+    expect(normalized.contentShape).toBe('array');
+  });
+
+  it('marca reasoning_only cuando solo hay un campo de razonamiento separado', () => {
+    const normalized = normalizeAssistantContent({
+      content: '',
+      reasoning_content: 'pensando en voz alta',
+    });
+    expect(normalized.text).toBe('');
+    expect(normalized.reasoningPresent).toBe(true);
+    expect(normalized.contentShape).toBe('reasoning_only');
+  });
+
+  it('distingue cadena vacía, cadena con texto y forma desconocida', () => {
+    expect(normalizeAssistantContent({ content: '  ' }).contentShape).toBe('string_empty');
+    expect(normalizeAssistantContent({ content: 'hola' }).contentShape).toBe('string_text');
+    expect(normalizeAssistantContent({ content: 42 }).contentShape).toBe('unknown');
+    expect(normalizeAssistantContent(null).contentShape).toBe('unknown');
+  });
+});
+
+describe('runHarnessTurn · modelos de razonamiento (plan chat-reasoning)', () => {
+  const baseOptions = {
+    question: 'Explica el módulo',
+    model: 'modelo-razonamiento',
+    history: [],
+    context: makeContext(),
+    executors: { searchCode: vi.fn(), readFile: vi.fn() },
+  };
+
+  it('un arreglo de bloques de texto produce respuesta sin recuperación', async () => {
+    const transport = vi.fn().mockResolvedValueOnce(
+      makeRawResponse({
+        content: [
+          { type: 'text', text: 'Hola desde ' },
+          { type: 'output_text', text: 'los bloques.' },
+        ],
+      })
+    );
+
+    const result = expectSuccess(await runHarnessTurn({ ...baseOptions, transport }));
+
+    expect(result.answer).toBe('Hola desde los bloques.');
+    expect(result.trace.recoveryCount).toBe(0);
+    expect(result.trace.attempts![0].contentShape).toBe('array');
+    expect(result.trace.attempts![0].reasoningPresent).toBe(false);
+    expect(result.trace.attempts![0].contentLength).toBe(result.answer.length);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it('arreglo solo con razonamiento → reasoning_only y recuperación sin exponerlo', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeRawResponse({
+          content: [{ type: 'reasoning', text: 'secreto-razonamiento-123' }],
+        })
+      )
+      .mockResolvedValueOnce(makeTextResponse('Respuesta recuperada.'));
+
+    const result = expectSuccess(await runHarnessTurn({ ...baseOptions, transport }));
+
+    expect(result.answer).toBe('Respuesta recuperada.');
+    expect(result.answer).not.toContain('secreto-razonamiento-123');
+    expect(result.trace.outcome).toBe('recovered');
+    expect(result.trace.attempts![0].contentShape).toBe('reasoning_only');
+    expect(result.trace.attempts![0].reasoningPresent).toBe(true);
+    expect(result.trace.attempts![0].finishReason).toBe('stop');
+
+    // La recuperación usa un contrato distinto: contexto reducido y sin herramientas
+    const recoveryPayload = transport.mock.calls[1][0] as Record<string, unknown>;
+    const recoveryMessages = recoveryPayload.messages as Array<{ role: string; content: string }>;
+    expect(recoveryPayload).not.toHaveProperty('tools');
+    expect(recoveryMessages).toHaveLength(2);
+    expect(recoveryMessages[0].content).toContain('texto final');
+    expect(recoveryMessages[1].content).toContain('Explica el módulo');
+    expect(recoveryMessages[1].content).toContain('Evidencia');
+  });
+
+  it('campo de razonamiento separado con cadena vacía → provider_empty recuperable', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeRawResponse({ content: '', reasoning_content: 'pensando' })
+      )
+      .mockResolvedValueOnce(makeTextResponse('Texto tras el reintento.'));
+
+    const result = expectSuccess(await runHarnessTurn({ ...baseOptions, transport }));
+
+    expect(result.answer).toBe('Texto tras el reintento.');
+    expect(result.trace.attempts![0].contentShape).toBe('reasoning_only');
+    expect(result.trace.attempts![0].reasoningPresent).toBe(true);
+  });
+
+  it('cadena vacía con stop → provider_empty (string_empty) y un reintento', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(makeTextResponse('', 'stop', {
+        prompt_tokens: 10,
+        completion_tokens: 134,
+        total_tokens: 144,
+      }))
+      .mockResolvedValueOnce(makeTextResponse('Respuesta al segundo intento.'));
+
+    const result = expectSuccess(await runHarnessTurn({ ...baseOptions, transport }));
+
+    expect(result.trace.attempts![0].contentShape).toBe('string_empty');
+    expect(result.trace.attempts![0].reasoningPresent).toBe(false);
+    expect(result.trace.attempts![0].completionTokens).toBe(134);
+    expect(result.trace.recoveryCount).toBe(1);
+  });
+
+  it('arreglo vacío → sin texto visible, recuperable (no error de protocolo)', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(makeRawResponse({ content: [] }))
+      .mockResolvedValueOnce(makeTextResponse('Respuesta tras el arreglo vacío.'));
+
+    const result = expectSuccess(await runHarnessTurn({ ...baseOptions, transport }));
+
+    expect(result.answer).toBe('Respuesta tras el arreglo vacío.');
+    expect(result.trace.attempts![0].contentShape).toBe('array');
+  });
+
+  it('dos fallos consecutivos entregan fallback determinista con evidencia y sin razonamiento', async () => {
+    const executors = {
+      searchCode: vi.fn(),
+      readFile: vi.fn().mockResolvedValue('contenido leído'),
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeToolCallResponse([{ id: 'c1', name: 'read_file', args: { path: 'src/auth.ts' } }])
+      )
+      .mockResolvedValueOnce(makeTextResponse(null))
+      .mockResolvedValueOnce(
+        makeRawResponse({
+          content: [{ type: 'thinking', thinking: 'secreto-razonamiento-999' }],
+        })
+      );
+
+    const result = expectFailure(
+      await runHarnessTurn({
+        ...baseOptions,
+        executors,
+        transport,
+        maxRounds: 1,
+      })
+    );
+
+    expect(result.error.kind).toBe('empty_after_recovery');
+    expect(result.error.message).toContain('Revisé 1 archivo');
+    expect(result.error.message).toContain('src/auth.ts');
+    expect(result.error.message).toContain('read_file');
+    expect(result.error.message).toContain('reasoning_only');
+    expect(result.error.message).not.toContain('secreto-razonamiento-999');
+    expect(result.error.message).not.toContain('contenido leído');
+  });
+
+  // Matriz simulada por modelo: el mismo contrato de respuesta aplica sin
+  // reglas por nombre de modelo (DeepSeek, GLM y un control sin razonamiento).
+  it.each(['deepseek-v4-1-flash-1017', 'glm-5.4', 'mistral-large-latest'])(
+    '%s normaliza bloques de texto y de razonamiento igual que los demás',
+    async (model) => {
+      const transport = vi.fn().mockResolvedValueOnce(
+        makeRawResponse({
+          content: [
+            { type: 'reasoning', text: 'razonamiento interno no visible' },
+            { type: 'text', text: 'Respuesta visible del modelo.' },
+          ],
+        })
+      );
+
+      const result = expectSuccess(
+        await runHarnessTurn({ ...baseOptions, model, transport })
+      );
+
+      expect(result.answer).toBe('Respuesta visible del modelo.');
+      expect(result.answer).not.toContain('razonamiento interno');
+      expect(result.trace.attempts![0].model).toBe(model);
+      expect(result.trace.attempts![0].contentShape).toBe('array');
+      expect(result.trace.attempts![0].reasoningPresent).toBe(true);
+      expect(result.trace.recoveryCount).toBe(0);
+    }
+  );
+
+  it('la reserva de envíos fuerza el cierre antes de agotar el presupuesto', async () => {
+    const executors = {
+      searchCode: vi.fn().mockResolvedValue([{ path: 'src/auth.ts', line: 1, text: 'x' }]),
+      readFile: vi.fn(),
+    };
+    const transport = vi.fn().mockImplementation(async () =>
+      makeToolCallResponse([{ id: 'c1', name: 'search_code', args: { query: 'x' } }])
+    );
+
+    const result = await runHarnessTurn({
+      ...baseOptions,
+      executors,
+      transport,
+      maxSends: 3,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(transport).toHaveBeenCalledTimes(3);
+    expect(result.trace.attempts?.map((a) => a.phase)).toEqual([
+      'investigation',
+      'synthesis',
+      'recovery',
+    ]);
+  });
+});
+
+describe('classifyResponse · formas insuficientes diferenciadas', () => {
+  it('sin texto y con razonamiento → reasoning_only', () => {
+    expect(
+      classifyResponse({
+        hasChoice: true,
+        hasMessage: true,
+        hasText: false,
+        toolCallsRequested: 0,
+        toolsAllowed: false,
+        finishReason: 'stop',
+        reasoningPresent: true,
+      })
+    ).toBe('reasoning_only');
+  });
+
+  it('sin texto y sin razonamiento → provider_empty', () => {
+    expect(
+      classifyResponse({
+        hasChoice: true,
+        hasMessage: true,
+        hasText: false,
+        toolCallsRequested: 0,
+        toolsAllowed: false,
+        finishReason: 'stop',
+        reasoningPresent: false,
+        contentShape: 'string_empty',
+      })
+    ).toBe('provider_empty');
   });
 });

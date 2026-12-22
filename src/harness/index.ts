@@ -11,10 +11,13 @@ export type { Locale } from '../i18n/types';
 export {
   classifyResponse,
   compactConversationMemory,
+  normalizeAssistantContent,
   normalizeFinishReason,
   runHarnessTurn,
+  type NormalizedAssistantContent,
 } from './runner';
 export type {
+  ChatFailureRecord,
   ChatMemoryRecord,
   ChatMessageRecord,
   ChatStateRecord,
@@ -23,6 +26,7 @@ export type {
   HarnessAttemptTrace,
   HarnessChatTransport,
   HarnessClassificationInput,
+  HarnessContentShape,
   HarnessContext,
   HarnessErrorInfo,
   HarnessErrorKind,

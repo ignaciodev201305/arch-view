@@ -10,8 +10,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::models::{
-    AppConfig, CacheGeneration, CacheReview, CachedDiagram, ChatMemoryRecord, ChatMessageRecord,
-    ChatStateRecord, SequenceFlowRecord, SubsystemWiki,
+    AppConfig, CacheGeneration, CacheReview, CachedDiagram, ChatFailureRecord, ChatMemoryRecord,
+    ChatMessageRecord, ChatStateRecord, SequenceFlowRecord, SubsystemWiki,
 };
 
 pub struct DbState {
@@ -290,6 +290,23 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), String> {
             project_path TEXT PRIMARY KEY,
             generation INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS project_chat_failures (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            outcome TEXT,
+            model TEXT NOT NULL,
+            provider TEXT,
+            content_shape TEXT,
+            reasoning_present INTEGER NOT NULL DEFAULT 0,
+            finish_reason TEXT,
+            attempts_count INTEGER NOT NULL DEFAULT 0,
+            files_read_json TEXT NOT NULL DEFAULT '[]',
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_project_chat_failures_path_id
+            ON project_chat_failures (project_path, id);
         CREATE TABLE IF NOT EXISTS cache_generations (
             project_path TEXT PRIMARY KEY,
             generation INTEGER NOT NULL,
@@ -1109,6 +1126,87 @@ pub fn append_chat_message(
     }))
 }
 
+/// Persiste un fallo tipado de turno en el registro local de diagnóstico.
+/// El registro es independiente de la conversación: sobrevive al cierre de la
+/// app y a `clear_chat_messages`, y por diseño solo guarda metadatos.
+pub fn append_chat_failure(
+    conn: &Connection,
+    item: &ChatFailureRecord,
+) -> Result<ChatFailureRecord, String> {
+    let files_read_json = serde_json::to_string(&item.files_read)
+        .map_err(|e| format!("error serializando rutas del fallo ({e}"))?;
+    conn.execute(
+        "INSERT INTO project_chat_failures \
+         (project_path, kind, outcome, model, provider, content_shape, \
+          reasoning_present, finish_reason, attempts_count, files_read_json, \
+          total_tokens, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            item.project_path,
+            item.kind,
+            item.outcome,
+            item.model,
+            item.provider,
+            item.content_shape,
+            i64::from(item.reasoning_present),
+            item.finish_reason,
+            item.attempts_count,
+            files_read_json,
+            item.total_tokens,
+            item.created_at,
+        ],
+    )
+    .map_err(|e| format!("error guardando el fallo de chat ({}): {e}", item.project_path))?;
+    let mut stored = item.clone();
+    stored.id = conn.last_insert_rowid();
+    Ok(stored)
+}
+
+/// Lista los fallos tipados registrados para un proyecto, en orden de llegada.
+pub fn list_chat_failures(
+    conn: &Connection,
+    project_path: &str,
+) -> Result<Vec<ChatFailureRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, project_path, kind, outcome, model, provider, \
+             content_shape, reasoning_present, finish_reason, attempts_count, \
+             files_read_json, total_tokens, created_at \
+             FROM project_chat_failures WHERE project_path = ?1 \
+             ORDER BY id ASC",
+        )
+        .map_err(|e| format!("error preparando fallos de chat ({project_path}): {e}"))?;
+    let rows = stmt
+        .query_map(params![project_path], |row| {
+            let files_read_json: String = row.get(10)?;
+            let files_read: Vec<String> =
+                serde_json::from_str(&files_read_json).unwrap_or_default();
+            Ok(ChatFailureRecord {
+                id: row.get(0)?,
+                project_path: row.get(1)?,
+                kind: row.get(2)?,
+                outcome: row.get(3)?,
+                model: row.get(4)?,
+                provider: row.get(5)?,
+                content_shape: row.get(6)?,
+                reasoning_present: row.get::<_, i64>(7)? != 0,
+                finish_reason: row.get(8)?,
+                attempts_count: row.get(9)?,
+                files_read,
+                total_tokens: row.get(11)?,
+                created_at: row.get(12)?,
+            })
+        })
+        .map_err(|e| format!("error leyendo fallos de chat ({project_path}): {e}"))?;
+    let mut failures = Vec::new();
+    for row in rows {
+        failures.push(
+            row.map_err(|e| format!("error leyendo fallos de chat ({project_path}): {e}"))?,
+        );
+    }
+    Ok(failures)
+}
+
 /// Borra mensajes y memoria e invalida las escrituras pendientes en una sola
 /// transacción: incrementa la generación del proyecto antes de borrar, así
 /// ningún mensaje o memoria tardío (generación anterior) puede reaparecer.
@@ -1629,6 +1727,52 @@ mod tests {
         assert_eq!(clear_chat_messages(&conn, "/p/a").unwrap(), 1);
         assert!(list_chat_messages(&conn, "/p/a").unwrap().is_empty());
         assert_eq!(list_chat_messages(&conn, "/p/b").unwrap(), vec![other]);
+    }
+
+    #[test]
+    fn chat_failures_append_list_isolate_and_survive_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = init_db(&dir.path().join("cache.db")).unwrap();
+
+        let failure = ChatFailureRecord {
+            id: 0,
+            project_path: "/p/a".to_string(),
+            kind: "empty_after_recovery".to_string(),
+            outcome: Some("empty_after_recovery".to_string()),
+            model: "modelo-razonamiento".to_string(),
+            provider: Some("mistral".to_string()),
+            content_shape: Some("reasoning_only".to_string()),
+            reasoning_present: true,
+            finish_reason: Some("stop".to_string()),
+            attempts_count: 2,
+            files_read: vec!["src/auth.ts".to_string()],
+            total_tokens: 144,
+            created_at: 123,
+        };
+        let stored = append_chat_failure(&conn, &failure).unwrap();
+        assert_eq!(stored.id, 1);
+        assert_eq!(stored.content_shape.as_deref(), Some("reasoning_only"));
+        assert!(stored.reasoning_present);
+        assert_eq!(stored.files_read, vec!["src/auth.ts".to_string()]);
+
+        let mut other = failure.clone();
+        other.project_path = "/p/b".to_string();
+        other.content_shape = Some("string_empty".to_string());
+        other.reasoning_present = false;
+        append_chat_failure(&conn, &other).unwrap();
+
+        let list_a = list_chat_failures(&conn, "/p/a").unwrap();
+        assert_eq!(list_a, vec![stored.clone()]);
+        let list_b = list_chat_failures(&conn, "/p/b").unwrap();
+        assert_eq!(list_b.len(), 1);
+        assert_eq!(list_b[0].content_shape.as_deref(), Some("string_empty"));
+
+        // El registro de diagnóstico sobrevive al borrado de la conversación.
+        append_chat_message(&conn, "/p/a", "user", "hola", None, 100, 0)
+            .unwrap()
+            .unwrap();
+        clear_chat_messages(&conn, "/p/a").unwrap();
+        assert_eq!(list_chat_failures(&conn, "/p/a").unwrap(), vec![stored]);
     }
 
     #[test]

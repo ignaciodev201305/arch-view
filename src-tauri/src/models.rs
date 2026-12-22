@@ -236,6 +236,29 @@ pub struct ChatMemoryRecord {
     pub conversation_generation: i64,
 }
 
+/// Registro sanitizado de un fallo tipado de turno del chat. Por diseño no
+/// tiene campos para prompts, respuestas del proveedor ni secretos: solo
+/// metadatos de diagnóstico (clase, forma del contenido, rutas y conteos).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatFailureRecord {
+    #[serde(default)]
+    pub id: i64,
+    pub project_path: String,
+    pub kind: String,
+    pub outcome: Option<String>,
+    pub model: String,
+    pub provider: Option<String>,
+    pub content_shape: Option<String>,
+    pub reasoning_present: bool,
+    pub finish_reason: Option<String>,
+    pub attempts_count: i64,
+    #[serde(default)]
+    pub files_read: Vec<String>,
+    pub total_tokens: i64,
+    pub created_at: i64,
+}
+
 /// Estado completo del chat de un proyecto en una sola lectura: la generación
 /// vigente y los mensajes y memoria que pertenecen a esa misma generación.
 /// El frontend lo adopta tal cual, sin combinar respuestas de lecturas

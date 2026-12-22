@@ -20,6 +20,18 @@ export interface ToolCallTrace {
 /** Fases de una petición dentro de un turno del harness. */
 export type HarnessAttemptPhase = 'investigation' | 'synthesis' | 'recovery' | 'fallback';
 
+/**
+ * Forma del `content` devuelto por el proveedor, ya normalizada.
+ * `reasoning_only` significa que no hubo texto visible y sí contenido de
+ * razonamiento (nunca se expone); `unknown` cubre tipos inesperados.
+ */
+export type HarnessContentShape =
+  | 'string_text'
+  | 'string_empty'
+  | 'array'
+  | 'reasoning_only'
+  | 'unknown';
+
 /** `finish_reason` normalizado; `unknown` cubre valores ausentes o no reconocidos. */
 export type HarnessFinishReason =
   | 'stop'
@@ -45,6 +57,16 @@ export interface HarnessAttemptTrace {
   durationMs: number;
   promptTokens: number | null;
   completionTokens: number | null;
+  /** Forma normalizada del `content` recibido. Opcional: trazas antiguas no lo tienen. */
+  contentShape?: HarnessContentShape;
+  /** Si el proveedor devolvió contenido de razonamiento separado. Nunca el contenido. */
+  reasoningPresent?: boolean;
+  /** Longitud del texto visible extraído (caracteres), nunca el texto en sí. */
+  contentLength?: number;
+  /** Modelo usado en este intento. Opcional por compatibilidad. */
+  model?: string;
+  /** Proveedor elegido en este intento; `null` = el configurado en Rust. */
+  provider?: 'mistral' | 'openrouter' | null;
 }
 
 /** Resultado final clasificado del turno. */
@@ -220,11 +242,18 @@ export interface HarnessFailure {
  */
 export type HarnessResult = HarnessSuccess | HarnessFailure;
 
-/** Clasificación de la señal recibida del proveedor en una petición. */
+/**
+ * Clasificación de la señal recibida del proveedor en una petición.
+ * `provider_empty` = sin texto visible ni razonamiento detectable;
+ * `reasoning_only` = sin texto visible pero con razonamiento presente.
+ * `empty` se conserva por compatibilidad y ya no lo produce el clasificador.
+ */
 export type HarnessResponseClassification =
   | 'answer'
   | 'answer_partial'
   | 'tool_calls'
+  | 'provider_empty'
+  | 'reasoning_only'
   | 'empty'
   | 'tools_out_of_phase'
   | 'blocked'
@@ -238,4 +267,29 @@ export interface HarnessClassificationInput {
   toolCallsRequested: number;
   toolsAllowed: boolean;
   finishReason: HarnessFinishReason;
+  /** Hubo contenido de razonamiento (sin exponerlo). Defecto: `false`. */
+  reasoningPresent?: boolean;
+  /** Forma normalizada del `content`. Solo diagnóstico; no decide la clase. */
+  contentShape?: HarnessContentShape;
+}
+
+/**
+ * Registro sanitizado de un fallo tipado de turno, persistible en SQLite.
+ * Por diseño no tiene campos para prompts, contenido del proveedor ni secretos:
+ * solo metadatos (clase, forma, longitudes vía traza, rutas leídas y conteos).
+ */
+export interface ChatFailureRecord {
+  id?: number;
+  projectPath: string;
+  kind: HarnessErrorKind;
+  outcome: HarnessTurnOutcome | null;
+  model: string;
+  provider: 'mistral' | 'openrouter' | null;
+  contentShape: HarnessContentShape | null;
+  reasoningPresent: boolean;
+  finishReason: HarnessFinishReason | null;
+  attemptsCount: number;
+  filesRead: string[];
+  totalTokens: number;
+  createdAt: number;
 }

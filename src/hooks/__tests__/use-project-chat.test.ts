@@ -334,6 +334,7 @@ const PROJECT_B = "/tmp/hook-proyecto-b";
 
 class FakeChatBackend {
   generations = new Map<string, number>();
+  failures: Array<Record<string, unknown>> = [];
   private messagesByProject = new Map<string, ChatMessageRecord[]>();
   private memoriesByProject = new Map<string, ChatMemoryRecord | null>();
   calls: Array<{ command: string; args: Record<string, unknown> }> = [];
@@ -434,6 +435,11 @@ class FakeChatBackend {
         stored.push(record);
         this.messagesByProject.set(projectPath, stored);
         return { ...record };
+      }
+      case "chat_failure_append": {
+        const item = args.item as Record<string, unknown>;
+        this.failures.push(item);
+        return { ...item, id: this.failures.length };
       }
       case "chat_memory_set": {
         const item = args.item as ChatMemoryRecord;
@@ -755,7 +761,7 @@ describe("useProjectChat con backend simulado y transporte diferido", () => {
     expect(rendered.latest().messages.map((m) => m.content)).toEqual(["hola de A"]);
   });
 
-  it("fallo tipado del turno: no se persiste nada, se muestra el motivo y la traza temporal", async () => {
+  it("fallo tipado del turno: no entra al historial, se muestra el motivo y se registra sanitizado", async () => {
     backend.seed(PROJECT_A, 0, [
       { role: "user", content: "pregunta previa" },
       { role: "assistant", content: "respuesta previa" },
@@ -781,8 +787,20 @@ describe("useProjectChat con backend simulado y transporte diferido", () => {
     expect(rendered.latest().failureTrace?.outcome).toBe("empty_after_recovery");
     expect(rendered.latest().failureTrace?.recoveryCount).toBe(1);
 
-    // Nada se persistió: ni la pregunta ni el aviso entran al historial
+    // Nada entra al historial conversacional: ni la pregunta ni el aviso
     expect(backend.callsFor("chat_append")).toHaveLength(0);
+
+    // Sí quedó un registro sanitizado del fallo, consultable tras cerrar:
+    // sin el texto de la pregunta ni contenido del proveedor.
+    expect(backend.callsFor("chat_failure_append")).toHaveLength(1);
+    expect(backend.failures).toHaveLength(1);
+    const failureItem = backend.failures[0];
+    expect(failureItem.kind).toBe("empty_after_recovery");
+    expect(failureItem.outcome).toBe("empty_after_recovery");
+    expect(failureItem.contentShape).toBe("string_empty");
+    expect(failureItem.reasoningPresent).toBe(false);
+    expect(failureItem.attemptsCount).toBe(2);
+    expect(JSON.stringify(failureItem)).not.toContain("pregunta que fallará");
     expect(backend.callsFor("chat_memory_set")).toHaveLength(0);
     expect(backend.listOf(PROJECT_A).map((m) => m.content)).toEqual([
       "pregunta previa",

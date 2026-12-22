@@ -218,6 +218,10 @@ function TraceDrawer({
             <div key={attempt.requestIndex} className="flex flex-wrap gap-x-2 font-mono text-[10px] text-zinc-400">
               <span>#{attempt.requestIndex} {attempt.phase}</span>
               <span>HTTP {attempt.httpStatus ?? "—"} · {attempt.finishReason}</span>
+              {attempt.contentShape && <span>content: {attempt.contentShape}</span>}
+              {attempt.reasoningPresent && (
+                <span className="text-amber-300">reasoning</span>
+              )}
               <span>{attempt.durationMs} ms</span>
               <span>↑{attempt.promptTokens ?? "—"} ↓{attempt.completionTokens ?? "—"} tok</span>
               {!attempt.hasText && !attempt.toolCallsRequested && (

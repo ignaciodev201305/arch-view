@@ -4,6 +4,7 @@ import type { ArchitectureGraph } from "../types";
 import {
   compactConversationMemory,
   runHarnessTurn,
+  type ChatFailureRecord,
   type ChatMemoryRecord,
   type ChatMessageRecord,
   type ChatStateRecord,
@@ -42,7 +43,7 @@ export interface UseProjectChatResult {
   setChatModelConfig: (provider: "mistral" | "openrouter", model: string) => void;
   loading: boolean;
   error: string | null;
-  /** Traza temporal del último fallo tipado; no se persiste ni entra al historial. */
+  /** Traza temporal del último fallo tipado para la UI; no entra al historial. Un registro sanitizado del fallo sí se persiste aparte. */
   failureTrace: TurnTrace | null;
   failedQuestion: string | null;
   sendMessage: (question: string) => Promise<void>;
@@ -356,11 +357,38 @@ export function useProjectChat({
 
         // Fallo tipado del turno: se gestiona ANTES de la primera escritura.
         // La pregunta no se persiste, el fallo no entra al historial ni a la
-        // compactación; solo se muestra el motivo y la traza temporal.
+        // compactación; solo se muestra el motivo y la traza temporal. Sí se
+        // persiste un registro sanitizado del fallo (sin pregunta ni
+        // contenido del proveedor) para poder diagnosticarlo después.
         if (!result.ok) {
+          const lastAttempt = result.trace.attempts?.[result.trace.attempts.length - 1];
+          const failureRecord: ChatFailureRecord = {
+            projectPath,
+            kind: result.error.kind,
+            outcome: result.trace.outcome ?? null,
+            model: result.trace.model,
+            provider: chatProvider,
+            contentShape: lastAttempt?.contentShape ?? null,
+            reasoningPresent: lastAttempt?.reasoningPresent ?? false,
+            finishReason: lastAttempt?.finishReason ?? null,
+            attemptsCount: result.trace.attempts?.length ?? 0,
+            filesRead: result.trace.filesRead,
+            totalTokens: result.trace.totalTokens,
+            createdAt: Date.now(),
+          };
+          let errorMessage = result.error.message;
+          try {
+            await invoke("chat_failure_append", { item: failureRecord });
+          } catch {
+            // El error del turno sigue visible; se avisa también que el
+            // registro de diagnóstico no se pudo guardar.
+            errorMessage += locale === "en"
+              ? " (The failure record could not be saved.)"
+              : " (Tampoco se pudo guardar el registro del fallo.)";
+          }
           if (isCurrent()) {
             setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
-            setError(result.error.message);
+            setError(errorMessage);
             setFailure({ question: trimmed, trace: result.trace });
           }
           return;

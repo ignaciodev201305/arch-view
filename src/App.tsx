@@ -191,6 +191,7 @@ export default function App() {
                 d.selectedNodeId !== null && !d.activeSubsystem && !d.activeSequence
               }
               onToggleNeighborhoodFocus={d.toggleNeighborhoodFocus}
+              coverage={d.activeSequence || d.activeSubsystem ? null : d.coverage}
             />
           </>
         )}

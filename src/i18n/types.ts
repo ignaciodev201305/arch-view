@@ -64,6 +64,8 @@ export type MessageKey =
   | 'canvas.fitView'
   | 'canvas.searchNode'
   | 'canvas.focusNeighborhood'
+  | 'canvas.coverageFresh'
+  | 'canvas.coverageStale'
   | 'canvas.exportPng'
   | 'canvas.copyMermaid'
   | 'canvas.mermaidCopied'

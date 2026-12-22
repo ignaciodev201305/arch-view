@@ -121,6 +121,8 @@ export interface UseDiagramResult {
   /** Mermaid recompilado localmente cuando el canvas muestra el grafo derivado. */
   displayMermaidCode: string | null;
   neighborhoodFocus: boolean;
+  /** Cobertura del grafo vigente: archivos conocidos con nodo / total de archivos. */
+  coverage: { covered: number; total: number } | null;
   customInstructions: string;
   cachedWikiGroupIds: string[];
   activeSubsystem: ActiveSubsystem | null;
@@ -272,6 +274,21 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
   const toggleNeighborhoodFocus = useCallback(() => {
     setNeighborhoodFocus((v) => !v);
   }, []);
+
+  // Cobertura del grafo vigente: calculada en vivo con el escaneo actual
+  // cuando está disponible; si no, se reutiliza la persistida en quality.
+  const coverage = useMemo(() => {
+    if (!graph) return null;
+    if (scan) {
+      const known = new Set(scan.files.filter((f) => !f.isDir).map((f) => f.path));
+      const report = graphCoverage(graph, known);
+      return { covered: report.coveredPaths.length, total: report.knownCount };
+    }
+    const persisted = graph.quality?.coverage;
+    return persisted
+      ? { covered: persisted.coveredPaths.length, total: persisted.knownCount }
+      : null;
+  }, [graph, scan]);
 
   const applyCached = useCallback(async (item: CachedDiagram, scan: ProjectScan | null, token: SelectionToken) => {
     try {
@@ -1377,6 +1394,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
     displayGraph,
     displayMermaidCode,
     neighborhoodFocus,
+    coverage,
     customInstructions,
     cachedWikiGroupIds,
     activeSubsystem,

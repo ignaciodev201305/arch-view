@@ -62,6 +62,8 @@ export const en: Dictionary = {
   'canvas.fitView': 'Fit full view (0)',
   'canvas.searchNode': 'Search node (Ctrl+K)',
   'canvas.focusNeighborhood': 'Node neighborhood view (2 hops)',
+  'canvas.coverageFresh': 'Coverage {covered}/{total} files · cache up to date',
+  'canvas.coverageStale': 'Coverage {covered}/{total} files · cache outdated',
   'canvas.exportPng': 'Export PNG',
   'canvas.copyMermaid': 'Copy .mmd',
   'canvas.mermaidCopied': 'Copied',

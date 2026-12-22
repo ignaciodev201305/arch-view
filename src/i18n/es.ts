@@ -62,6 +62,8 @@ export const es: Dictionary = {
   'canvas.fitView': 'Ver mapa completo (0)',
   'canvas.searchNode': 'Buscar nodo (Ctrl+K)',
   'canvas.focusNeighborhood': 'Vista de vecindad del nodo (2 saltos)',
+  'canvas.coverageFresh': 'Cobertura {covered}/{total} archivos · caché al día',
+  'canvas.coverageStale': 'Cobertura {covered}/{total} archivos · caché desactualizada',
   'canvas.exportPng': 'Exportar PNG',
   'canvas.copyMermaid': 'Copiar .mmd',
   'canvas.mermaidCopied': 'Copiado',

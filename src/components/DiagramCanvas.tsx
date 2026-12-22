@@ -118,6 +118,8 @@ interface DiagramCanvasProps {
   neighborhoodFocus: boolean;
   canFocusNeighborhood: boolean;
   onToggleNeighborhoodFocus: () => void;
+  /** Cobertura del grafo vigente (archivos con nodo / total) para la línea de estado. */
+  coverage: { covered: number; total: number } | null;
 }
 
 function extractNodeId(elementId: string): string | null {
@@ -370,6 +372,7 @@ export default function DiagramCanvas({
   neighborhoodFocus,
   canFocusNeighborhood,
   onToggleNeighborhoodFocus,
+  coverage,
 }: DiagramCanvasProps) {
   const { t } = useI18n();
   const { viewport, containerRef, bind, consumeSuppressClick, zoomIn, zoomOut, fit, focusElement } =
@@ -647,9 +650,20 @@ export default function DiagramCanvas({
   return (
     <div className="relative flex h-full min-w-0 flex-1 flex-col bg-zinc-950">
       {/* Top status pills only (no explanation overlay blocking the diagram) */}
-      {(stale || busy || error || lowConnectivity) && (
+      {(stale || busy || error || lowConnectivity || coverage) && (
         <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex justify-center px-6 pt-3">
           <div className="pointer-events-auto flex max-w-xl flex-wrap items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/90 px-3 py-1.5 shadow-lg backdrop-blur">
+            {coverage && !busy && (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  stale ? "bg-amber-500/15 text-amber-300" : "bg-zinc-500/15 text-zinc-400"
+                }`}
+              >
+                {stale
+                  ? t("canvas.coverageStale", { covered: coverage.covered, total: coverage.total })
+                  : t("canvas.coverageFresh", { covered: coverage.covered, total: coverage.total })}
+              </span>
+            )}
             {busy && (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
                 <Loader2 className="h-3 w-3 animate-spin" />

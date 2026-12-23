@@ -126,6 +126,40 @@ async fn mistral_chat(
     .map_err(|e| format!("Error interno al llamar a la API: {e}"))?
 }
 
+/// Escribe un PNG (en base64) en la ruta elegida por el usuario en el
+/// diálogo nativo de guardar. Portable: `std::path` acepta rutas de
+/// Windows y POSIX por igual, y el diálogo lo provee el SO en cada caso.
+fn write_png_file(path: &str, contents_base64: &str) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let target = std::path::Path::new(path);
+    let is_png = target
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    if !is_png {
+        return Err("La ruta elegida debe tener extensión .png".to_string());
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(format!("La carpeta elegida no existe: {}", parent.display()));
+        }
+    }
+    let bytes = STANDARD
+        .decode(contents_base64.trim())
+        .map_err(|e| format!("El contenido PNG no es base64 válido: {e}"))?;
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if !bytes.starts_with(&PNG_SIGNATURE) {
+        return Err("El contenido elegido no es un PNG válido".to_string());
+    }
+    std::fs::write(target, &bytes)
+        .map_err(|e| format!("No se pudo escribir el PNG en {}: {e}", target.display()))
+}
+
+#[tauri::command]
+fn save_png_file(path: String, contents_base64: String) -> Result<(), String> {
+    write_png_file(&path, &contents_base64)
+}
+
 #[tauri::command]
 async fn list_provider_models(
     provider: String,
@@ -585,6 +619,7 @@ pub fn run() {
             config_get,
             config_set,
             mistral_chat,
+            save_png_file,
             list_provider_models,
             list_projects,
             scan_project,
@@ -623,6 +658,35 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_png_file_writes_decoded_png_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diagram.png");
+        // Firma PNG (8 bytes) en base64.
+        write_png_file(path.to_str().unwrap(), "iVBORw0KGgo=").unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+    }
+
+    #[test]
+    fn write_png_file_rejects_bad_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        // Extensión distinta de .png.
+        let txt = dir.path().join("diagram.txt");
+        assert!(write_png_file(txt.to_str().unwrap(), "iVBORw0KGgo=").is_err());
+        // Base64 inválido.
+        let png = dir.path().join("diagram.png");
+        assert!(write_png_file(png.to_str().unwrap(), "###").is_err());
+        // Base64 válido pero contenido que no es PNG.
+        assert!(write_png_file(png.to_str().unwrap(), "aGVsbG8=").is_err());
+        assert!(!png.exists());
+        // Carpeta inexistente.
+        let missing = dir.path().join("nope/out.png");
+        assert!(write_png_file(missing.to_str().unwrap(), "iVBORw0KGgo=").is_err());
+    }
 
     #[test]
     fn explicit_provider_wins_over_configured() {

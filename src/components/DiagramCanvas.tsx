@@ -20,6 +20,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { ReactFlowInstance } from "@xyflow/react";
 import type { ArchitectureGraph, GenerationStage } from "../types";
 import {
@@ -606,12 +608,41 @@ export default function DiagramCanvas({
         canvas.toBlob((b) => resolve(b), "image/png"),
       );
       if (!pngBlob) throw new Error(t("canvas.pngFailed"));
-      const pngUrl = URL.createObjectURL(pngBlob);
-      const a = document.createElement("a");
-      a.href = pngUrl;
-      a.download = `${graph?.nodes[0]?.id ?? "diagram"}-architecture.png`;
-      a.click();
-      URL.revokeObjectURL(pngUrl);
+      const fileName = `${graph?.nodes[0]?.id ?? "diagram"}-architecture.png`;
+      const downloadFallback = () => {
+        const pngUrl = URL.createObjectURL(pngBlob);
+        const a = document.createElement("a");
+        a.href = pngUrl;
+        a.download = fileName;
+        a.click();
+        URL.revokeObjectURL(pngUrl);
+      };
+      let selectedPath: string | null | undefined;
+      try {
+        selectedPath = await saveDialog({
+          defaultPath: fileName,
+          filters: [{ name: "PNG", extensions: ["png"] }],
+        });
+      } catch {
+        selectedPath = undefined;
+      }
+      if (selectedPath === undefined) {
+        // Diálogo no disponible (p. ej. fuera de Tauri): descarga clásica.
+        downloadFallback();
+        return;
+      }
+      if (selectedPath === null) return; // cancelado por el usuario
+      try {
+        const bytes = new Uint8Array(await pngBlob.arrayBuffer());
+        let binary = "";
+        const CHUNK = 0x8000;
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+        }
+        await invoke("save_png_file", { path: selectedPath, contentsBase64: btoa(binary) });
+      } catch {
+        downloadFallback();
+      }
     } finally {
       URL.revokeObjectURL(url);
     }

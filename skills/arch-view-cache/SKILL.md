@@ -5,7 +5,7 @@ description: Create and incrementally update ArchView's local architecture cache
 
 # ArchView Cache Maintenance
 
-The coding agent performs the architectural analysis. ArchView only provides deterministic operations: scanning, snapshots, diffs, impact analysis, validation, Mermaid compilation, and transactional persistence. Do not use LLM providers, API keys, or network calls.
+The coding agent performs the architectural analysis. ArchView only provides deterministic operations: scanning, snapshots, local symbol indexing, diffs, impact analysis, validation, Mermaid compilation, and transactional persistence. Do not use LLM providers, API keys, or network calls.
 
 ## Rules
 
@@ -40,6 +40,10 @@ arch-view-cli cache update [path] --input FILE|-
 ```
 
 `path` may be the project root or a subdirectory. Maintenance output is JSON; `cache` errors are also emitted as JSON on stderr with a non-zero exit code. `--input -` reads stdin. Maximum input size is 8 MiB.
+
+### Symbol index for feature search
+
+The CLI maintains the local symbol index during authorized cache writes. Keep the normal review workflow. Index entries are derived from eligible source files, including those outside the graph. Use `arch-view-cli locate "<symbol>" [path] --format json` after an update to spot-check a changed definition and confirm that old locations have disappeared. Verify the path and line in the source. Do not add a graph node for every function or mark an architectural change as snapshot-only to refresh symbols.
 
 ### status
 

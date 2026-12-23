@@ -1,18 +1,25 @@
 ---
 name: arch-view
-description: Query a project's cached architecture before exploring its source code. Read-only; use arch-view-cache to create or update the cache.
+description: Query cached architecture or locate a feature by keywords, path or symbol before exploring source code. Read-only; use arch-view-cache to create or update the cache.
 ---
 
 Before reading many files, query the local cache with `arch-view-cli` from the project. If needed, set `ARCHVIEW_DB_PATH` to the path of `cache.db`.
 
 - `arch-view-cli projects`: lists projects and available content.
 - `arch-view-cli map [path]`: shows the map and connections; use `--format mermaid` or `--format json` for other formats.
+- `arch-view-cli locate "<query>" [path] [--format markdown|json] [--limit N]`: find where a feature might be implemented. MCP `arch_locate` takes `project_path`, `query`, optional `format` and `limit`.
 - `arch-view-cli component <query> [path]`: searches cached graph nodes by path, ID, or name and shows connections and evidence. Many files have no node. If the search misses, check local source before concluding a file or behavior is absent.
 - `arch-view-cli wiki [group] [path]`: lists subsystems with a wiki or queries one by its ID.
 - `arch-view-cli flows [key] [path]`: lists flows or shows their participants and steps; add `--format mermaid` for the diagram.
 - `arch-view-cli health [path] [--format markdown|json] [--god-threshold N]`: deterministic structural health report from the cached graph (no LLM): circular dependencies (strongly connected components), god modules by coupling degree (`fan_in + fan_out`, default threshold 10), and orphan nodes, plus totals and any stale-cache warning. Call it before refactoring or when auditing structural debt, and again after regenerating the cache to compare. The MCP `arch_health` tool (`project_path`, optional `format` and `god_threshold`) returns the same report.
 
 The default path is the current directory; project subdirectories are also accepted. The cache may be stale: verify the relevant paths and relationships in the actual files before modifying them.
+
+## Locate a feature
+
+For a specific behavior, start with `locate` using a short phrase such as `"Exportar PNG"`. Inspect the match reasons and the strongest paths. Try a concrete symbol such as `save_png_file` when you know one. For translated labels, follow the translation key to its caller in local source.
+
+The search ranks lexical matches in graph metadata and indexed symbols, including files without a node. The index covers common Rust, TS/JS (including TSX/JSX) and Python declarations. In JSON, check `symbolIndexAvailable`, `warning` and `truncated` before interpreting a result. A match is a lead. Verify the implementation at the reported line before citing it. Use `component` on a matching node for its neighbors. If the index is missing, incomplete or stale, verify with targeted local search. Never assume a missing result means the feature is absent.
 
 ## Trace one operation across a native interface
 

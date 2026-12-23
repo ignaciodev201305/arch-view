@@ -335,6 +335,26 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), String> {
             content_hash TEXT,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (project_path, artifact_type, artifact_key)
+        );
+        CREATE TABLE IF NOT EXISTS symbol_index (
+            project_path TEXT NOT NULL,
+            path TEXT NOT NULL,
+            line INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            language TEXT NOT NULL,
+            PRIMARY KEY (project_path, path, line, name, kind)
+        );
+        CREATE TABLE IF NOT EXISTS symbol_index_files (
+            project_path TEXT NOT NULL,
+            path TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            PRIMARY KEY (project_path, path)
+        );
+        CREATE TABLE IF NOT EXISTS symbol_index_meta (
+            project_path TEXT PRIMARY KEY,
+            schema_version INTEGER NOT NULL,
+            content_hash TEXT NOT NULL
         );",
     )
     .map_err(|e| format!("no se pudieron crear las tablas: {e}"))?;
@@ -498,7 +518,7 @@ pub fn get_diagram(conn: &Connection, project_path: &str) -> Result<Option<Cache
     Ok(Some(item))
 }
 
-fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         params![table],

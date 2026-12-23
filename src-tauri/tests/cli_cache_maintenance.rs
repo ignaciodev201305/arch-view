@@ -588,7 +588,7 @@ fn cli_legacy_baseline_and_selective_artifact_warnings_in_cli_and_mcp() {
         "unaffected wiki must stay fresh: {other_wiki}"
     );
 
-    // MCP stays read-only (6 tools) and surfaces obsolete artifact warnings.
+    // MCP stays read-only (7 tools) and surfaces obsolete artifact warnings.
     let mcp_input = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string(),
@@ -611,7 +611,7 @@ fn cli_legacy_baseline_and_selective_artifact_warnings_in_cli_and_mcp() {
         .collect();
     assert_eq!(lines.len(), 3);
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     assert!(
         !tools.iter().any(|t| t["name"].as_str().unwrap().contains("cache")),
         "MCP must remain read-only"
@@ -743,5 +743,56 @@ fn cli_concurrency_desktop_compatibility_and_sqlite_rollback() {
     assert_eq!(
         after_map["explanation"],
         "Regeneración completa desde la app de escritorio"
+    );
+}
+
+#[test]
+fn locate_cli_and_mcp_agree_on_symbols_outside_the_graph() {
+    let (_dir, project, db, root) = setup_project();
+    let module = project.join("src/unmapped.ts");
+    write_file(&module, "export function exportPng() {}\n");
+    create_initial_cache(&db, &root);
+    let before = fs::read(&db).unwrap();
+    let subdir = project.join("src");
+    let located = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "exportPng",
+            subdir.to_str().unwrap(),
+            "--format",
+            "json",
+            "--limit",
+            "1",
+        ],
+        None,
+    );
+    assert_eq!(located["results"][0]["path"], "src/unmapped.ts");
+    assert_eq!(located["results"][0]["line"], 1);
+
+    let call = |args: Value| {
+        let input = json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"arch_locate", "arguments":args}
+        });
+        let response = run_cli_json(&db, &["mcp"], Some(&format!("{input}\n")));
+        response["result"].clone()
+    };
+    let result = call(json!({
+        "project_path":root, "query":"exportPng", "format":"json", "limit":1
+    }));
+    assert_eq!(result["isError"], false, "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), located);
+    for args in [
+        json!({"project_path":root}),
+        json!({"project_path":root, "query":"exportPng", "limit":0}),
+        json!({"project_path":root, "query":"exportPng", "format":"mermaid"}),
+    ] {
+        assert_eq!(call(args)["isError"], true);
+    }
+    assert!(
+        fs::read(&db).unwrap() == before,
+        "locate modified the database"
     );
 }

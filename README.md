@@ -18,7 +18,7 @@
 - **Local agent chat (`src/harness/`)**: **Ask** tab in the right panel with read-only local tools (`search_code`, `read_file`, `get_references`), quick provider/model picker (**Mistral AI** / **OpenRouter**) inside the chat itself, a 3-turn window with compact memory persisted in SQLite, clickable citations to the editor, and a **Trace** drawer with local metrics (tools, latency, files read, redacted secrets, and tokens).
 - **Pre-send privacy audit**: `AuditModal` with tabs showing the exact payload and automatic secret redaction (`redactSecrets`). SQLite cache with automatic invalidation via `tree_hash`.
 - **Quick search `Ctrl+K`** with automatic zoom to the node, PNG export, and `.mmd` code copy.
-- **Coding-agent integration (`arch-view-cli`, MCP, and Skills)**: Rust binary on top of the SQLite cache (`~/.local/share/diagram-projects/cache.db`) exposing read-only queries (`projects`, `map`, `component`, `wiki`, `flows`, `health`) and deterministic cache maintenance (`cache status/diff/validate/create/update`). The JSON-RPC 2.0 MCP server over `stdio` (`arch-view-cli mcp`) remains read-only with six tools, including `arch_health`. Separate skills cover [architecture queries](skills/arch-view/SKILL.md) and [agent-driven incremental cache maintenance](skills/arch-view-cache/SKILL.md), with no external LLM calls required for maintenance.
+- **Coding-agent integration (`arch-view-cli`, MCP, and Skills)**: Rust binary on top of the SQLite cache (`~/.local/share/diagram-projects/cache.db`) exposing read-only queries (`projects`, `map`, `component`, `locate`, `wiki`, `flows`, `health`) and deterministic cache maintenance (`cache status/diff/validate/create/update`). The JSON-RPC 2.0 MCP server over `stdio` (`arch-view-cli mcp`) remains read-only with seven tools, including `arch_health` and `arch_locate`. Separate skills cover [architecture queries](skills/arch-view/SKILL.md) and [agent-driven incremental cache maintenance](skills/arch-view-cache/SKILL.md), with no external LLM calls required for maintenance.
 
 ## Requirements
 
@@ -61,6 +61,8 @@ CLI usage (accepts `ARCHVIEW_DB_PATH` to point to another `cache.db`):
 arch-view-cli projects
 arch-view-cli map . [--format markdown|mermaid|json]
 arch-view-cli component <path_or_name> .
+arch-view-cli locate "export PNG" . --limit 5
+arch-view-cli locate save_png_file . --format json
 arch-view-cli wiki [group_id] .
 arch-view-cli flows [flow_key] . [--format markdown|mermaid]
 arch-view-cli health [path] [--format markdown|json] [--god-threshold N]
@@ -69,8 +71,12 @@ arch-view-cli cache diff [path]
 arch-view-cli cache validate [path] --input graph.json [--mermaid] [--graph]
 arch-view-cli cache create [path] --input request.json
 arch-view-cli cache update [path] --input request.json
-arch-view-cli mcp    # read-only JSON-RPC 2.0 MCP server over stdio (6 tools)
+arch-view-cli mcp    # read-only JSON-RPC 2.0 MCP server over stdio (7 tools)
 ```
+
+Use `locate` to find a feature by keywords or symbol. It ranks matches across names, paths, summaries, groups, connections and indexed definitions, including files outside the main graph. Use `component` to inspect a known node and its neighbors. The read-only MCP tool `arch_locate` accepts `project_path`, `query`, optional `format` (Markdown or JSON) and `limit`. Verify candidate lines in the source before editing.
+
+The local symbol index is maintained on cache writes. Older caches can still return graph matches. The extractor recognizes common declarations in Rust, TypeScript/JavaScript (including JSX and TSX) and Python. It indexes up to 5,000 definitions per file and skips files larger than 1 MiB. `locate` returns up to 20 candidates by default, with a maximum of 100. Queries never update the cache.
 
 To have your coding agents use the CLI automatically, link the included skill:
 

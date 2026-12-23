@@ -1,0 +1,1105 @@
+//! `locate`: búsqueda determinista y rankeada sobre la caché de un proyecto.
+//!
+//! Busca en nodos (nombre, id, ruta, resumen, grupo), grupos, relaciones
+//! (etiqueta, evidencia, extremos) y en el índice local de símbolos
+//! (`symbol_index`), incluidos archivos que no están en el grafo. La consulta
+//! es multi-palabra (español/inglés), insensible a mayúsculas y acentos, y
+//! reconoce `snake_case`, `kebab-case` y `camelCase`. Es estrictamente de
+//! solo lectura: solo comprueba la vigencia del snapshot y consulta la caché.
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::arch_query::{parse_graph, Edge, Graph, Group, Node};
+use crate::cache;
+use crate::symbol_index;
+
+/// Límite por defecto de resultados devueltos.
+pub const DEFAULT_LOCATE_LIMIT: usize = 20;
+/// Límite máximo aceptado; valores mayores se acotan.
+pub const MAX_LOCATE_LIMIT: usize = 100;
+
+/// Máximo de razones mostradas por candidato.
+const MAX_REASONS: usize = 4;
+/// Longitud máxima del texto citado en una razón.
+const MAX_REASON_SNIPPET: usize = 60;
+
+// ---------------------------------------------------------------------------
+// Tokenización
+// ---------------------------------------------------------------------------
+
+/// Plegado determinista a minúsculas ASCII: mayúsculas, acentos españoles y
+/// diacríticos latinos frecuentes. `índice` y `INDICE` pliegan a `indice`.
+fn fold_char(c: char) -> char {
+    match c {
+        'á' | 'Á' | 'à' | 'À' | 'â' | 'Â' | 'ä' | 'Ä' | 'ã' | 'Ã' | 'å' | 'Å' | 'ā' | 'Ā' => {
+            'a'
+        }
+        'é' | 'É' | 'è' | 'È' | 'ê' | 'Ê' | 'ë' | 'Ë' | 'ē' | 'Ē' => 'e',
+        'í' | 'Í' | 'ì' | 'Ì' | 'î' | 'Î' | 'ï' | 'Ï' | 'ī' | 'Ī' => 'i',
+        'ó' | 'Ó' | 'ò' | 'Ò' | 'ô' | 'Ô' | 'ö' | 'Ö' | 'õ' | 'Õ' | 'ō' | 'Ō' => 'o',
+        'ú' | 'Ú' | 'ù' | 'Ù' | 'û' | 'Û' | 'ü' | 'Ü' | 'ū' | 'Ū' => 'u',
+        'ñ' | 'Ñ' => 'n',
+        'ç' | 'Ç' => 'c',
+        'ý' | 'Ý' | 'ÿ' => 'y',
+        'A'..='Z' => (c as u8 + 32) as char,
+        _ => c,
+    }
+}
+
+fn fold(text: &str) -> String {
+    text.chars().map(fold_char).collect()
+}
+
+/// Consulta plegada sin separadores: `cache update` y `cache_update` dan
+/// `cacheupdate`, base de la coincidencia exacta.
+fn squashed(text: &str) -> String {
+    fold(text).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Divide un segmento alfanumérico en límites camelCase y letra/dígito:
+/// `guardarImagen` → [guardar, Imagen]; `HTTPServer` → [HTTP, Server];
+/// `utf8` → [utf, 8].
+fn split_word_segment(segment: &str) -> Vec<String> {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let prev = chars[i - 1];
+        let current = chars[i];
+        let next = chars.get(i + 1).copied();
+        let boundary = (current.is_uppercase() && prev.is_lowercase())
+            || (current.is_uppercase()
+                && prev.is_uppercase()
+                && next.is_some_and(|n| n.is_lowercase()))
+            || (current.is_numeric() && prev.is_alphabetic())
+            || (current.is_alphabetic() && prev.is_numeric());
+        if boundary {
+            tokens.push(chars[start..i].iter().collect());
+            start = i;
+        }
+    }
+    tokens.push(chars[start..].iter().collect());
+    tokens
+}
+
+/// Tokens plegados y deduplicados de un texto libre o identificador.
+fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for segment in text.split(|c: char| !c.is_alphanumeric()) {
+        if segment.is_empty() {
+            continue;
+        }
+        for token in split_word_segment(segment) {
+            let folded = fold(&token);
+            if !folded.is_empty() && !tokens.iter().any(|existing| existing == &folded) {
+                tokens.push(folded);
+            }
+        }
+    }
+    tokens
+}
+
+struct Query {
+    raw: String,
+    squashed: String,
+    tokens: Vec<String>,
+}
+
+impl Query {
+    fn new(text: &str) -> Result<Query, String> {
+        let trimmed = text.trim();
+        if trimmed.chars().count() > 512 {
+            return Err("la consulta de locate admite hasta 512 caracteres".into());
+        }
+        let tokens = tokenize(trimmed);
+        if tokens.is_empty() {
+            return Err("la búsqueda de locate no puede estar vacía".into());
+        }
+        Ok(Query {
+            raw: trimmed.to_string(),
+            squashed: squashed(trimmed),
+            tokens,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Puntuación
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Quality {
+    Exact,
+    AllTokens,
+    RelatedTokens,
+    AllSubstring,
+    Partial(usize),
+}
+
+impl Quality {
+    fn points(self) -> i64 {
+        match self {
+            Quality::Exact => 200,
+            Quality::AllTokens => 120,
+            Quality::RelatedTokens => 90,
+            Quality::AllSubstring => 60,
+            Quality::Partial(matched) => (10 * matched as i64).min(50),
+        }
+    }
+
+    fn reason(self, field: &str, text: &str, total: usize) -> String {
+        let snippet: String = if text.chars().count() > MAX_REASON_SNIPPET {
+            let mut cut: String = text.chars().take(MAX_REASON_SNIPPET).collect();
+            cut.push('…');
+            cut
+        } else {
+            text.to_string()
+        };
+        match self {
+            Quality::Exact => {
+                format!("coincidencia exacta en {field}: «{snippet}»")
+            }
+            Quality::AllTokens => {
+                format!("todas las palabras aparecen en {field}: «{snippet}»")
+            }
+            Quality::RelatedTokens => format!("variantes de las palabras en {field}: «{snippet}»"),
+            Quality::AllSubstring => {
+                format!("la consulta aparece como subcadena en {field}: «{snippet}»")
+            }
+            Quality::Partial(matched) => {
+                format!("{matched} de {total} palabras aparecen en {field}: «{snippet}»")
+            }
+        }
+    }
+}
+
+const WEIGHT_NAME: i64 = 6;
+const WEIGHT_ID: i64 = 4;
+const WEIGHT_PATH: i64 = 4;
+const WEIGHT_TEXT: i64 = 2;
+const WEIGHT_LANGUAGE: i64 = 1;
+
+struct Field<'a> {
+    label: &'static str,
+    text: &'a str,
+    weight: i64,
+}
+
+// Formas frecuentes en etiquetas en español e identificadores del código,
+// por ejemplo "exportar", "exportación" y "export". Evitar raíces cortas.
+fn stem(token: &str) -> &str {
+    ["aciones", "acion", "ar"]
+        .iter()
+        .find_map(|suffix| token.strip_suffix(suffix).filter(|base| base.len() >= 4))
+        .unwrap_or(token)
+}
+
+fn quality_of(field_text: &str, field_tokens: &[String], query: &Query) -> Option<Quality> {
+    let field_squashed = squashed(field_text);
+    if !field_squashed.is_empty() && field_squashed == query.squashed {
+        return Some(Quality::Exact);
+    }
+    if query
+        .tokens
+        .iter()
+        .all(|token| field_tokens.contains(token))
+    {
+        return Some(Quality::AllTokens);
+    }
+    if query
+        .tokens
+        .iter()
+        .all(|q| field_tokens.iter().any(|t| stem(q) == stem(t)))
+    {
+        return Some(Quality::RelatedTokens);
+    }
+    let folded = fold(field_text);
+    if query
+        .tokens
+        .iter()
+        .all(|token| folded.contains(token.as_str()))
+    {
+        return Some(Quality::AllSubstring);
+    }
+    let matched = query
+        .tokens
+        .iter()
+        .filter(|token| folded.contains(token.as_str()))
+        .count();
+    if matched > 0 {
+        Some(Quality::Partial(matched))
+    } else {
+        None
+    }
+}
+
+/// Resultado serializable de un candidato.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocateResult {
+    pub result_type: String,
+    pub score: i64,
+    pub id: Option<String>,
+    pub title: String,
+    pub summary: Option<String>,
+    pub path: Option<String>,
+    pub line: Option<usize>,
+    pub kind: Option<String>,
+    pub language: Option<String>,
+    pub group_id: Option<String>,
+    pub group_label: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub evidence_path: Option<String>,
+    pub reasons: Vec<String>,
+}
+
+/// Candidato con las claves de ordenación deterministas.
+struct Candidate {
+    score: i64,
+    type_rank: u8,
+    key: String,
+    result: LocateResult,
+}
+
+fn score_fields(fields: &[Field<'_>], query: &Query, reasons: &mut Vec<String>) -> i64 {
+    let mut total = 0;
+    for field in fields {
+        let field_tokens = tokenize(field.text);
+        if let Some(quality) = quality_of(field.text, &field_tokens, query) {
+            total += quality.points() * field.weight;
+            let reason = quality.reason(field.label, field.text, query.tokens.len());
+            if reasons.len() < MAX_REASONS && !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+    }
+    total
+}
+
+fn group_of<'a>(graph: &'a Graph, id: &Option<String>) -> Option<&'a Group> {
+    graph
+        .groups
+        .iter()
+        .find(|group| Some(&group.id) == id.as_ref())
+}
+
+fn node_candidate(graph: &Graph, node: &Node, query: &Query) -> Option<Candidate> {
+    let group = group_of(graph, &node.group_id);
+    let mut fields: Vec<Field<'_>> = vec![
+        Field {
+            label: "nombre",
+            text: &node.label,
+            weight: WEIGHT_NAME,
+        },
+        Field {
+            label: "id",
+            text: &node.id,
+            weight: WEIGHT_ID,
+        },
+    ];
+    if let Some(path) = node.path.as_deref().filter(|p| !p.is_empty()) {
+        fields.push(Field {
+            label: "ruta",
+            text: path,
+            weight: WEIGHT_PATH,
+        });
+    }
+    if !node.summary.is_empty() {
+        fields.push(Field {
+            label: "resumen",
+            text: &node.summary,
+            weight: WEIGHT_TEXT,
+        });
+    }
+    if let Some(group) = group {
+        fields.push(Field {
+            label: "grupo",
+            text: &group.label,
+            weight: WEIGHT_TEXT,
+        });
+        fields.push(Field {
+            label: "id de grupo",
+            text: &group.id,
+            weight: WEIGHT_TEXT,
+        });
+    }
+    let mut reasons = Vec::new();
+    let score = score_fields(&fields, query, &mut reasons);
+    if score == 0 {
+        return None;
+    }
+    Some(Candidate {
+        score,
+        type_rank: 0,
+        key: format!("component:{}", node.id),
+        result: LocateResult {
+            result_type: "component".into(),
+            score,
+            id: Some(node.id.clone()),
+            title: node.label.clone(),
+            summary: Some(node.summary.clone()),
+            path: node.path.clone(),
+            line: None,
+            kind: None,
+            language: None,
+            group_id: node.group_id.clone(),
+            group_label: group.map(|g| g.label.clone()),
+            from: None,
+            to: None,
+            evidence_path: None,
+            reasons,
+        },
+    })
+}
+
+fn group_candidate(group: &Group, query: &Query) -> Option<Candidate> {
+    let fields = [
+        Field {
+            label: "nombre",
+            text: &group.label,
+            weight: WEIGHT_NAME,
+        },
+        Field {
+            label: "id",
+            text: &group.id,
+            weight: WEIGHT_ID,
+        },
+    ];
+    let mut reasons = Vec::new();
+    let score = score_fields(&fields, query, &mut reasons);
+    if score == 0 {
+        return None;
+    }
+    Some(Candidate {
+        score,
+        type_rank: 2,
+        key: format!("group:{}", group.id),
+        result: LocateResult {
+            result_type: "group".into(),
+            score,
+            id: Some(group.id.clone()),
+            title: group.label.clone(),
+            summary: None,
+            path: None,
+            line: None,
+            kind: None,
+            language: None,
+            group_id: None,
+            group_label: None,
+            from: None,
+            to: None,
+            evidence_path: None,
+            reasons,
+        },
+    })
+}
+
+fn edge_candidate(graph: &Graph, edge: &Edge, index: usize, query: &Query) -> Option<Candidate> {
+    let name_of = |id: &str| -> String {
+        graph
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map(|node| node.label.clone())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let from_label = name_of(&edge.from);
+    let to_label = name_of(&edge.to);
+    let mut fields: Vec<Field<'_>> = vec![
+        Field {
+            label: "etiqueta",
+            text: &edge.label,
+            weight: WEIGHT_NAME,
+        },
+        Field {
+            label: "origen",
+            text: &from_label,
+            weight: WEIGHT_TEXT,
+        },
+        Field {
+            label: "destino",
+            text: &to_label,
+            weight: WEIGHT_TEXT,
+        },
+    ];
+    if let Some(path) = edge.evidence_path.as_deref().filter(|p| !p.is_empty()) {
+        fields.push(Field {
+            label: "evidencia",
+            text: path,
+            weight: WEIGHT_TEXT,
+        });
+    }
+    let mut reasons = Vec::new();
+    let score = score_fields(&fields, query, &mut reasons);
+    if score == 0 {
+        return None;
+    }
+    Some(Candidate {
+        score,
+        type_rank: 3,
+        key: format!(
+            "relationship:{index}:{}:{}:{}",
+            edge.from, edge.to, edge.label
+        ),
+        result: LocateResult {
+            result_type: "relationship".into(),
+            score,
+            id: None,
+            title: format!("{} → {}: {}", from_label, to_label, edge.label),
+            summary: None,
+            path: None,
+            line: None,
+            kind: None,
+            language: None,
+            group_id: None,
+            group_label: None,
+            from: Some(edge.from.clone()),
+            to: Some(edge.to.clone()),
+            evidence_path: edge.evidence_path.clone(),
+            reasons,
+        },
+    })
+}
+
+fn symbol_candidate(path: &str, symbol: &symbol_index::Symbol, query: &Query) -> Option<Candidate> {
+    let fields = [
+        Field {
+            label: "símbolo",
+            text: &symbol.name,
+            weight: WEIGHT_NAME,
+        },
+        Field {
+            label: "tipo",
+            text: &symbol.kind,
+            weight: WEIGHT_TEXT,
+        },
+        Field {
+            label: "lenguaje",
+            text: &symbol.language,
+            weight: WEIGHT_LANGUAGE,
+        },
+        Field {
+            label: "ruta",
+            text: path,
+            weight: WEIGHT_PATH,
+        },
+    ];
+    let mut reasons = Vec::new();
+    let score = score_fields(&fields, query, &mut reasons);
+    if score == 0 {
+        return None;
+    }
+    Some(Candidate {
+        score,
+        type_rank: 1,
+        key: format!(
+            "symbol:{path}:{:010}:{}:{}",
+            symbol.line, symbol.name, symbol.kind
+        ),
+        result: LocateResult {
+            result_type: "symbol".into(),
+            score,
+            id: Some(symbol.name.clone()),
+            title: symbol.name.clone(),
+            summary: None,
+            path: Some(path.to_string()),
+            line: Some(symbol.line),
+            kind: Some(symbol.kind.clone()),
+            language: Some(symbol.language.clone()),
+            group_id: None,
+            group_label: None,
+            from: None,
+            to: None,
+            evidence_path: None,
+            reasons,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Informe
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(Debug, Deserialize)]
+struct LocateReport {
+    query: String,
+    project_path: String,
+    total_matches: usize,
+    returned: usize,
+    limit: usize,
+    truncated: bool,
+    symbol_index_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+    results: Vec<LocateResult>,
+}
+
+/// Busca candidatos deterministas y rankeados en la caché de un proyecto:
+/// componentes, grupos y relaciones del grafo, más los símbolos del índice
+/// local (funciones, métodos, identificadores y comandos), incluidos
+/// archivos que no están en el grafo.
+///
+/// Contrato público para MCP y la CLI:
+///
+/// - `conn`: conexión a la caché; funciona en modo de solo lectura y nunca
+///   escribe. El aviso de vigencia compara hashes del código actual.
+/// - `project_path`: raíz del proyecto cacheado o un subdirectorio suyo (se
+///   resuelve igual que en `map`/`component`).
+/// - `query`: texto libre multi-palabra, insensible a mayúsculas y acentos,
+///   con soporte de `snake_case`/`camelCase` en español e inglés.
+/// - `format`: `"markdown"` (defecto, también `""`) o `"json"`.
+/// - `limit`: máximo de resultados devueltos (1..=100; se acota).
+///
+/// Devuelve `Err` solo ante entradas inválidas o un proyecto sin caché; cero
+/// coincidencias es un informe válido. Una base sin tablas de símbolos
+/// (legacy) se tolera y se reporta con `symbolIndexAvailable: false`.
+pub fn locate(
+    conn: &Connection,
+    project_path: &str,
+    query: &str,
+    format: &str,
+    limit: usize,
+) -> Result<String, String> {
+    if !matches!(format, "" | "markdown" | "json") {
+        return Err(format!("formato de locate desconocido: {format}"));
+    }
+    let query = Query::new(query)?;
+    let limit = limit.clamp(1, MAX_LOCATE_LIMIT);
+    let path = crate::arch_query::project(conn, project_path)?;
+    let diagram =
+        cache::get_diagram(conn, &path)?.ok_or_else(|| format!("no hay diagrama para {path}"))?;
+    let graph = parse_graph(&diagram.graph_json)?;
+    let symbol_available =
+        symbol_index::project_index_available(conn, &path, diagram.content_hash.as_deref())?;
+    let mut candidates = Vec::with_capacity(2 * limit);
+    let mut total = 0;
+    let rank = |a: &Candidate, b: &Candidate| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.type_rank.cmp(&b.type_rank))
+            .then_with(|| a.key.cmp(&b.key))
+    };
+    // Contar todas las coincidencias, conservando solo las mejores por lote.
+    let mut consider = |candidate: Option<Candidate>| {
+        if let Some(candidate) = candidate {
+            total += 1;
+            candidates.push(candidate);
+            if candidates.len() >= 2 * limit {
+                candidates.sort_unstable_by(rank);
+                candidates.truncate(limit);
+            }
+        }
+    };
+    for node in &graph.nodes {
+        consider(node_candidate(&graph, node, &query));
+    }
+    for group in &graph.groups {
+        consider(group_candidate(group, &query));
+    }
+    for (index, edge) in graph.edges.iter().enumerate() {
+        consider(edge_candidate(&graph, edge, index, &query));
+    }
+    if symbol_available {
+        symbol_index::visit_symbols(conn, &path, |file, symbol| {
+            consider(symbol_candidate(&file, &symbol, &query));
+        })?;
+    }
+    candidates.sort_unstable_by(rank);
+    let truncated = total > limit;
+    let results: Vec<LocateResult> = candidates
+        .into_iter()
+        .take(limit)
+        .map(|candidate| candidate.result)
+        .collect();
+    let report = LocateReport {
+        query: query.raw,
+        project_path: path.clone(),
+        total_matches: total,
+        returned: results.len(),
+        limit,
+        truncated,
+        symbol_index_available: symbol_available,
+        warning: crate::arch_query::cache_freshness_warning(conn, &path),
+        results,
+    };
+    match format {
+        "json" => serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("no se pudo serializar el informe de locate: {e}")),
+        _ => Ok(render_markdown(&report)),
+    }
+}
+
+fn render_markdown(report: &LocateReport) -> String {
+    let mut lines = vec![
+        format!("# Locate: «{}»", report.query),
+        String::new(),
+        format!("- Proyecto: `{}`", report.project_path),
+        format!(
+            "- Coincidencias: {} de {} (límite {})",
+            report.returned, report.total_matches, report.limit
+        ),
+    ];
+    if let Some(warning) = &report.warning {
+        lines.push(warning.clone());
+    }
+    if !report.symbol_index_available {
+        lines.push(
+            "- Índice de símbolos: no disponible; se completa con cache create/update".into(),
+        );
+    }
+    if report.results.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "Sin coincidencias. Prueba con menos palabras o revisa `arch-view-cli map`.".into(),
+        );
+        return lines.join("\n");
+    }
+    for (index, result) in report.results.iter().enumerate() {
+        lines.push(String::new());
+        match result.result_type.as_str() {
+            "component" => {
+                let id = result.id.as_deref().unwrap_or_default();
+                lines.push(format!(
+                    "## {}. Componente: {} (`{}`) — {} pts",
+                    index + 1,
+                    result.title,
+                    id,
+                    result.score
+                ));
+                if let Some(label) = &result.group_label {
+                    let group_id = result.group_id.as_deref().unwrap_or_default();
+                    lines.push(format!("- Grupo: {label} (`{group_id}`)"));
+                }
+                if let Some(path) = &result.path {
+                    lines.push(format!("- Ruta: `{path}`"));
+                }
+            }
+            "symbol" => {
+                let kind = result.kind.as_deref().unwrap_or("símbolo");
+                let language = result.language.as_deref().unwrap_or_default();
+                lines.push(format!(
+                    "## {}. Símbolo: `{}` — {} ({}) — {} pts",
+                    index + 1,
+                    result.title,
+                    kind,
+                    language,
+                    result.score
+                ));
+                if let Some(path) = &result.path {
+                    let line = result.line.map(|l| l.to_string()).unwrap_or_default();
+                    lines.push(format!("- Ruta: `{path}:{line}`"));
+                }
+            }
+            "group" => {
+                let id = result.id.as_deref().unwrap_or_default();
+                lines.push(format!(
+                    "## {}. Grupo: {} (`{}`) — {} pts",
+                    index + 1,
+                    result.title,
+                    id,
+                    result.score
+                ));
+            }
+            _ => {
+                lines.push(format!(
+                    "## {}. Relación: {} — {} pts",
+                    index + 1,
+                    result.title,
+                    result.score
+                ));
+                if let Some(evidence) = &result.evidence_path {
+                    lines.push(format!("- Evidencia: `{evidence}`"));
+                }
+            }
+        }
+        lines.push("- Razones:".into());
+        for reason in &result.reasons {
+            lines.push(format!("  - {reason}"));
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn write(path: &std::path::Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn graph_json() -> String {
+        serde_json::json!({
+            "explanation": "Arquitectura de prueba para locate",
+            "groups": [
+                {"id": "core", "label": "Núcleo"},
+                {"id": "img", "label": "Imágenes"}
+            ],
+            "nodes": [
+                {"id": "cache", "label": "Caché", "groupId": "core", "shape": "box",
+                 "path": "src/cache.rs", "summary": "Guarda el índice de imágenes"},
+                {"id": "api", "label": "API", "groupId": "core", "shape": "box",
+                 "path": "src/api.rs", "summary": "Punto de entrada"},
+                {"id": "render", "label": "Renderizador", "groupId": "img", "shape": "box",
+                 "path": "src/render.tsx", "summary": "Dibuja el panel"}
+            ],
+            "edges": [
+                {"from": "api", "to": "cache", "label": "consulta", "style": "solid",
+                 "evidencePath": "src/api.rs"}
+            ]
+        })
+        .to_string()
+    }
+
+    /// Proyecto temporal con diagrama cacheado y archivos reales.
+    fn seed() -> (tempfile::TempDir, Connection, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        write(&project.join("src/api.rs"), "pub fn api() {}\n");
+        write(&project.join("src/cache.rs"), "pub fn update_cache() {}\n");
+        write(
+            &project.join("src/hidden.ts"),
+            "export function sinNodo() {}\n",
+        );
+        let conn = cache::init_db(&dir.path().join("cache.db")).unwrap();
+        let path = project.to_string_lossy().into_owned();
+        let scan = crate::scanner::compute_tree_hash_and_scan(&project).unwrap();
+        conn.execute(
+            "INSERT INTO cache_generations (project_path,generation,tree_hash,content_hash,scan_hash,created_at)
+             VALUES (?1,1,?2,?3,?4,42)",
+            params![path, scan.tree_hash, scan.content_hash, scan.scan_hash],
+        ).unwrap();
+        cache::put_diagram(
+            &conn,
+            &crate::models::CachedDiagram {
+                project_path: path.clone(),
+                tree_hash: scan.tree_hash,
+                model: "test".into(),
+                explanation: "grafo de locate".into(),
+                graph_json: graph_json(),
+                mermaid_code: "flowchart TD".into(),
+                source_paths_json: "[]".into(),
+                updated_at: 42,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (dir, conn, path)
+    }
+
+    // --- Tokenización ----------------------------------------------------------
+
+    #[test]
+    fn folding_and_tokenization() {
+        assert_eq!(fold("Índice de Caché"), "indice de cache");
+        assert_eq!(squashed("guardar imagen"), "guardarimagen");
+        assert_eq!(squashed("Guardar_Imagen"), "guardarimagen");
+        assert_eq!(squashed("guardarImagen"), "guardarimagen");
+        assert_eq!(tokenize("guardar imagen"), vec!["guardar", "imagen"]);
+        assert_eq!(tokenize("guardarImagen"), vec!["guardar", "imagen"]);
+        assert_eq!(tokenize("guardar_imagen"), vec!["guardar", "imagen"]);
+        assert_eq!(tokenize("Guardar IMAGEN"), vec!["guardar", "imagen"]);
+        assert_eq!(tokenize("cache-update"), vec!["cache", "update"]);
+        assert_eq!(tokenize("HTTPServer"), vec!["http", "server"]);
+        assert_eq!(tokenize("utf8Encoder"), vec!["utf", "8", "encoder"]);
+        assert_eq!(tokenize("api api"), vec!["api"]);
+        assert!(tokenize("¿?¡!...").is_empty());
+    }
+
+    // --- locate ------------------------------------------------------------------
+
+    #[test]
+    fn locate_ranks_strong_matches_first_and_searches_all_graph_fields() {
+        let symbols = [
+            ("src/cache.rs", 3, "update_cache", "function", "rust"),
+            ("src/hidden.ts", 1, "sinNodo", "function", "typescript"),
+        ];
+        let (dir, conn, path) = seed();
+        seed_symbols(&conn, &path, &symbols);
+
+        // Consulta por id exacto del nodo: el componente va primero.
+        let report = locate_report(&conn, &path, "cache");
+        assert!(!report.results.is_empty());
+        assert_eq!(report.results[0].result_type, "component");
+        assert_eq!(report.results[0].id.as_deref(), Some("cache"));
+        assert!(report.symbol_index_available);
+
+        // El resumen del nodo también es buscable.
+        let report = locate_report(&conn, &path, "índice de imágenes");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.result_type == "component" && r.id.as_deref() == Some("cache")),
+            "{report:?}"
+        );
+
+        // Grupos por etiqueta con acentos.
+        let report = locate_report(&conn, &path, "nucleo");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.result_type == "group" && r.id.as_deref() == Some("core")),
+            "{report:?}"
+        );
+
+        // Relaciones por etiqueta y evidencia.
+        let report = locate_report(&conn, &path, "consulta");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.result_type == "relationship"
+                    && r.from.as_deref() == Some("api")
+                    && r.evidence_path.as_deref() == Some("src/api.rs")),
+            "{report:?}"
+        );
+        let _ = dir;
+    }
+
+    fn seed_symbols(
+        conn: &Connection,
+        project_path: &str,
+        symbols: &[(&str, i64, &str, &str, &str)],
+    ) {
+        let hash = cache::get_diagram(conn, project_path)
+            .unwrap()
+            .unwrap()
+            .content_hash
+            .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO symbol_index_meta VALUES (?1, ?2, ?3)",
+            params![project_path, symbol_index::SCHEMA_VERSION, hash],
+        )
+        .unwrap();
+        for (path, line, name, kind, language) in symbols {
+            conn.execute(
+                "INSERT OR IGNORE INTO symbol_index \
+                 (project_path, path, line, name, kind, language) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![project_path, path, line, name, kind, language],
+            )
+            .unwrap();
+        }
+    }
+
+    fn locate_report(conn: &Connection, path: &str, query: &str) -> LocateReport {
+        let output = locate(conn, path, query, "json", DEFAULT_LOCATE_LIMIT).unwrap();
+        serde_json::from_str(&output).unwrap()
+    }
+
+    #[test]
+    fn locate_matches_spanish_multiword_snake_and_camel() {
+        let (dir, conn, path) = seed();
+        seed_symbols(
+            &conn,
+            &path,
+            &[
+                ("src/img.rs", 12, "guardar_imagen", "function", "rust"),
+                ("src/img.rs", 30, "guardarImagen", "function", "typescript"),
+                ("src/ui.py", 5, "ÍndiceDeCaché", "class", "python"),
+            ],
+        );
+        for query in [
+            "guardar imagen",
+            "Guardar Imagen",
+            "guardar_imagen",
+            "GUARDAR IMAGEN",
+        ] {
+            let report = locate_report(&conn, &path, query);
+            let names: Vec<&str> = report
+                .results
+                .iter()
+                .filter(|r| r.result_type == "symbol")
+                .map(|r| r.id.as_deref().unwrap_or_default())
+                .collect();
+            assert!(
+                names.contains(&"guardar_imagen") && names.contains(&"guardarImagen"),
+                "consulta «{query}»: {names:?}"
+            );
+        }
+        let report = locate_report(&conn, &path, "indice de cache");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.result_type == "symbol" && r.id.as_deref() == Some("ÍndiceDeCaché")),
+            "{report:?}"
+        );
+        // La coincidencia exacta puntuá más que una subcadena parcial.
+        let report = locate_report(&conn, &path, "guardar_imagen");
+        let first_symbol = report
+            .results
+            .iter()
+            .find(|r| r.result_type == "symbol")
+            .unwrap();
+        assert_eq!(first_symbol.id.as_deref(), Some("guardar_imagen"));
+        assert!(first_symbol.score >= 200 * WEIGHT_NAME);
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_includes_files_outside_the_graph_and_limits_output() {
+        let (dir, conn, path) = seed();
+        seed_symbols(
+            &conn,
+            &path,
+            &[
+                ("src/hidden.ts", 1, "sinNodo", "function", "typescript"),
+                ("src/other1.rs", 1, "buscar", "function", "rust"),
+                ("src/other2.rs", 1, "buscar", "function", "rust"),
+                ("src/other3.rs", 1, "buscar", "function", "rust"),
+            ],
+        );
+        let report = locate_report(&conn, &path, "sinNodo");
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.result_type == "symbol" && r.path.as_deref() == Some("src/hidden.ts")),
+            "los archivos sin nodo en el grafo deben aparecer: {report:?}"
+        );
+        let limited = locate(&conn, &path, "buscar", "json", 2).unwrap();
+        let limited: LocateReport = serde_json::from_str(&limited).unwrap();
+        assert_eq!(limited.returned, 2);
+        assert_eq!(limited.total_matches, 3);
+        assert!(limited.truncated);
+        let bounded = locate(&conn, &path, "buscar", "json", MAX_LOCATE_LIMIT + 50).unwrap();
+        let bounded: LocateReport = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(bounded.limit, MAX_LOCATE_LIMIT);
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_markdown_format_and_determinism() {
+        let (dir, conn, path) = seed();
+        seed_symbols(
+            &conn,
+            &path,
+            &[("src/cache.rs", 3, "update_cache", "function", "rust")],
+        );
+        let markdown = locate(
+            &conn,
+            &path,
+            "update cache",
+            "markdown",
+            DEFAULT_LOCATE_LIMIT,
+        )
+        .unwrap();
+        assert!(markdown.contains("# Locate: «update cache»"), "{markdown}");
+        assert!(
+            markdown.contains("Símbolo: `update_cache` — function (rust)"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("- Ruta: `src/cache.rs:3`"), "{markdown}");
+        assert!(markdown.contains("- Razones:"), "{markdown}");
+        assert!(markdown.contains("coincidencia exacta"), "{markdown}");
+        // Determinista: dos llamadas devuelven exactamente lo mismo.
+        let again = locate(
+            &conn,
+            &path,
+            "update cache",
+            "markdown",
+            DEFAULT_LOCATE_LIMIT,
+        )
+        .unwrap();
+        assert_eq!(markdown, again);
+        let default_format =
+            locate(&conn, &path, "update cache", "", DEFAULT_LOCATE_LIMIT).unwrap();
+        assert_eq!(markdown, default_format);
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_validates_inputs_and_reports_empty_results() {
+        let (dir, conn, path) = seed();
+        assert!(locate(&conn, &path, "   ", "json", 10).is_err());
+        assert!(locate(&conn, &path, "¿?", "json", 10).is_err());
+        assert!(locate(&conn, &path, "x", "yaml", 10).is_err());
+        let empty = locate_report(&conn, &path, "zzz_inexistente_zzz");
+        assert_eq!(empty.total_matches, 0);
+        assert!(empty.results.is_empty());
+        let markdown = locate(&conn, &path, "zzz_inexistente_zzz", "markdown", 10).unwrap();
+        assert!(markdown.contains("Sin coincidencias"), "{markdown}");
+        assert!(locate(&conn, "/sin/proyecto", "x", "json", 10).is_err());
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_tolerates_databases_without_symbol_tables() {
+        let (dir, conn, path) = seed();
+        conn.execute_batch(
+            "DROP TABLE symbol_index; DROP TABLE symbol_index_files; DROP TABLE symbol_index_meta;",
+        )
+        .unwrap();
+        let report = locate_report(&conn, &path, "cache");
+        assert!(!report.symbol_index_available);
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.result_type == "component" && r.id.as_deref() == Some("cache")),
+            "sin tablas de símbolos el grafo sigue siendo buscable: {report:?}"
+        );
+        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        assert!(
+            markdown.contains("Índice de símbolos: no disponible"),
+            "{markdown}"
+        );
+        // La consulta no recrea las tablas.
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbol_index')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 0);
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_accepts_project_subdirectories() {
+        let (dir, conn, path) = seed();
+        let sub = std::path::Path::new(&path).join("src");
+        let sub = sub.to_string_lossy().into_owned();
+        let report = locate_report(&conn, &sub, "cache");
+        assert!(report
+            .results
+            .iter()
+            .any(|r| r.result_type == "component" && r.id.as_deref() == Some("cache")));
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_checks_project_snapshot_and_prioritizes_related_words() {
+        let (_dir, conn, path) = seed();
+        assert!(!locate_report(&conn, &path, "export").symbol_index_available);
+        seed_symbols(
+            &conn,
+            &path,
+            &[
+                ("a.rs", 1, "png_test", "function", "rust"),
+                ("z.tsx", 2, "exportPng", "function", "typescript"),
+            ],
+        );
+        assert_eq!(
+            locate_report(&conn, &path, "Exportar PNG").results[0].title,
+            "exportPng"
+        );
+        conn.execute("UPDATE symbol_index_meta SET content_hash='other'", [])
+            .unwrap();
+        let result = locate_report(&conn, &path, "exportPng");
+        assert!(!result.symbol_index_available && result.results.is_empty());
+        assert!(locate(&conn, &path, &"a".repeat(513), "json", 1).is_err());
+    }
+}

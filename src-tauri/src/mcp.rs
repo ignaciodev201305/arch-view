@@ -182,6 +182,38 @@ fn tools_list() -> Value {
             },
         },
         {
+            "name": "arch_locate",
+            "description": "Localiza por palabras clave una funcionalidad en el grafo y los símbolos de la caché. Devuelve candidatos ordenados para verificar en el código, incluso en archivos sin nodo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Ruta del proyecto o de un subdirectorio.",
+                    },
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Palabras de la funcionalidad, nombre de símbolo o ruta.",
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["markdown", "json"],
+                        "default": "markdown",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": crate::locate::DEFAULT_LOCATE_LIMIT,
+                        "maximum": crate::locate::MAX_LOCATE_LIMIT,
+                        "description": "Cantidad máxima de candidatos.",
+                    },
+                },
+                "required": ["project_path", "query"],
+                "additionalProperties": false,
+            },
+        },
+        {
             "name": "get_subsystem_wiki",
             "description": "Devuelve la wiki Markdown de un subsistema de un proyecto. Sin group_id, devuelve el conjunto de wikis disponibles.",
             "inputSchema": {
@@ -356,6 +388,20 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
                 conn,
                 project_path,
                 query,
+            ))
+        }
+        "arch_locate" => {
+            let project_path = required_str(arguments, name, "project_path")?;
+            let query = required_str(arguments, name, "query")?;
+            let format = optional_format(arguments, name, "format", "markdown")?;
+            let limit = optional_usize(arguments, name, "limit")?
+                .unwrap_or(crate::locate::DEFAULT_LOCATE_LIMIT);
+            map_tool_result(crate::arch_query::locate(
+                conn,
+                project_path,
+                query,
+                format,
+                limit,
             ))
         }
         "get_subsystem_wiki" => {
@@ -543,6 +589,7 @@ mod tests {
                 "list_projects",
                 "get_architecture_map",
                 "get_component_context",
+                "arch_locate",
                 "get_subsystem_wiki",
                 "get_sequence_flows",
                 "arch_health",
@@ -586,6 +633,16 @@ mod tests {
         assert_eq!(
             required_names(component_context, "get_component_context"),
             ["project_path", "query"]
+        );
+
+        let locate = find_tool(tools, "arch_locate");
+        assert_eq!(
+            required_names(locate, "arch_locate"),
+            ["project_path", "query"]
+        );
+        assert_eq!(
+            locate["inputSchema"]["properties"]["format"]["enum"],
+            json!(["markdown", "json"])
         );
 
         let subsystem_wiki = find_tool(tools, "get_subsystem_wiki");

@@ -2241,6 +2241,15 @@ pub fn save(
             &artifacts,
             &request.artifacts,
         )?;
+        // El índice de símbolos se mantiene en la misma transacción usando
+        // los content hashes del escaneo que alimenta el snapshot: se
+        // reextrae solo lo cambiado y se mantiene la atomicidad del guardado.
+        crate::symbol_index::update_index(
+            &tx,
+            &current.path,
+            &current.scan,
+            &managed_dirs_for_connection(&tx, &current.path),
+        )?;
         Ok(item)
     })();
     match result {

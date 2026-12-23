@@ -16,7 +16,7 @@ Aplicación de escritorio **local y privada** para generar diagramas de arquitec
 - **Chat con agente local (`src/harness/`)**: pestaña **Preguntar** en el panel derecho con herramientas locales de solo lectura (`search_code`, `read_file`, `get_references`), selector rápido de proveedor/modelo (**Mistral AI** / **OpenRouter**) en el propio chat, ventana de 3 turnos con memoria compacta persistida en SQLite, citas clicables al editor y drawer **Traza** con métricas locales (herramientas, latencia, archivos leídos, secretos redactados y tokens).
 - **Auditoría previa de privacidad**: `AuditModal` con pestañas del payload exacto y redacción automática de secretos (`redactSecrets`). Caché SQLite con invalidación automática por `tree_hash`.
 - **Buscador rápido `Ctrl+K`** con zoom automático al nodo, exportación a PNG y copia del código `.mmd`.
-- **Integración con agentes de coding (`arch-view-cli`, MCP y Skills)**: binario Rust sobre la caché SQLite (`~/.local/share/diagram-projects/cache.db`) con consultas de solo lectura (`projects`, `map`, `component`, `wiki`, `flows`, `health`) y mantenimiento determinista (`cache status/diff/validate/create/update`). El servidor MCP JSON-RPC 2.0 sobre `stdio` (`arch-view-cli mcp`) sigue siendo de solo lectura con seis herramientas, incluida `arch_health`. Skills independientes para [consultas arquitectónicas](skills/arch-view/SKILL.md) y [mantenimiento incremental por el agente](skills/arch-view-cache/SKILL.md), sin llamadas a LLM externos para mantener la caché.
+- **Integración con agentes de coding (`arch-view-cli`, MCP y Skills)**: binario Rust sobre la caché SQLite (`~/.local/share/diagram-projects/cache.db`) con consultas de solo lectura (`projects`, `map`, `component`, `locate`, `wiki`, `flows`, `health`) y mantenimiento determinista (`cache status/diff/validate/create/update`). El servidor MCP JSON-RPC 2.0 sobre `stdio` (`arch-view-cli mcp`) sigue siendo de solo lectura con siete herramientas, entre ellas `arch_health` y `arch_locate`. Skills independientes para [consultas arquitectónicas](skills/arch-view/SKILL.md) y [mantenimiento incremental por el agente](skills/arch-view-cache/SKILL.md), sin llamadas a LLM externos para mantener la caché.
 
 ## Requisitos
 
@@ -59,6 +59,8 @@ Uso por CLI (acepta `ARCHVIEW_DB_PATH` para apuntar a otra `cache.db`):
 arch-view-cli projects
 arch-view-cli map . [--format markdown|mermaid|json]
 arch-view-cli component <ruta_o_nombre> .
+arch-view-cli locate "Exportar PNG" . --limit 5
+arch-view-cli locate save_png_file . --format json
 arch-view-cli wiki [group_id] .
 arch-view-cli flows [flow_key] . [--format markdown|mermaid]
 arch-view-cli health [ruta] [--format markdown|json] [--god-threshold N]
@@ -67,8 +69,12 @@ arch-view-cli cache diff [ruta]
 arch-view-cli cache validate [ruta] --input graph.json [--mermaid] [--graph]
 arch-view-cli cache create [ruta] --input request.json
 arch-view-cli cache update [ruta] --input request.json
-arch-view-cli mcp    # servidor MCP JSON-RPC 2.0 de solo lectura sobre stdio (6 herramientas)
+arch-view-cli mcp    # servidor MCP JSON-RPC 2.0 de solo lectura sobre stdio (7 herramientas)
 ```
+
+Usa `locate` para buscar una funcionalidad por palabras clave o símbolo. Ordena coincidencias en nombres, rutas, resúmenes, grupos, conexiones y definiciones indexadas, incluso en archivos fuera del grafo principal. Usa `component` para consultar un nodo conocido y sus vecinos. La herramienta MCP de solo lectura `arch_locate` recibe `project_path`, `query` y, opcionalmente, `format` (Markdown o JSON) y `limit`. Comprueba las líneas sugeridas en el código antes de editar.
+
+El índice local de símbolos se mantiene al guardar la caché. Las cachés antiguas aún pueden devolver coincidencias del grafo. El extractor reconoce declaraciones habituales de Rust, TypeScript/JavaScript (incluidos JSX y TSX) y Python. Indexa hasta 5000 definiciones por archivo y omite archivos de más de 1 MiB. `locate` devuelve hasta 20 candidatos por defecto, con un máximo de 100. Las consultas nunca modifican la caché.
 
 Para que tus agentes de coding usen el CLI automáticamente, enlaza la skill incluida:
 

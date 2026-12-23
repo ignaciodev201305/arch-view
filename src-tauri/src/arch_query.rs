@@ -6,39 +6,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache;
 
+/// Re-exportación del contrato público de `locate` para MCP y la CLI:
+/// `arch_query::locate(conn, project_path, query, format, limit)`.
+pub use crate::locate::locate;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Graph {
+pub(crate) struct Graph {
     #[serde(default)]
-    groups: Vec<Group>,
+    pub(crate) groups: Vec<Group>,
     #[serde(default)]
-    nodes: Vec<Node>,
+    pub(crate) nodes: Vec<Node>,
     #[serde(default)]
-    edges: Vec<Edge>,
+    pub(crate) edges: Vec<Edge>,
 }
 #[derive(Deserialize)]
-struct Group {
-    id: String,
-    label: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Node {
-    id: String,
-    label: String,
-    group_id: Option<String>,
-    path: Option<String>,
-    #[serde(default)]
-    summary: String,
+pub(crate) struct Group {
+    pub(crate) id: String,
+    pub(crate) label: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Edge {
-    from: String,
-    to: String,
+pub(crate) struct Node {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) group_id: Option<String>,
+    pub(crate) path: Option<String>,
     #[serde(default)]
-    label: String,
-    evidence_path: Option<String>,
+    pub(crate) summary: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Edge {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    #[serde(default)]
+    pub(crate) label: String,
+    pub(crate) evidence_path: Option<String>,
 }
 #[derive(Deserialize)]
 struct Sequence {
@@ -173,7 +177,7 @@ pub fn cache_freshness_warning(conn: &Connection, path: &str) -> Option<String> 
         )),
     }
 }
-fn parse_graph(json: &str) -> Result<Graph, String> {
+pub(crate) fn parse_graph(json: &str) -> Result<Graph, String> {
     serde_json::from_str(json).map_err(|e| format!("grafo JSON inválido: {e}"))
 }
 fn node_name<'a>(graph: &'a Graph, id: &'a str) -> &'a str {

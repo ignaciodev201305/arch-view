@@ -2,9 +2,12 @@ pub mod arch_query;
 pub mod cache;
 pub mod cache_maintenance;
 pub mod files;
+pub mod locate;
 pub mod mcp;
 pub mod models;
 pub mod scanner;
+mod symbol_extract;
+mod symbol_index;
 
 use std::collections::HashMap;
 use std::path::Path;

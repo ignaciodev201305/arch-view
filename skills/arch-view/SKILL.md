@@ -26,6 +26,7 @@ Operational contract — never infer absence from the cache:
 - If `cacheStatus` is not `fresh`, the symbol index is missing (`symbolIndexAvailable: false`), or the report returns zero matches, search the live code with a bounded scope (targeted paths or symbol names) before concluding that a feature or symbol does not exist.
 - "Not mapped" is not "does not exist": `locate` only reflects the last saved generation and never updates the cache during queries.
 - Stale reports may cite moved lines or deleted files; treat every cached location as a lead to confirm against the current source.
+- Each JSON result carries `source` (`cache` or `live`) and `verification`: `verified` (the cached line was re-read from the live file), `stale_line` (the file changed and the line no longer defines the symbol), `missing_file` (the file is gone), or `unverified` (graph results in this phase), with a human-readable `verificationReason` when not verified.
 
 ## Trace one operation across a native interface
 

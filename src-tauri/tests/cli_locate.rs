@@ -630,3 +630,106 @@ fn cli_locate_reports_structured_cache_freshness() {
     assert!(text.contains("«No mapeado» no significa «no existe»"), "{text}");
     assert!(text.contains("actualiza la caché"), "{text}");
 }
+
+/// Verificación por resultado: cada símbolo devuelto se comprueba contra el
+/// archivo vivo; los resultados del grafo quedan `unverified` en esta fase.
+#[test]
+fn cli_locate_verifies_returned_symbols_against_live_files() {
+    let (_dir, project, db, project_str) = setup_project();
+    create_initial_cache(&db, &project_str);
+    let before = fs::read(&db).unwrap();
+    let find_symbol = |report: &Value, id: &str| {
+        report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["resultType"] == "symbol" && r["id"] == id)
+            .unwrap_or_else(|| panic!("falta el símbolo {id}: {report}"))
+            .clone()
+    };
+
+    // Vigente: la línea cacheada sigue definiendo el símbolo.
+    let report = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "guardar",
+            "imagen",
+            &project_str,
+            "--format",
+            "json",
+        ],
+    );
+    let verified = find_symbol(&report, "guardar_imagen");
+    assert_eq!(verified["source"], "cache");
+    assert_eq!(verified["verification"], "verified");
+    assert!(verified["verificationReason"].is_null(), "{verified}");
+
+    // Componente del grafo: unverified en esta fase.
+    let report = run_cli_json(&db, &["locate", "api", &project_str, "--format", "json"]);
+    let component = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["resultType"] == "component" && r["id"] == "api")
+        .unwrap()
+        .clone();
+    assert_eq!(component["verification"], "unverified", "{component}");
+    assert!(component["verificationReason"].is_string());
+
+    // Modificado tras cachear: la línea 4 ya no contiene el símbolo.
+    write_file(
+        &project.join("src/api.rs"),
+        "// comentario nuevo\n// segunda línea\n\n#[tauri::command]\npub fn guardar_imagen(ruta: String) -> String {\n    ruta\n}\n",
+    );
+    let report = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "guardar",
+            "imagen",
+            &project_str,
+            "--format",
+            "json",
+        ],
+    );
+    let stale = find_symbol(&report, "guardar_imagen");
+    assert_eq!(stale["verification"], "stale_line", "{stale}");
+    assert!(stale["verificationReason"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("ya no contiene"));
+
+    // Borrado tras cachear: missing_file.
+    fs::remove_file(project.join("src/herramientas.py")).unwrap();
+    let report = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "procesar",
+            "pedido",
+            &project_str,
+            "--format",
+            "json",
+        ],
+    );
+    let missing = find_symbol(&report, "procesar");
+    assert_eq!(missing["verification"], "missing_file", "{missing}");
+    assert!(missing["verificationReason"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("ya no existe"));
+
+    // El markdown muestra la verificación de cada símbolo.
+    let markdown = run_cli(
+        &db,
+        &["locate", "guardar", "imagen", &project_str],
+        None,
+    );
+    let text = String::from_utf8(markdown.stdout).unwrap();
+    assert!(text.contains("- Verificación: stale_line"), "{text}");
+    assert!(text.contains("ya no contiene"), "{text}");
+
+    // La verificación jamás escribe la base.
+    assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
+}

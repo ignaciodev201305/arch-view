@@ -253,6 +253,24 @@ pub struct LocateResult {
     pub to: Option<String>,
     pub evidence_path: Option<String>,
     pub reasons: Vec<String>,
+    /// `cache` (grafo o índice guardado) o `live` (fallback en vivo).
+    pub source: String,
+    /// `verified`, `stale_line`, `missing_file` o `unverified`.
+    pub verification: String,
+    /// Razón legible cuando la verificación no es `verified`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_reason: Option<String>,
+}
+
+impl LocateResult {
+    /// Resultado servido desde la caché sin verificación en esta fase.
+    fn unverified_graph_result(reason: &str) -> (String, String, Option<String>) {
+        (
+            "cache".into(),
+            "unverified".into(),
+            Some(reason.into()),
+        )
+    }
 }
 
 /// Candidato con las claves de ordenación deterministas.
@@ -350,6 +368,11 @@ fn node_candidate(graph: &Graph, node: &Node, query: &Query) -> Option<Candidate
             to: None,
             evidence_path: None,
             reasons,
+            source: "cache".into(),
+            verification: "unverified".into(),
+            verification_reason: Some(
+                "los componentes del grafo no se verifican contra el código vivo en esta fase".into(),
+            ),
         },
     })
 }
@@ -392,6 +415,11 @@ fn group_candidate(group: &Group, query: &Query) -> Option<Candidate> {
             to: None,
             evidence_path: None,
             reasons,
+            source: "cache".into(),
+            verification: "unverified".into(),
+            verification_reason: Some(
+                "los grupos del grafo no se verifican contra el código vivo en esta fase".into(),
+            ),
         },
     })
 }
@@ -459,6 +487,12 @@ fn edge_candidate(graph: &Graph, edge: &Edge, index: usize, query: &Query) -> Op
             to: Some(edge.to.clone()),
             evidence_path: edge.evidence_path.clone(),
             reasons,
+            source: "cache".into(),
+            verification: "unverified".into(),
+            verification_reason: Some(
+                "las relaciones del grafo no se verifican contra el código vivo en esta fase"
+                    .into(),
+            ),
         },
     })
 }
@@ -514,8 +548,148 @@ fn symbol_candidate(path: &str, symbol: &symbol_index::Symbol, query: &Query) ->
             to: None,
             evidence_path: None,
             reasons,
+            // La verificación contra el archivo vivo ocurre tras el
+            // truncado, solo para los resultados devueltos.
+            source: "cache".into(),
+            verification: "unverified".into(),
+            verification_reason: None,
         },
     })
+}
+
+// ---------------------------------------------------------------------------
+// Verificación contra el código vivo
+// ---------------------------------------------------------------------------
+
+/// Resultado de comprobar una línea cacheada contra el archivo vivo.
+enum LiveCheck {
+    /// La línea viva contiene el nombre del símbolo.
+    Verified,
+    /// El archivo abre pero la línea ya no coincide (o ya no existe).
+    StaleLine,
+    /// El archivo no existe bajo la raíz del proyecto.
+    MissingFile,
+    /// No se pudo leer por cualquier otro motivo.
+    Unverified(String),
+}
+
+/// Abre el archivo citado por la caché con lectura confinada (misma raíz,
+/// directorios gestionados y tope de bytes que usa el índice) y compara la
+/// línea cacheada con el nombre del símbolo, sin distinguir mayúsculas.
+fn check_live_line(
+    root: &crate::files::ConfinedRoot,
+    canonical_root: &std::path::Path,
+    managed_dirs: &[std::path::PathBuf],
+    max_bytes: u64,
+    rel_path: &str,
+    line: usize,
+    name: &str,
+) -> LiveCheck {
+    let Some(canonical) = canonical_root.join(rel_path).canonicalize().ok() else {
+        return LiveCheck::MissingFile;
+    };
+    let Some(handle) =
+        crate::files::open_confined_file_prechecked(root, &canonical, managed_dirs, max_bytes)
+    else {
+        // La ruta canonicaliza (existe bajo la raíz) pero la apertura
+        // confinada la rechaza (supera el tope, excluida o sin acceso):
+        // no es un archivo faltante, es una verificación no concluyente.
+        return LiveCheck::Unverified(format!(
+            "no se pudo abrir `{rel_path}` bajo la raíz del proyecto para verificar la línea {line}"
+        ));
+    };
+    let Some(bytes) = crate::files::read_confined_from_open_file(handle, max_bytes) else {
+        return LiveCheck::Unverified(format!(
+            "no se pudo leer `{rel_path}` para verificar la línea {line}"
+        ));
+    };
+    if bytes.contains(&0) {
+        return LiveCheck::Unverified(format!(
+            "`{rel_path}` ya no es un archivo de texto legible"
+        ));
+    }
+    let Ok(content) = std::str::from_utf8(&bytes) else {
+        return LiveCheck::Unverified(format!(
+            "`{rel_path}` ya no es un archivo de texto legible"
+        ));
+    };
+    match line.checked_sub(1).and_then(|index| content.lines().nth(index)) {
+        Some(text) if text.to_lowercase().contains(&name.to_lowercase()) => LiveCheck::Verified,
+        Some(_) => LiveCheck::StaleLine,
+        None => LiveCheck::StaleLine,
+    }
+}
+
+/// Verifica los símbolos ya devueltos (a lo sumo `limit`) contra el código
+/// vivo. Estrictamente de solo lectura; los resultados del grafo quedan
+/// `unverified` en esta fase.
+fn verify_returned_symbols(project_path: &str, results: &mut [LocateResult]) {
+    let unverified_all = |results: &mut [LocateResult], reason: &str| {
+        for result in results.iter_mut().filter(|r| r.result_type == "symbol") {
+            result.verification = "unverified".into();
+            result.verification_reason = Some(reason.into());
+        }
+    };
+    let Ok(canonical_root) = std::fs::canonicalize(std::path::Path::new(project_path)) else {
+        unverified_all(
+            results,
+            "no se pudo abrir la raíz del proyecto para verificar",
+        );
+        return;
+    };
+    let Some(root) = crate::files::ConfinedRoot::new(&canonical_root) else {
+        unverified_all(
+            results,
+            "no se pudo abrir la raíz del proyecto para verificar",
+        );
+        return;
+    };
+    let managed_dirs = cache::effective_managed_data_dirs();
+    let max_bytes = symbol_index::MAX_SYMBOL_FILE_BYTES;
+    for result in results.iter_mut() {
+        if result.result_type != "symbol" {
+            continue;
+        }
+        let (path, line) = match (result.path.as_deref(), result.line) {
+            (Some(path), Some(line)) => (path, line),
+            _ => {
+                result.verification_reason =
+                    Some("símbolo del índice sin ruta o línea; no se pudo verificar".into());
+                continue;
+            }
+        };
+        match check_live_line(
+            &root,
+            &canonical_root,
+            &managed_dirs,
+            max_bytes,
+            path,
+            line,
+            &result.title,
+        ) {
+            LiveCheck::Verified => {
+                result.verification = "verified".into();
+                result.verification_reason = None;
+            }
+            LiveCheck::StaleLine => {
+                result.verification = "stale_line".into();
+                result.verification_reason = Some(format!(
+                    "la línea {line} de `{path}` ya no contiene «{}»; el archivo cambió tras la generación guardada",
+                    result.title
+                ));
+            }
+            LiveCheck::MissingFile => {
+                result.verification = "missing_file".into();
+                result.verification_reason = Some(format!(
+                    "`{path}` ya no existe bajo la raíz del proyecto"
+                ));
+            }
+            LiveCheck::Unverified(reason) => {
+                result.verification = "unverified".into();
+                result.verification_reason = Some(reason);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +739,9 @@ struct LocateReport {
 /// `symbolIndexAvailable: false`. La vigencia llega estructurada en
 /// `cacheStatus` (`fresh`/`stale`/`unknown`), `baselineRequired` y
 /// `changedFiles`; `warning` conserva el texto legible por compatibilidad.
+/// Cada resultado lleva `source` (`cache`/`live`) y `verification`
+/// (`verified`/`stale_line`/`missing_file`/`unverified`): los símbolos
+/// devueltos se comprueban contra el archivo vivo con lectura confinada.
 pub fn locate(
     conn: &Connection,
     project_path: &str,
@@ -618,11 +795,13 @@ pub fn locate(
     }
     candidates.sort_unstable_by(rank);
     let truncated = total > limit;
-    let results: Vec<LocateResult> = candidates
+    let mut results: Vec<LocateResult> = candidates
         .into_iter()
         .take(limit)
         .map(|candidate| candidate.result)
         .collect();
+    // La verificación solo toca los resultados ya truncados: costo ≤ limit.
+    verify_returned_symbols(&path, &mut results);
     let freshness = crate::arch_query::cache_freshness(conn, &path);
     let report = LocateReport {
         query: query.raw,
@@ -731,6 +910,10 @@ fn render_markdown(report: &LocateReport) -> String {
                 if let Some(path) = &result.path {
                     let line = result.line.map(|l| l.to_string()).unwrap_or_default();
                     lines.push(format!("- Ruta: `{path}:{line}`"));
+                }
+                lines.push(format!("- Verificación: {}", result.verification));
+                if let Some(reason) = &result.verification_reason {
+                    lines.push(format!("  - {reason}"));
                 }
             }
             "group" => {
@@ -1234,6 +1417,144 @@ mod tests {
             "{markdown}"
         );
         assert!(markdown.contains("actualiza la caché"), "{markdown}");
+        let _ = dir;
+    }
+
+    // --- Verificación por resultado ----------------------------------------------
+
+    fn symbol_of<'a>(report: &'a LocateReport, id: &str) -> &'a LocateResult {
+        report
+            .results
+            .iter()
+            .find(|r| r.result_type == "symbol" && r.id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("falta el símbolo {id}: {report:?}"))
+    }
+
+    #[test]
+    fn locate_verifies_returned_symbols_against_live_files() {
+        let (dir, conn, path) = seed();
+        let project = std::path::Path::new(&path);
+        seed_symbols(
+            &conn,
+            &path,
+            &[
+                ("src/api.rs", 1, "api", "function", "rust"),
+                ("src/cache.rs", 1, "update_cache", "function", "rust"),
+                ("src/fantasma.rs", 1, "fantasma", "function", "rust"),
+                ("src/grande.rs", 1, "grande", "function", "rust"),
+                ("src/binario.rs", 1, "binaria", "function", "rust"),
+            ],
+        );
+        // El índice puede apuntar a un archivo binario: la verificación no
+        // puede leerlo como texto.
+        std::fs::write(project.join("src/binario.rs"), b"\x00fn binaria").unwrap();
+        // El archivo existe pero supera el tope de lectura de la verificación.
+        std::fs::write(
+            project.join("src/grande.rs"),
+            format!("fn grande() {{}}\n{}", "x".repeat(1024 * 1024)),
+        )
+        .unwrap();
+        let db = dir.path().join("cache.db");
+        let before = std::fs::read(&db).unwrap();
+
+        // Vigente: la línea viva contiene el nombre del símbolo.
+        let report = locate_report(&conn, &path, "api");
+        let verified = symbol_of(&report, "api");
+        assert_eq!(verified.source, "cache");
+        assert_eq!(verified.verification, "verified");
+        assert!(verified.verification_reason.is_none());
+
+        // Nunca existió en el proyecto: missing_file.
+        let report = locate_report(&conn, &path, "fantasma");
+        let missing = symbol_of(&report, "fantasma");
+        assert_eq!(missing.verification, "missing_file");
+        assert!(missing
+            .verification_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("ya no existe"));
+
+        // Binario: no se puede leer como texto.
+        let report = locate_report(&conn, &path, "binaria");
+        let binary = symbol_of(&report, "binaria");
+        assert_eq!(binary.verification, "unverified");
+        assert!(binary
+            .verification_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("archivo de texto legible"));
+
+        // Existe pero no se puede abrir bajo el tope: unverified, no missing.
+        let report = locate_report(&conn, &path, "grande");
+        let grande = symbol_of(&report, "grande");
+        assert_eq!(grande.verification, "unverified");
+        assert!(grande
+            .verification_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no se pudo abrir"));
+
+        // Modificado tras cachear: la línea ya no define el símbolo.
+        write(&project.join("src/cache.rs"), "// comentario nuevo\n");
+        let report = locate_report(&conn, &path, "update_cache");
+        let stale = symbol_of(&report, "update_cache");
+        assert_eq!(stale.verification, "stale_line");
+        assert!(stale
+            .verification_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("ya no contiene"));
+
+        // Los resultados del grafo quedan unverified con razón legible.
+        let report = locate_report(&conn, &path, "nucleo");
+        let group = report
+            .results
+            .iter()
+            .find(|r| r.result_type == "group")
+            .unwrap();
+        assert_eq!(group.source, "cache");
+        assert_eq!(group.verification, "unverified");
+        assert!(group.verification_reason.is_some());
+
+        // El markdown muestra la verificación de cada símbolo.
+        let markdown = locate(&conn, &path, "update_cache", "markdown", 10).unwrap();
+        assert!(markdown.contains("- Verificación: stale_line"), "{markdown}");
+        assert!(markdown.contains("ya no contiene"), "{markdown}");
+        let fresh_markdown = locate(&conn, &path, "fantasma", "markdown", 10).unwrap();
+        assert!(
+            fresh_markdown.contains("- Verificación: missing_file"),
+            "{fresh_markdown}"
+        );
+
+        // La verificación jamás escribe la base.
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_verification_survives_a_deleted_project_root() {
+        let (dir, conn, path) = seed();
+        seed_symbols(
+            &conn,
+            &path,
+            &[("src/api.rs", 1, "api", "function", "rust")],
+        );
+        std::fs::remove_dir_all(std::path::Path::new(&path)).unwrap();
+        // Sin raíz no hay verificación posible, pero locate sigue sirviendo
+        // la caché: nunca afirma ausencia por no poder comprobar.
+        let report = locate_report(&conn, &path, "api");
+        let symbol = report
+            .results
+            .iter()
+            .find(|r| r.result_type == "symbol")
+            .unwrap();
+        assert_eq!(symbol.verification, "unverified");
+        assert!(symbol
+            .verification_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no se pudo abrir la raíz"));
+        assert_eq!(report.cache_status, "unknown");
         let _ = dir;
     }
 }

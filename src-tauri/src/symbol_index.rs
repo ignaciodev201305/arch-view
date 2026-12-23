@@ -26,7 +26,8 @@ use sha2::{Digest, Sha256};
 pub const SCHEMA_VERSION: i64 = 1;
 
 /// Tamaño máximo de archivo indexado; los mayores se registran sin símbolos.
-const MAX_SYMBOL_FILE_BYTES: u64 = 1024 * 1024;
+/// También es el tope de lectura de la verificación en vivo de `locate`.
+pub(crate) const MAX_SYMBOL_FILE_BYTES: u64 = 1024 * 1024;
 
 fn stored_schema_version(conn: &Connection, project_path: &str) -> Result<Option<i64>, String> {
     if !table_exists(conn, "symbol_index_meta")? {

@@ -183,7 +183,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "arch_locate",
-            "description": "Localiza por palabras clave una funcionalidad en el grafo y los símbolos de la caché. Devuelve candidatos ordenados para verificar en el código, incluso en archivos sin nodo.",
+            "description": "Localiza por palabras clave una funcionalidad en el grafo y los símbolos de la caché, con frescura estructurada y verificación por resultado. Con live_fallback busca además símbolos en el código actual con alcance acotado.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -207,6 +207,11 @@ fn tools_list() -> Value {
                         "default": crate::locate::DEFAULT_LOCATE_LIMIT,
                         "maximum": crate::locate::MAX_LOCATE_LIMIT,
                         "description": "Cantidad máxima de candidatos.",
+                    },
+                    "live_fallback": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Buscar además símbolos en el código actual con alcance acotado; por defecto solo se consulta la caché.",
                     },
                 },
                 "required": ["project_path", "query"],
@@ -322,6 +327,20 @@ fn optional_format<'a>(
     Ok(optional_str(arguments, tool, key)?.unwrap_or(default))
 }
 
+fn optional_bool(
+    arguments: &Value,
+    tool: &str,
+    key: &str,
+) -> Result<Option<bool>, ToolCallError> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ToolCallError::Failed(format!(
+            "{tool}: el argumento '{key}' debe ser un booleano"
+        ))),
+    }
+}
+
 fn optional_usize(
     arguments: &Value,
     tool: &str,
@@ -396,12 +415,15 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
             let format = optional_format(arguments, name, "format", "markdown")?;
             let limit = optional_usize(arguments, name, "limit")?
                 .unwrap_or(crate::locate::DEFAULT_LOCATE_LIMIT);
+            let live_fallback =
+                optional_bool(arguments, name, "live_fallback")?.unwrap_or(false);
             map_tool_result(crate::arch_query::locate(
                 conn,
                 project_path,
                 query,
                 format,
                 limit,
+                live_fallback,
             ))
         }
         "get_subsystem_wiki" => {
@@ -644,6 +666,8 @@ mod tests {
             locate["inputSchema"]["properties"]["format"]["enum"],
             json!(["markdown", "json"])
         );
+        assert_eq!(locate["inputSchema"]["properties"]["live_fallback"]["type"], "boolean");
+        assert_eq!(locate["inputSchema"]["properties"]["live_fallback"]["default"], false);
 
         let subsystem_wiki = find_tool(tools, "get_subsystem_wiki");
         assert_eq!(

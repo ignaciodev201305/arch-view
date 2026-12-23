@@ -63,6 +63,7 @@ arch-view-cli map . [--format markdown|mermaid|json]
 arch-view-cli component <path_or_name> .
 arch-view-cli locate "export PNG" . --limit 5
 arch-view-cli locate save_png_file . --format json
+arch-view-cli locate save_png_file . --live   # bounded live-code fallback (opt-in)
 arch-view-cli wiki [group_id] .
 arch-view-cli flows [flow_key] . [--format markdown|mermaid]
 arch-view-cli health [path] [--format markdown|json] [--god-threshold N]
@@ -74,9 +75,9 @@ arch-view-cli cache update [path] --input request.json
 arch-view-cli mcp    # read-only JSON-RPC 2.0 MCP server over stdio (7 tools)
 ```
 
-Use `locate` to find a feature by keywords or symbol. It ranks matches across names, paths, summaries, groups, connections and indexed definitions, including files outside the main graph. Use `component` to inspect a known node and its neighbors. The read-only MCP tool `arch_locate` accepts `project_path`, `query`, optional `format` (Markdown or JSON) and `limit`. Verify candidate lines in the source before editing.
+Use `locate` to find a feature by keywords or symbol. It ranks matches across names, paths, summaries, groups, connections and indexed definitions, including files outside the main graph. Use `component` to inspect a known node and its neighbors. The read-only MCP tool `arch_locate` accepts `project_path`, `query`, optional `format` (Markdown or JSON), `limit` and `live_fallback`. Verify candidate lines in the source before editing. JSON reports also carry structured cache freshness (`cacheStatus`, `baselineRequired`, `changedFiles`) and a per-result `source`/`verification`, so a stale cache is never mistaken for the live code.
 
-The local symbol index is maintained on cache writes. Older caches can still return graph matches. The extractor recognizes common declarations in Rust, TypeScript/JavaScript (including JSX and TSX) and Python. It indexes up to 5,000 definitions per file and skips files larger than 1 MiB. `locate` returns up to 20 candidates by default, with a maximum of 100. Queries never update the cache.
+The local symbol index is maintained on cache writes. Older caches can still return graph matches. The extractor recognizes common declarations in Rust, TypeScript/JavaScript (including JSX and TSX) and Python. It indexes up to 5,000 definitions per file and skips files larger than 1 MiB. `locate` returns up to 20 candidates by default, with a maximum of 100. Queries never update the cache. With `--live` (or `live_fallback: true`), `locate` additionally extracts symbols from the current code under explicit caps (200 files / 4 MiB read) and marks them with `source: "live"`; an empty cached result means "not mapped", not "does not exist".
 
 To have your coding agents use the CLI automatically, link the included skill:
 

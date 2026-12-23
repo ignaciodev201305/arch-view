@@ -788,9 +788,43 @@ fn locate_cli_and_mcp_agree_on_symbols_outside_the_graph() {
         json!({"project_path":root}),
         json!({"project_path":root, "query":"exportPng", "limit":0}),
         json!({"project_path":root, "query":"exportPng", "format":"mermaid"}),
+        json!({"project_path":root, "query":"exportPng", "live_fallback":"si"}),
     ] {
         assert_eq!(call(args)["isError"], true);
     }
+    // live_fallback (MCP) coincide con --live (CLI) para un símbolo nuevo
+    // que solo existe en el código vivo; el default sigue en false.
+    write_file(
+        &project.join("src/vivo.ts"),
+        "export function recienSalido() {}\n",
+    );
+    let cli_live = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "recienSalido",
+            &root,
+            "--format",
+            "json",
+            "--live",
+        ],
+        None,
+    );
+    assert_eq!(cli_live["totalMatches"], 1, "{cli_live}");
+    let result = call(json!({
+        "project_path":root, "query":"recienSalido", "format":"json",
+        "live_fallback":true
+    }));
+    assert_eq!(result["isError"], false, "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), cli_live);
+    let cached_only = call(json!({
+        "project_path":root, "query":"recienSalido", "format":"json"
+    }));
+    let text = cached_only["content"][0]["text"].as_str().unwrap();
+    let cached_only: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(cached_only["totalMatches"], 0, "{cached_only}");
+    assert_eq!(cached_only["liveFallback"], false);
     assert!(
         fs::read(&db).unwrap() == before,
         "locate modified the database"

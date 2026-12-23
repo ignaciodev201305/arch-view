@@ -2,7 +2,7 @@ use diagram_projects_lib::{arch_query, cache, cache_maintenance, mcp};
 use std::io::Read;
 use std::path::Path;
 
-const HELP: &str = "Uso: arch-view-cli <comando> [argumentos]\n\n  projects\n  map [path] [--format markdown|mermaid|json]\n  component <query> [path]\n  locate <query> [path] [--format markdown|json] [--limit N]\n  wiki [group_id] [path]\n  flows [flow_key] [path] [--format markdown|mermaid]\n  health [path] [--format markdown|json] [--god-threshold N]\n  cache status [path]\n  cache diff [path]\n  cache validate [path] [--input FILE|-] [--mermaid] [--graph]\n  cache create [path] --input FILE|-\n  cache update [path] --input FILE|-\n  mcp\n\nLa ruta predeterminada es el directorio actual. ARCHVIEW_DB_PATH permite elegir la caché.\ncache validate acepta un ArchitectureGraph o un SaveRequest JSON; create/update requieren un SaveRequest.\nLas escrituras exigen el token review devuelto por cache status/diff. MCP permanece en solo lectura.\nlocate busca componentes, grupos, relaciones y símbolos (funciones, métodos, comandos) de la caché;\nes de solo lectura y acepta consultas multi-palabra con o sin acentos, snake_case o camelCase.";
+const HELP: &str = "Uso: arch-view-cli <comando> [argumentos]\n\n  projects\n  map [path] [--format markdown|mermaid|json]\n  component <query> [path]\n  locate <query> [path] [--format markdown|json] [--limit N] [--live]\n  wiki [group_id] [path]\n  flows [flow_key] [path] [--format markdown|mermaid]\n  health [path] [--format markdown|json] [--god-threshold N]\n  cache status [path]\n  cache diff [path]\n  cache validate [path] [--input FILE|-] [--mermaid] [--graph]\n  cache create [path] --input FILE|-\n  cache update [path] --input FILE|-\n  mcp\n\nLa ruta predeterminada es el directorio actual. ARCHVIEW_DB_PATH permite elegir la caché.\ncache validate acepta un ArchitectureGraph o un SaveRequest JSON; create/update requieren un SaveRequest.\nLas escrituras exigen el token review devuelto por cache status/diff. MCP permanece en solo lectura.\nlocate busca componentes, grupos, relaciones y símbolos (funciones, métodos, comandos) de la caché;\nes de solo lectura y acepta consultas multi-palabra con o sin acentos, snake_case o camelCase.\n--live añade una búsqueda acotada en el código actual cuando la caché está desactualizada.";
 
 fn is_path(arg: &str) -> bool {
     arg == "." || arg.starts_with('/') || Path::new(arg).is_dir()
@@ -142,14 +142,19 @@ fn run_cache(args: Vec<String>) -> Result<(), String> {
 /// `locate <query> [path]`: la última ruta posicional (si es ruta) es el
 /// proyecto y el resto se une como consulta multi-palabra. Sin ruta
 /// reconocida, todos los posicionales forman la consulta y el proyecto es `.`.
-fn run_locate(positional: Vec<String>, format: &str, limit: usize) -> Result<(), String> {
+fn run_locate(
+    positional: Vec<String>,
+    format: &str,
+    limit: usize,
+    live: bool,
+) -> Result<(), String> {
     let (query, path) = match positional.split_last() {
         None => return Err(format!("locate requiere una búsqueda\n{HELP}")),
         Some((last, rest)) if !rest.is_empty() && is_path(last) => (rest.join(" "), last.as_str()),
         Some(_) => (positional.join(" "), "."),
     };
     let conn = arch_query::open_readonly(&arch_query::resolve_db_path()?)?;
-    let output = arch_query::locate(&conn, path, &query, format, limit)?;
+    let output = arch_query::locate(&conn, path, &query, format, limit, live)?;
     println!("{output}");
     Ok(())
 }
@@ -168,6 +173,7 @@ fn run() -> Result<(), String> {
     let mut format = None;
     let mut god_threshold = None;
     let mut limit = None;
+    let mut live = false;
     while let Some(arg) = args.next() {
         if arg == "--format" {
             if format.is_some() {
@@ -198,6 +204,11 @@ fn run() -> Result<(), String> {
                 return Err("--limit debe ser al menos 1".into());
             }
             limit = Some(parsed);
+        } else if arg == "--live" {
+            if live {
+                return Err("--live solo puede indicarse una vez".into());
+            }
+            live = true;
         } else if arg.starts_with('-') {
             return Err(format!("opción desconocida: {arg}"));
         } else {
@@ -213,11 +224,15 @@ fn run() -> Result<(), String> {
     if limit.is_some() && cmd != "locate" {
         return Err("--limit solo se admite en locate".into());
     }
+    if live && cmd != "locate" {
+        return Err("--live solo se admite en locate".into());
+    }
     if cmd == "locate" {
         return run_locate(
             positional,
             format.as_deref().unwrap_or("markdown"),
             limit.unwrap_or(diagram_projects_lib::locate::DEFAULT_LOCATE_LIMIT),
+            live,
         );
     }
     let fmt = format.as_deref().unwrap_or("markdown");

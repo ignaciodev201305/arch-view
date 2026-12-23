@@ -7,7 +7,7 @@ Before reading many files, query the local cache with `arch-view-cli` from the p
 
 - `arch-view-cli projects`: lists projects and available content.
 - `arch-view-cli map [path]`: shows the map and connections; use `--format mermaid` or `--format json` for other formats.
-- `arch-view-cli locate "<query>" [path] [--format markdown|json] [--limit N]`: find where a feature might be implemented. MCP `arch_locate` takes `project_path`, `query`, optional `format` and `limit`.
+- `arch-view-cli locate "<query>" [path] [--format markdown|json] [--limit N] [--live]`: find where a feature might be implemented. MCP `arch_locate` takes `project_path`, `query`, optional `format`, `limit` and `live_fallback` (default false).
 - `arch-view-cli component <query> [path]`: searches cached graph nodes by path, ID, or name and shows connections and evidence. Many files have no node. If the search misses, check local source before concluding a file or behavior is absent.
 - `arch-view-cli wiki [group] [path]`: lists subsystems with a wiki or queries one by its ID.
 - `arch-view-cli flows [key] [path]`: lists flows or shows their participants and steps; add `--format mermaid` for the diagram.
@@ -23,7 +23,7 @@ The search ranks lexical matches in graph metadata and indexed symbols, includin
 
 Operational contract — never infer absence from the cache:
 
-- If `cacheStatus` is not `fresh`, the symbol index is missing (`symbolIndexAvailable: false`), or the report returns zero matches, search the live code with a bounded scope (targeted paths or symbol names) before concluding that a feature or symbol does not exist.
+- If `cacheStatus` is not `fresh`, the symbol index is missing (`symbolIndexAvailable: false`), or the report returns zero matches, search the live code with a bounded scope (targeted paths or symbol names) before concluding that a feature or symbol does not exist. The bounded way is `locate --live` (MCP `live_fallback: true`): it scans the current project under explicit file and byte caps and returns fresh symbols as `source: "live"`, `verification: "verified"`, never writing the cache.
 - "Not mapped" is not "does not exist": `locate` only reflects the last saved generation and never updates the cache during queries.
 - Stale reports may cite moved lines or deleted files; treat every cached location as a lead to confirm against the current source.
 - Each JSON result carries `source` (`cache` or `live`) and `verification`: `verified` (the cached line was re-read from the live file), `stale_line` (the file changed and the line no longer defines the symbol), `missing_file` (the file is gone), or `unverified` (graph results in this phase), with a human-readable `verificationReason` when not verified.

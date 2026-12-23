@@ -733,3 +733,64 @@ fn cli_locate_verifies_returned_symbols_against_live_files() {
     // La verificación jamás escribe la base.
     assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
 }
+
+/// Fallback vivo ópt-in: `--live` encuentra símbolos nuevos que la caché no
+/// conoce; el default sigue consultando solo la caché.
+#[test]
+fn cli_locate_live_fallback_is_opt_in_and_read_only() {
+    let (_dir, project, db, project_str) = setup_project();
+    create_initial_cache(&db, &project_str);
+    // Símbolo nuevo solo en el código vivo.
+    write_file(
+        &project.join("src/nuevo.ts"),
+        "export function sincronizar() {}\n",
+    );
+    let before = fs::read(&db).unwrap();
+
+    // Gate: sin --live el símbolo es invisible (no mapeado).
+    let cached = run_cli_json(
+        &db,
+        &["locate", "sincronizar", &project_str, "--format", "json"],
+    );
+    assert_eq!(cached["totalMatches"], 0);
+    assert_eq!(cached["liveFallback"], false);
+
+    // Con --live aparece marcado live/verified.
+    let live = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "sincronizar",
+            &project_str,
+            "--format",
+            "json",
+            "--live",
+        ],
+    );
+    assert_eq!(live["liveFallback"], true);
+    let found = live["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "sincronizar")
+        .unwrap_or_else(|| panic!("falta sincronizar: {live}"));
+    assert_eq!(found["source"], "live");
+    assert_eq!(found["verification"], "verified");
+    assert_eq!(found["path"], "src/nuevo.ts");
+
+    // El markdown anuncia la búsqueda en vivo.
+    let markdown = run_cli(
+        &db,
+        &["locate", "sincronizar", &project_str, "--live"],
+        None,
+    );
+    let text = String::from_utf8(markdown.stdout).unwrap();
+    assert!(text.contains("Búsqueda en vivo: activada"), "{text}");
+
+    // --live solo se admite en locate.
+    let misplaced = run_cli(&db, &["health", &project_str, "--live"], None);
+    assert!(!misplaced.status.success());
+
+    // El fallback jamás escribe la base.
+    assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
+}

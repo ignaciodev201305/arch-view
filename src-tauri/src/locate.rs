@@ -262,17 +262,6 @@ pub struct LocateResult {
     pub verification_reason: Option<String>,
 }
 
-impl LocateResult {
-    /// Resultado servido desde la caché sin verificación en esta fase.
-    fn unverified_graph_result(reason: &str) -> (String, String, Option<String>) {
-        (
-            "cache".into(),
-            "unverified".into(),
-            Some(reason.into()),
-        )
-    }
-}
-
 /// Candidato con las claves de ordenación deterministas.
 struct Candidate {
     score: i64,
@@ -497,7 +486,21 @@ fn edge_candidate(graph: &Graph, edge: &Edge, index: usize, query: &Query) -> Op
     })
 }
 
-fn symbol_candidate(path: &str, symbol: &symbol_index::Symbol, query: &Query) -> Option<Candidate> {
+/// Clave determinista de un candidato de símbolo; compartida por la caché y
+/// el fallback vivo para no duplicar resultados.
+fn symbol_key(path: &str, symbol: &symbol_index::Symbol) -> String {
+    format!(
+        "symbol:{path}:{:010}:{}:{}",
+        symbol.line, symbol.name, symbol.kind
+    )
+}
+
+fn symbol_candidate(
+    path: &str,
+    symbol: &symbol_index::Symbol,
+    query: &Query,
+    source: &str,
+) -> Option<Candidate> {
     let fields = [
         Field {
             label: "símbolo",
@@ -525,13 +528,11 @@ fn symbol_candidate(path: &str, symbol: &symbol_index::Symbol, query: &Query) ->
     if score == 0 {
         return None;
     }
+    let live = source == "live";
     Some(Candidate {
         score,
         type_rank: 1,
-        key: format!(
-            "symbol:{path}:{:010}:{}:{}",
-            symbol.line, symbol.name, symbol.kind
-        ),
+        key: symbol_key(path, symbol),
         result: LocateResult {
             result_type: "symbol".into(),
             score,
@@ -548,10 +549,10 @@ fn symbol_candidate(path: &str, symbol: &symbol_index::Symbol, query: &Query) ->
             to: None,
             evidence_path: None,
             reasons,
-            // La verificación contra el archivo vivo ocurre tras el
-            // truncado, solo para los resultados devueltos.
-            source: "cache".into(),
-            verification: "unverified".into(),
+            source: source.into(),
+            // El símbolo vivo se acaba de leer del archivo actual; el de
+            // caché se verifica después del truncado.
+            verification: if live { "verified".into() } else { "unverified".into() },
             verification_reason: None,
         },
     })
@@ -622,10 +623,13 @@ fn check_live_line(
 
 /// Verifica los símbolos ya devueltos (a lo sumo `limit`) contra el código
 /// vivo. Estrictamente de solo lectura; los resultados del grafo quedan
-/// `unverified` en esta fase.
+/// `unverified` en esta fase y los hallados en vivo ya vienen verificados.
 fn verify_returned_symbols(project_path: &str, results: &mut [LocateResult]) {
     let unverified_all = |results: &mut [LocateResult], reason: &str| {
-        for result in results.iter_mut().filter(|r| r.result_type == "symbol") {
+        for result in results
+            .iter_mut()
+            .filter(|r| r.result_type == "symbol" && r.source != "live")
+        {
             result.verification = "unverified".into();
             result.verification_reason = Some(reason.into());
         }
@@ -647,7 +651,7 @@ fn verify_returned_symbols(project_path: &str, results: &mut [LocateResult]) {
     let managed_dirs = cache::effective_managed_data_dirs();
     let max_bytes = symbol_index::MAX_SYMBOL_FILE_BYTES;
     for result in results.iter_mut() {
-        if result.result_type != "symbol" {
+        if result.result_type != "symbol" || result.source == "live" {
             continue;
         }
         let (path, line) = match (result.path.as_deref(), result.line) {
@@ -693,6 +697,142 @@ fn verify_returned_symbols(project_path: &str, results: &mut [LocateResult]) {
 }
 
 // ---------------------------------------------------------------------------
+// Fallback vivo acotado
+// ---------------------------------------------------------------------------
+
+/// Tope de archivos leídos por el fallback vivo.
+const MAX_LIVE_FALLBACK_FILES: usize = 200;
+/// Tope de bytes totales leídos por el fallback vivo.
+const MAX_LIVE_FALLBACK_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Lee un archivo del escaneo vigente con la misma lectura confinada del
+/// índice y, si es candidato de la consulta, considera sus símbolos en
+/// memoria. Devuelve los bytes consumidos (`None` si no se pudo leer).
+fn consider_live_file(
+    root: &crate::files::ConfinedRoot,
+    canonical_root: &std::path::Path,
+    managed_dirs: &[std::path::PathBuf],
+    max_file_bytes: u64,
+    file: &crate::models::FileEntry,
+    query: &Query,
+    require_content_match: bool,
+    seen: &mut std::collections::HashSet<String>,
+    mut consider: impl FnMut(Option<Candidate>),
+) -> Option<u64> {
+    let Some(canonical) = canonical_root.join(&file.path).canonicalize().ok() else {
+        return None;
+    };
+    let Some(handle) =
+        crate::files::open_confined_file_prechecked(root, &canonical, managed_dirs, max_file_bytes)
+    else {
+        return None;
+    };
+    let Some(bytes) = crate::files::read_confined_from_open_file(handle, max_file_bytes) else {
+        return None;
+    };
+    let consumed = bytes.len() as u64;
+    if bytes.contains(&0) {
+        return Some(consumed);
+    }
+    let Ok(content) = std::str::from_utf8(&bytes) else {
+        return Some(consumed);
+    };
+    if require_content_match {
+        let folded = fold(content);
+        if !query
+            .tokens
+            .iter()
+            .any(|token| folded.contains(token.as_str()))
+        {
+            return Some(consumed);
+        }
+    }
+    for symbol in symbol_index::extract_symbols(&file.path, content) {
+        if let Some(candidate) = symbol_candidate(&file.path, &symbol, query, "live") {
+            if seen.insert(candidate.key.clone()) {
+                consider(Some(candidate));
+            }
+        }
+    }
+    Some(consumed)
+}
+
+/// Búsqueda viva acotada y ópt-in: parte del escaneo vigente del proyecto
+/// (con las exclusiones del escáner), preselecciona candidatos por tokens de
+/// la consulta en la ruta o el contenido, lee con topes explícitos de
+/// archivos y bytes totales y extrae símbolos en memoria rankeándolos con la
+/// misma lógica de candidatos. Nunca escribe la DB; si el escaneo no puede
+/// correr, no aporta resultados sin fallar la consulta.
+fn consider_live_symbols(
+    conn: &Connection,
+    project_path: &str,
+    query: &Query,
+    seen: &mut std::collections::HashSet<String>,
+    mut consider: impl FnMut(Option<Candidate>),
+) {
+    let scan = match crate::cache_maintenance::scan_project(conn, project_path) {
+        Ok(scan) => scan,
+        Err(_) => return,
+    };
+    let Ok(canonical_root) = std::fs::canonicalize(std::path::Path::new(project_path)) else {
+        return;
+    };
+    let Some(root) = crate::files::ConfinedRoot::new(&canonical_root) else {
+        return;
+    };
+    let managed_dirs = cache::effective_managed_data_dirs();
+    let max_file_bytes = symbol_index::MAX_SYMBOL_FILE_BYTES;
+    // Los archivos extraíbles con la ruta candidata van primero: la
+    // coincidencia por ruta es gratis y la de contenido exige leer.
+    let mut path_matches: Vec<&crate::models::FileEntry> = Vec::new();
+    let mut others: Vec<&crate::models::FileEntry> = Vec::new();
+    for file in &scan.files {
+        if symbol_index::language_for_path(&file.path).is_none()
+            || file.size > max_file_bytes
+        {
+            continue;
+        }
+        let folded_path = fold(&file.path);
+        if query
+            .tokens
+            .iter()
+            .any(|token| folded_path.contains(token.as_str()))
+        {
+            path_matches.push(file);
+        } else {
+            others.push(file);
+        }
+    }
+    let mut read_files = 0usize;
+    let mut read_bytes = 0u64;
+    for (require_content_match, file) in path_matches
+        .iter()
+        .map(|file| (false, *file))
+        .chain(others.iter().map(|file| (true, *file)))
+    {
+        if read_files >= MAX_LIVE_FALLBACK_FILES
+            || read_bytes >= MAX_LIVE_FALLBACK_TOTAL_BYTES
+        {
+            break;
+        }
+        if let Some(consumed) = consider_live_file(
+            &root,
+            &canonical_root,
+            &managed_dirs,
+            max_file_bytes,
+            file,
+            query,
+            require_content_match,
+            seen,
+            &mut consider,
+        ) {
+            read_files += 1;
+            read_bytes += consumed;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Informe
 // ---------------------------------------------------------------------------
 
@@ -712,6 +852,8 @@ struct LocateReport {
     baseline_required: bool,
     /// Archivos añadidos/modificados/borrados/renombrados desde la generación.
     changed_files: usize,
+    /// Si se buscó además en el código actual (fallback ópt-in).
+    live_fallback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
     results: Vec<LocateResult>,
@@ -732,6 +874,9 @@ struct LocateReport {
 ///   con soporte de `snake_case`/`camelCase` en español e inglés.
 /// - `format`: `"markdown"` (defecto, también `""`) o `"json"`.
 /// - `limit`: máximo de resultados devueltos (1..=100; se acota).
+/// - `live_fallback`: busca además símbolos en el código actual con un
+///   alcance acotado (escaneo vigente, candidatos por ruta o contenido,
+///   topes explícitos de archivos y bytes). Ópt-in: por defecto false.
 ///
 /// Devuelve `Err` solo ante entradas inválidas o un proyecto sin caché; cero
 /// coincidencias es un informe válido («no mapeado», no «no existe»). Una
@@ -748,6 +893,7 @@ pub fn locate(
     query: &str,
     format: &str,
     limit: usize,
+    live_fallback: bool,
 ) -> Result<String, String> {
     if !matches!(format, "" | "markdown" | "json") {
         return Err(format!("formato de locate desconocido: {format}"));
@@ -788,10 +934,18 @@ pub fn locate(
     for (index, edge) in graph.edges.iter().enumerate() {
         consider(edge_candidate(&graph, edge, index, &query));
     }
+    // Claves de símbolos ya servidos: el fallback vivo no los duplica.
+    let mut seen_symbol_keys = std::collections::HashSet::new();
     if symbol_available {
         symbol_index::visit_symbols(conn, &path, |file, symbol| {
-            consider(symbol_candidate(&file, &symbol, &query));
+            if let Some(candidate) = symbol_candidate(&file, &symbol, &query, "cache") {
+                seen_symbol_keys.insert(candidate.key.clone());
+                consider(Some(candidate));
+            }
         })?;
+    }
+    if live_fallback {
+        consider_live_symbols(conn, &path, &query, &mut seen_symbol_keys, &mut consider);
     }
     candidates.sort_unstable_by(rank);
     let truncated = total > limit;
@@ -814,6 +968,7 @@ pub fn locate(
         cache_status: freshness.status.clone(),
         baseline_required: freshness.baseline_required,
         changed_files: freshness.changed_files,
+        live_fallback,
         warning: freshness.warning.clone(),
         results,
     };
@@ -857,6 +1012,11 @@ fn render_markdown(report: &LocateReport) -> String {
             "- Línea base pendiente: la caché no tiene snapshot; $arch-view-cache debe hacer la revisión inicial".into(),
         );
     }
+    if report.live_fallback {
+        lines.push(
+            "- Búsqueda en vivo: activada (símbolos extraídos del código actual con alcance acotado)".into(),
+        );
+    }
     if let Some(warning) = &report.warning {
         lines.push(warning.clone());
     }
@@ -868,12 +1028,21 @@ fn render_markdown(report: &LocateReport) -> String {
     if report.results.is_empty() {
         lines.push(String::new());
         lines.push("Sin coincidencias en la caché (no mapeado).".into());
-        lines.push(
-            "«No mapeado» no significa «no existe»: el código vivo puede tener cambios que la caché aún no refleja.".into(),
-        );
-        lines.push(
-            "Verifica con una búsqueda acotada en el código fuente o actualiza la caché ($arch-view-cache). Prueba también con menos palabras.".into(),
-        );
+        if report.live_fallback {
+            lines.push(
+                "El fallback en vivo tampoco encontró el símbolo dentro de su alcance acotado (candidatos por ruta o contenido, topes de archivos y bytes).".into(),
+            );
+            lines.push(
+                "El alcance puede no cubrir todo el proyecto: actualiza la caché ($arch-view-cache) para indexar el código nuevo.".into(),
+            );
+        } else {
+            lines.push(
+                "«No mapeado» no significa «no existe»: el código vivo puede tener cambios que la caché aún no refleja.".into(),
+            );
+            lines.push(
+                "Verifica con una búsqueda acotada en el código fuente (locate --live) o actualiza la caché ($arch-view-cache). Prueba también con menos palabras.".into(),
+            );
+        }
         return lines.join("\n");
     }
     for (index, result) in report.results.iter().enumerate() {
@@ -1115,7 +1284,7 @@ mod tests {
     }
 
     fn locate_report(conn: &Connection, path: &str, query: &str) -> LocateReport {
-        let output = locate(conn, path, query, "json", DEFAULT_LOCATE_LIMIT).unwrap();
+        let output = locate(conn, path, query, "json", DEFAULT_LOCATE_LIMIT, false).unwrap();
         serde_json::from_str(&output).unwrap()
     }
 
@@ -1190,12 +1359,12 @@ mod tests {
                 .any(|r| r.result_type == "symbol" && r.path.as_deref() == Some("src/hidden.ts")),
             "los archivos sin nodo en el grafo deben aparecer: {report:?}"
         );
-        let limited = locate(&conn, &path, "buscar", "json", 2).unwrap();
+        let limited = locate(&conn, &path, "buscar", "json", 2, false).unwrap();
         let limited: LocateReport = serde_json::from_str(&limited).unwrap();
         assert_eq!(limited.returned, 2);
         assert_eq!(limited.total_matches, 3);
         assert!(limited.truncated);
-        let bounded = locate(&conn, &path, "buscar", "json", MAX_LOCATE_LIMIT + 50).unwrap();
+        let bounded = locate(&conn, &path, "buscar", "json", MAX_LOCATE_LIMIT + 50, false).unwrap();
         let bounded: LocateReport = serde_json::from_str(&bounded).unwrap();
         assert_eq!(bounded.limit, MAX_LOCATE_LIMIT);
         let _ = dir;
@@ -1215,6 +1384,7 @@ mod tests {
             "update cache",
             "markdown",
             DEFAULT_LOCATE_LIMIT,
+            false,
         )
         .unwrap();
         assert!(markdown.contains("# Locate: «update cache»"), "{markdown}");
@@ -1232,11 +1402,12 @@ mod tests {
             "update cache",
             "markdown",
             DEFAULT_LOCATE_LIMIT,
+            false,
         )
         .unwrap();
         assert_eq!(markdown, again);
         let default_format =
-            locate(&conn, &path, "update cache", "", DEFAULT_LOCATE_LIMIT).unwrap();
+            locate(&conn, &path, "update cache", "", DEFAULT_LOCATE_LIMIT, false).unwrap();
         assert_eq!(markdown, default_format);
         let _ = dir;
     }
@@ -1244,15 +1415,15 @@ mod tests {
     #[test]
     fn locate_validates_inputs_and_reports_empty_results() {
         let (dir, conn, path) = seed();
-        assert!(locate(&conn, &path, "   ", "json", 10).is_err());
-        assert!(locate(&conn, &path, "¿?", "json", 10).is_err());
-        assert!(locate(&conn, &path, "x", "yaml", 10).is_err());
+        assert!(locate(&conn, &path, "   ", "json", 10, false).is_err());
+        assert!(locate(&conn, &path, "¿?", "json", 10, false).is_err());
+        assert!(locate(&conn, &path, "x", "yaml", 10, false).is_err());
         let empty = locate_report(&conn, &path, "zzz_inexistente_zzz");
         assert_eq!(empty.total_matches, 0);
         assert!(empty.results.is_empty());
-        let markdown = locate(&conn, &path, "zzz_inexistente_zzz", "markdown", 10).unwrap();
+        let markdown = locate(&conn, &path, "zzz_inexistente_zzz", "markdown", 10, false).unwrap();
         assert!(markdown.contains("Sin coincidencias"), "{markdown}");
-        assert!(locate(&conn, "/sin/proyecto", "x", "json", 10).is_err());
+        assert!(locate(&conn, "/sin/proyecto", "x", "json", 10, false).is_err());
         let _ = dir;
     }
 
@@ -1272,7 +1443,7 @@ mod tests {
                 .any(|r| r.result_type == "component" && r.id.as_deref() == Some("cache")),
             "sin tablas de símbolos el grafo sigue siendo buscable: {report:?}"
         );
-        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        let markdown = locate(&conn, &path, "cache", "markdown", 10, false).unwrap();
         assert!(
             markdown.contains("Índice de símbolos: no disponible"),
             "{markdown}"
@@ -1322,7 +1493,7 @@ mod tests {
             .unwrap();
         let result = locate_report(&conn, &path, "exportPng");
         assert!(!result.symbol_index_available && result.results.is_empty());
-        assert!(locate(&conn, &path, &"a".repeat(513), "json", 1).is_err());
+        assert!(locate(&conn, &path, &"a".repeat(513), "json", 1, false).is_err());
     }
 
     // --- Frescura estructurada ---------------------------------------------------
@@ -1340,7 +1511,7 @@ mod tests {
         // El fixture guarda una generación sin filas de snapshot: el diff
         // cuenta los archivos actuales como añadidos.
         assert_eq!(report.changed_files, 3);
-        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        let markdown = locate(&conn, &path, "cache", "markdown", 10, false).unwrap();
         assert!(
             markdown.contains("- Caché: fresh (al día con el código actual)"),
             "{markdown}"
@@ -1354,7 +1525,7 @@ mod tests {
         assert!(report.baseline_required);
         assert_eq!(report.warning, None);
         assert_eq!(report.changed_files, 0);
-        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        let markdown = locate(&conn, &path, "cache", "markdown", 10, false).unwrap();
         assert!(markdown.contains("Línea base pendiente"), "{markdown}");
 
         // Stale sin snapshot: el aviso conserva el texto legacy.
@@ -1371,7 +1542,7 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("sin snapshot"));
-        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        let markdown = locate(&conn, &path, "cache", "markdown", 10, false).unwrap();
         assert!(
             markdown.contains("- Caché: stale (código cambiado desde la generación guardada"),
             "{markdown}"
@@ -1396,7 +1567,7 @@ mod tests {
                 .any(|r| r.result_type == "component" && r.id.as_deref() == Some("cache")),
             "con frescura unknown la caché sigue respondiendo: {report:?}"
         );
-        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        let markdown = locate(&conn, &path, "cache", "markdown", 10, false).unwrap();
         assert!(
             markdown.contains("- Caché: unknown (no se pudo comprobar la frescura)"),
             "{markdown}"
@@ -1407,7 +1578,7 @@ mod tests {
     #[test]
     fn locate_empty_results_say_unmapped_with_live_hint() {
         let (dir, conn, path) = seed();
-        let markdown = locate(&conn, &path, "zzz_inexistente_zzz", "markdown", 10).unwrap();
+        let markdown = locate(&conn, &path, "zzz_inexistente_zzz", "markdown", 10, false).unwrap();
         assert!(
             markdown.contains("Sin coincidencias en la caché (no mapeado)."),
             "{markdown}"
@@ -1517,10 +1688,10 @@ mod tests {
         assert!(group.verification_reason.is_some());
 
         // El markdown muestra la verificación de cada símbolo.
-        let markdown = locate(&conn, &path, "update_cache", "markdown", 10).unwrap();
+        let markdown = locate(&conn, &path, "update_cache", "markdown", 10, false).unwrap();
         assert!(markdown.contains("- Verificación: stale_line"), "{markdown}");
         assert!(markdown.contains("ya no contiene"), "{markdown}");
-        let fresh_markdown = locate(&conn, &path, "fantasma", "markdown", 10).unwrap();
+        let fresh_markdown = locate(&conn, &path, "fantasma", "markdown", 10, false).unwrap();
         assert!(
             fresh_markdown.contains("- Verificación: missing_file"),
             "{fresh_markdown}"
@@ -1555,6 +1726,100 @@ mod tests {
             .unwrap_or_default()
             .contains("no se pudo abrir la raíz"));
         assert_eq!(report.cache_status, "unknown");
+        let _ = dir;
+    }
+
+    // --- Fallback vivo acotado ----------------------------------------------------
+
+    fn report_with_live(
+        conn: &Connection,
+        path: &str,
+        query: &str,
+        live: bool,
+    ) -> LocateReport {
+        let output = locate(conn, path, query, "json", DEFAULT_LOCATE_LIMIT, live).unwrap();
+        serde_json::from_str(&output).unwrap()
+    }
+
+    #[test]
+    fn locate_live_fallback_finds_symbols_missing_from_the_stale_cache() {
+        let (dir, conn, path) = seed();
+        seed_symbols(
+            &conn,
+            &path,
+            &[("src/api.rs", 1, "api", "function", "rust")],
+        );
+        // Símbolo nuevo que solo existe en el código vivo.
+        write(
+            &std::path::Path::new(&path).join("src/nuevo.rs"),
+            "pub fn exportar_png(ruta: String) -> String {\n    ruta\n}\n",
+        );
+        let db = dir.path().join("cache.db");
+        let before = std::fs::read(&db).unwrap();
+
+        // Gate: sin fallback, el símbolo nuevo es invisible (no mapeado).
+        let cached_only = report_with_live(&conn, &path, "exportar_png", false);
+        assert_eq!(cached_only.total_matches, 0);
+        assert!(!cached_only.live_fallback);
+
+        // Ópt-in: el fallback lo encuentra marcado live/verified.
+        let live = report_with_live(&conn, &path, "exportar_png", true);
+        assert!(live.live_fallback);
+        let found = live
+            .results
+            .iter()
+            .find(|r| r.id.as_deref() == Some("exportar_png"))
+            .unwrap_or_else(|| panic!("falta exportar_png: {live:?}"));
+        assert_eq!(found.source, "live");
+        assert_eq!(found.verification, "verified");
+        assert!(found.verification_reason.is_none());
+        assert_eq!(found.path.as_deref(), Some("src/nuevo.rs"));
+        assert_eq!(found.line, Some(1));
+
+        // El markdown anuncia la búsqueda en vivo y muestra el símbolo.
+        let markdown = locate(&conn, &path, "exportar_png", "markdown", 10, true).unwrap();
+        assert!(
+            markdown.contains("Búsqueda en vivo: activada"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("Símbolo: `exportar_png`"), "{markdown}");
+
+        // Un símbolo que ya está en la caché no se duplica.
+        let merged = report_with_live(&conn, &path, "api", true);
+        let api_symbols: Vec<&LocateResult> = merged
+            .results
+            .iter()
+            .filter(|r| r.result_type == "symbol" && r.id.as_deref() == Some("api"))
+            .collect();
+        assert_eq!(api_symbols.len(), 1, "{merged:?}");
+        assert_eq!(api_symbols[0].source, "cache");
+
+        // El fallback jamás escribe la base.
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_live_fallback_works_without_symbol_tables() {
+        let (dir, conn, path) = seed();
+        conn.execute_batch(
+            "DROP TABLE symbol_index; DROP TABLE symbol_index_files; DROP TABLE symbol_index_meta;",
+        )
+        .unwrap();
+        write(
+            &std::path::Path::new(&path).join("src/nuevo.rs"),
+            "pub fn exportar_png() {}\n",
+        );
+        // Sin índice (legacy), el fallback vivo sigue encontrando símbolos.
+        let report = report_with_live(&conn, &path, "exportar_png", true);
+        assert!(!report.symbol_index_available);
+        let found = report
+            .results
+            .iter()
+            .find(|r| r.id.as_deref() == Some("exportar_png"))
+            .unwrap_or_else(|| panic!("falta exportar_png: {report:?}"));
+        assert_eq!(found.source, "live");
+        assert_eq!(found.verification, "verified");
         let _ = dir;
     }
 }

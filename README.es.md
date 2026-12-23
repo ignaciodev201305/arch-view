@@ -61,6 +61,7 @@ arch-view-cli map . [--format markdown|mermaid|json]
 arch-view-cli component <ruta_o_nombre> .
 arch-view-cli locate "Exportar PNG" . --limit 5
 arch-view-cli locate save_png_file . --format json
+arch-view-cli locate save_png_file . --live   # fallback acotado al código vivo (opt-in)
 arch-view-cli wiki [group_id] .
 arch-view-cli flows [flow_key] . [--format markdown|mermaid]
 arch-view-cli health [ruta] [--format markdown|json] [--god-threshold N]
@@ -72,9 +73,9 @@ arch-view-cli cache update [ruta] --input request.json
 arch-view-cli mcp    # servidor MCP JSON-RPC 2.0 de solo lectura sobre stdio (7 herramientas)
 ```
 
-Usa `locate` para buscar una funcionalidad por palabras clave o símbolo. Ordena coincidencias en nombres, rutas, resúmenes, grupos, conexiones y definiciones indexadas, incluso en archivos fuera del grafo principal. Usa `component` para consultar un nodo conocido y sus vecinos. La herramienta MCP de solo lectura `arch_locate` recibe `project_path`, `query` y, opcionalmente, `format` (Markdown o JSON) y `limit`. Comprueba las líneas sugeridas en el código antes de editar.
+Usa `locate` para buscar una funcionalidad por palabras clave o símbolo. Ordena coincidencias en nombres, rutas, resúmenes, grupos, conexiones y definiciones indexadas, incluso en archivos fuera del grafo principal. Usa `component` para consultar un nodo conocido y sus vecinos. La herramienta MCP de solo lectura `arch_locate` recibe `project_path`, `query` y, opcionalmente, `format` (Markdown o JSON), `limit` y `live_fallback`. Comprueba las líneas sugeridas en el código antes de editar. Los informes JSON también exponen la frescura estructurada de la caché (`cacheStatus`, `baselineRequired`, `changedFiles`) y un `source`/`verification` por resultado, para que una caché desactualizada nunca se confunda con el código vivo.
 
-El índice local de símbolos se mantiene al guardar la caché. Las cachés antiguas aún pueden devolver coincidencias del grafo. El extractor reconoce declaraciones habituales de Rust, TypeScript/JavaScript (incluidos JSX y TSX) y Python. Indexa hasta 5000 definiciones por archivo y omite archivos de más de 1 MiB. `locate` devuelve hasta 20 candidatos por defecto, con un máximo de 100. Las consultas nunca modifican la caché.
+El índice local de símbolos se mantiene al guardar la caché. Las cachés antiguas aún pueden devolver coincidencias del grafo. El extractor reconoce declaraciones habituales de Rust, TypeScript/JavaScript (incluidos JSX y TSX) y Python. Indexa hasta 5000 definiciones por archivo y omite archivos de más de 1 MiB. `locate` devuelve hasta 20 candidatos por defecto, con un máximo de 100. Las consultas nunca modifican la caché. Con `--live` (o `live_fallback: true`), `locate` además extrae símbolos del código actual con topes explícitos (200 archivos / 4 MiB leídos) y los marca con `source: "live"`; un resultado vacío en caché significa «no mapeado», no «no existe».
 
 Para que tus agentes de coding usen el CLI automáticamente, enlaza la skill incluida:
 

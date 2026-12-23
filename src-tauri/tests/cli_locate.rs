@@ -565,3 +565,68 @@ fn cli_locate_deleted_file_still_served_from_cache() {
         .contains("Caché desactualizada"));
     assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
 }
+
+/// Frescura estructurada en la ruta real de guardado: `cacheStatus`,
+/// `baselineRequired` y `changedFiles` acompañan a `warning`, y el markdown
+/// siempre muestra la línea de estado de la caché.
+#[test]
+fn cli_locate_reports_structured_cache_freshness() {
+    let (_dir, project, db, project_str) = setup_project();
+    create_initial_cache(&db, &project_str);
+
+    let fresh = run_cli_json(&db, &["locate", "api", &project_str, "--format", "json"]);
+    assert_eq!(fresh["cacheStatus"], "fresh");
+    assert_eq!(fresh["baselineRequired"], false);
+    assert_eq!(fresh["changedFiles"], 0);
+    assert!(fresh["warning"].is_null(), "{fresh}");
+    let markdown = run_cli(&db, &["locate", "api", &project_str], None);
+    let text = String::from_utf8(markdown.stdout).unwrap();
+    assert!(
+        text.contains("- Caché: fresh (al día con el código actual)"),
+        "{text}"
+    );
+
+    // Un archivo modificado: stale con un archivo contado.
+    write_file(
+        &project.join("src/api.rs"),
+        "// comentario extra\n\n#[tauri::command]\npub fn guardar_imagen(ruta: String) -> String {\n    ruta\n}\n",
+    );
+    let stale = run_cli_json(&db, &["locate", "api", &project_str, "--format", "json"]);
+    assert_eq!(stale["cacheStatus"], "stale");
+    assert_eq!(stale["baselineRequired"], false);
+    assert_eq!(stale["changedFiles"], 1);
+    assert!(stale["warning"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Caché desactualizada"));
+    let markdown = run_cli(&db, &["locate", "api", &project_str], None);
+    let text = String::from_utf8(markdown.stdout).unwrap();
+    assert!(
+        text.contains("- Caché: stale (1 archivo cambió desde la generación guardada)"),
+        "{text}"
+    );
+
+    // Modificado más uno borrado: la cuenta suma ambos.
+    fs::remove_file(project.join("src/herramientas.py")).unwrap();
+    let both = run_cli_json(&db, &["locate", "api", &project_str, "--format", "json"]);
+    assert_eq!(both["cacheStatus"], "stale");
+    assert_eq!(both["changedFiles"], 2);
+    let markdown = run_cli(&db, &["locate", "api", &project_str], None);
+    let text = String::from_utf8(markdown.stdout).unwrap();
+    assert!(
+        text.contains("- Caché: stale (2 archivos cambiaron desde la generación guardada)"),
+        "{text}"
+    );
+
+    // El vacío no afirma ausencia.
+    let empty = run_cli_json(
+        &db,
+        &["locate", "zzz_inexistente_zzz", &project_str, "--format", "json"],
+    );
+    assert_eq!(empty["totalMatches"], 0);
+    let markdown = run_cli(&db, &["locate", "zzz_inexistente_zzz", &project_str], None);
+    let text = String::from_utf8(markdown.stdout).unwrap();
+    assert!(text.contains("Sin coincidencias en la caché (no mapeado)."), "{text}");
+    assert!(text.contains("«No mapeado» no significa «no existe»"), "{text}");
+    assert!(text.contains("actualiza la caché"), "{text}");
+}

@@ -533,6 +533,11 @@ struct LocateReport {
     limit: usize,
     truncated: bool,
     symbol_index_available: bool,
+    /// `fresh`, `stale` o `unknown`; nunca se afirma ausencia desde la caché.
+    cache_status: String,
+    baseline_required: bool,
+    /// Archivos añadidos/modificados/borrados/renombrados desde la generación.
+    changed_files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
     results: Vec<LocateResult>,
@@ -555,8 +560,11 @@ struct LocateReport {
 /// - `limit`: máximo de resultados devueltos (1..=100; se acota).
 ///
 /// Devuelve `Err` solo ante entradas inválidas o un proyecto sin caché; cero
-/// coincidencias es un informe válido. Una base sin tablas de símbolos
-/// (legacy) se tolera y se reporta con `symbolIndexAvailable: false`.
+/// coincidencias es un informe válido («no mapeado», no «no existe»). Una
+/// base sin tablas de símbolos (legacy) se tolera y se reporta con
+/// `symbolIndexAvailable: false`. La vigencia llega estructurada en
+/// `cacheStatus` (`fresh`/`stale`/`unknown`), `baselineRequired` y
+/// `changedFiles`; `warning` conserva el texto legible por compatibilidad.
 pub fn locate(
     conn: &Connection,
     project_path: &str,
@@ -615,6 +623,7 @@ pub fn locate(
         .take(limit)
         .map(|candidate| candidate.result)
         .collect();
+    let freshness = crate::arch_query::cache_freshness(conn, &path);
     let report = LocateReport {
         query: query.raw,
         project_path: path.clone(),
@@ -623,13 +632,33 @@ pub fn locate(
         limit,
         truncated,
         symbol_index_available: symbol_available,
-        warning: crate::arch_query::cache_freshness_warning(conn, &path),
+        cache_status: freshness.status.clone(),
+        baseline_required: freshness.baseline_required,
+        changed_files: freshness.changed_files,
+        warning: freshness.warning.clone(),
         results,
     };
     match format {
         "json" => serde_json::to_string_pretty(&report)
             .map_err(|e| format!("no se pudo serializar el informe de locate: {e}")),
         _ => Ok(render_markdown(&report)),
+    }
+}
+
+/// Línea de estado de la caché, siempre visible en el informe markdown.
+fn cache_status_line(report: &LocateReport) -> String {
+    match report.cache_status.as_str() {
+        "fresh" => "- Caché: fresh (al día con el código actual)".into(),
+        "stale" if report.changed_files == 1 => {
+            "- Caché: stale (1 archivo cambió desde la generación guardada)".into()
+        }
+        "stale" if report.changed_files > 1 => format!(
+            "- Caché: stale ({} archivos cambiaron desde la generación guardada)",
+            report.changed_files
+        ),
+        "stale" => "- Caché: stale (código cambiado desde la generación guardada; sin snapshot para contar archivos)".into(),
+        "unknown" => "- Caché: unknown (no se pudo comprobar la frescura)".into(),
+        other => format!("- Caché: {other}"),
     }
 }
 
@@ -642,7 +671,13 @@ fn render_markdown(report: &LocateReport) -> String {
             "- Coincidencias: {} de {} (límite {})",
             report.returned, report.total_matches, report.limit
         ),
+        cache_status_line(report),
     ];
+    if report.baseline_required {
+        lines.push(
+            "- Línea base pendiente: la caché no tiene snapshot; $arch-view-cache debe hacer la revisión inicial".into(),
+        );
+    }
     if let Some(warning) = &report.warning {
         lines.push(warning.clone());
     }
@@ -653,8 +688,12 @@ fn render_markdown(report: &LocateReport) -> String {
     }
     if report.results.is_empty() {
         lines.push(String::new());
+        lines.push("Sin coincidencias en la caché (no mapeado).".into());
         lines.push(
-            "Sin coincidencias. Prueba con menos palabras o revisa `arch-view-cli map`.".into(),
+            "«No mapeado» no significa «no existe»: el código vivo puede tener cambios que la caché aún no refleja.".into(),
+        );
+        lines.push(
+            "Verifica con una búsqueda acotada en el código fuente o actualiza la caché ($arch-view-cache). Prueba también con menos palabras.".into(),
         );
         return lines.join("\n");
     }
@@ -1101,5 +1140,100 @@ mod tests {
         let result = locate_report(&conn, &path, "exportPng");
         assert!(!result.symbol_index_available && result.results.is_empty());
         assert!(locate(&conn, &path, &"a".repeat(513), "json", 1).is_err());
+    }
+
+    // --- Frescura estructurada ---------------------------------------------------
+
+    #[test]
+    fn locate_reports_structured_freshness_and_never_claims_absence() {
+        let (dir, conn, path) = seed();
+        let project = std::path::Path::new(&path);
+
+        // Fresca: sin aviso, con generación disponible.
+        let report = locate_report(&conn, &path, "cache");
+        assert_eq!(report.cache_status, "fresh");
+        assert!(!report.baseline_required);
+        assert_eq!(report.warning, None);
+        // El fixture guarda una generación sin filas de snapshot: el diff
+        // cuenta los archivos actuales como añadidos.
+        assert_eq!(report.changed_files, 3);
+        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        assert!(
+            markdown.contains("- Caché: fresh (al día con el código actual)"),
+            "{markdown}"
+        );
+
+        // Legacy sin snapshot: fresca pero con línea base pendiente, invisible
+        // en el `warning` y visible en `baseline_required`.
+        conn.execute("DELETE FROM cache_generations", []).unwrap();
+        let report = locate_report(&conn, &path, "cache");
+        assert_eq!(report.cache_status, "fresh");
+        assert!(report.baseline_required);
+        assert_eq!(report.warning, None);
+        assert_eq!(report.changed_files, 0);
+        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        assert!(markdown.contains("Línea base pendiente"), "{markdown}");
+
+        // Stale sin snapshot: el aviso conserva el texto legacy.
+        write(
+            &project.join("src/cache.rs"),
+            "pub fn update_cache() {}\n// editado en vivo\n",
+        );
+        let report = locate_report(&conn, &path, "cache");
+        assert_eq!(report.cache_status, "stale");
+        assert!(report.baseline_required);
+        assert_eq!(report.changed_files, 0);
+        assert!(report
+            .warning
+            .as_deref()
+            .unwrap_or_default()
+            .contains("sin snapshot"));
+        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        assert!(
+            markdown.contains("- Caché: stale (código cambiado desde la generación guardada"),
+            "{markdown}"
+        );
+
+        // Proyecto borrado: el escaneo falla, pero locate sigue sirviendo la
+        // caché con estado `unknown` en lugar de un error o un falso vacío.
+        std::fs::remove_dir_all(project).unwrap();
+        let report = locate_report(&conn, &path, "cache");
+        assert_eq!(report.cache_status, "unknown");
+        assert!(
+            report
+                .warning
+                .as_deref()
+                .unwrap_or_default()
+                .contains("No se pudo comprobar")
+        );
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|r| r.result_type == "component" && r.id.as_deref() == Some("cache")),
+            "con frescura unknown la caché sigue respondiendo: {report:?}"
+        );
+        let markdown = locate(&conn, &path, "cache", "markdown", 10).unwrap();
+        assert!(
+            markdown.contains("- Caché: unknown (no se pudo comprobar la frescura)"),
+            "{markdown}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn locate_empty_results_say_unmapped_with_live_hint() {
+        let (dir, conn, path) = seed();
+        let markdown = locate(&conn, &path, "zzz_inexistente_zzz", "markdown", 10).unwrap();
+        assert!(
+            markdown.contains("Sin coincidencias en la caché (no mapeado)."),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("«No mapeado» no significa «no existe»"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("actualiza la caché"), "{markdown}");
+        let _ = dir;
     }
 }

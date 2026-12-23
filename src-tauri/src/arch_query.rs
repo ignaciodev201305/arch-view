@@ -150,32 +150,66 @@ fn diagram(conn: &Connection, path: &str) -> Result<crate::models::CachedDiagram
     cache::get_diagram(conn, &project)?.ok_or_else(|| format!("no hay diagrama para {project}"))
 }
 
-/// Returns a warning when the cached project cannot be verified or has changed.
-pub fn cache_freshness_warning(conn: &Connection, path: &str) -> Option<String> {
-    let cached = diagram(conn, path).ok()?;
-    match crate::cache_maintenance::scan_project(conn, &cached.project_path) {
-        Ok(scan) => {
-            let changed = match cached.content_hash.as_deref() {
-                Some(hash) => scan.content_hash != hash,
-                None => scan.tree_hash != cached.tree_hash,
-            };
-            if changed {
-                if cached.generation.is_none() {
+/// Frescura estructurada de la caché de un proyecto, calculada una sola vez
+/// reutilizando la maquinaria de `cache_maintenance::status` (escaneo,
+/// snapshot y resumen de cambios). `status` es `fresh`, `stale` o `unknown`;
+/// cualquier fallo de comprobación degrada a `unknown` conservando el texto
+/// de `warning` por compatibilidad.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheFreshness {
+    /// `fresh`, `stale` o `unknown`.
+    pub status: String,
+    /// La caché existe pero no tiene snapshot: exige una revisión inicial.
+    pub baseline_required: bool,
+    /// Suma de `added + modified + deleted + renamed` del resumen de cambios.
+    pub changed_files: usize,
+    /// Aviso legible opcional; se mantiene por compatibilidad.
+    pub warning: Option<String>,
+}
+
+/// Comprueba la vigencia de la caché de un proyecto y devuelve un estado
+/// estructurado en lugar de un texto opcional. Nunca escribe: el escaneo y
+/// el diff corren sobre las tablas y el código actuales.
+pub fn cache_freshness(conn: &Connection, path: &str) -> CacheFreshness {
+    match crate::cache_maintenance::status(conn, path) {
+        Ok(report) => {
+            let warning = if report.status == "stale" {
+                if report.baseline_required {
                     Some("⚠️ Caché desactualizada y sin snapshot: usa $arch-view-cache para hacer una revisión inicial y establecer la línea base.".into())
                 } else {
                     Some("⚠️ Caché desactualizada: el código cambió desde la última generación; usa $arch-view-cache para revisarla incrementalmente.".into())
                 }
             } else {
-                // Keep normal read-only queries backwards compatible.  The
-                // explicit maintenance status/diff commands report the
-                // baseline requirement for a fresh legacy cache.
+                // En fresca (o sin diagrama) no hay aviso: el requisito de
+                // línea base de una caché legacy fresca lo reportan los
+                // comandos explícitos de mantenimiento y `baseline_required`.
                 None
+            };
+            CacheFreshness {
+                status: report.status,
+                baseline_required: report.baseline_required,
+                changed_files: report.change_summary.added
+                    + report.change_summary.modified
+                    + report.change_summary.deleted
+                    + report.change_summary.renamed,
+                warning,
             }
         }
-        Err(err) => Some(format!(
-            "⚠️ No se pudo comprobar si la caché está actualizada: {err}"
-        )),
+        Err(err) => CacheFreshness {
+            status: "unknown".into(),
+            baseline_required: false,
+            changed_files: 0,
+            warning: Some(format!(
+                "⚠️ No se pudo comprobar si la caché está actualizada: {err}"
+            )),
+        },
     }
+}
+
+/// Returns a warning when the cached project cannot be verified or has changed.
+pub fn cache_freshness_warning(conn: &Connection, path: &str) -> Option<String> {
+    cache_freshness(conn, path).warning
 }
 pub(crate) fn parse_graph(json: &str) -> Result<Graph, String> {
     serde_json::from_str(json).map_err(|e| format!("grafo JSON inválido: {e}"))

@@ -19,7 +19,13 @@ The default path is the current directory; project subdirectories are also accep
 
 For a specific behavior, start with `locate` using a short phrase such as `"Exportar PNG"`. Inspect the match reasons and the strongest paths. Try a concrete symbol such as `save_png_file` when you know one. For translated labels, follow the translation key to its caller in local source.
 
-The search ranks lexical matches in graph metadata and indexed symbols, including files without a node. The index covers common Rust, TS/JS (including TSX/JSX) and Python declarations. In JSON, check `symbolIndexAvailable`, `warning` and `truncated` before interpreting a result. A match is a lead. Verify the implementation at the reported line before citing it. Use `component` on a matching node for its neighbors. If the index is missing, incomplete or stale, verify with targeted local search. Never assume a missing result means the feature is absent.
+The search ranks lexical matches in graph metadata and indexed symbols, including files without a node. The index covers common Rust, TS/JS (including TSX/JSX) and Python declarations. In JSON, check `cacheStatus` (`fresh` / `stale` / `unknown`), `baselineRequired`, `changedFiles`, `symbolIndexAvailable`, `warning` and `truncated` before interpreting a result. Markdown always shows a cache status line. A match is a lead. Verify the implementation at the reported line before citing it. Use `component` on a matching node for its neighbors.
+
+Operational contract — never infer absence from the cache:
+
+- If `cacheStatus` is not `fresh`, the symbol index is missing (`symbolIndexAvailable: false`), or the report returns zero matches, search the live code with a bounded scope (targeted paths or symbol names) before concluding that a feature or symbol does not exist.
+- "Not mapped" is not "does not exist": `locate` only reflects the last saved generation and never updates the cache during queries.
+- Stale reports may cite moved lines or deleted files; treat every cached location as a lead to confirm against the current source.
 
 ## Trace one operation across a native interface
 

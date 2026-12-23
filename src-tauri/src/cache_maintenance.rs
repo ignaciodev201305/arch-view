@@ -517,6 +517,41 @@ fn load_snapshot(
     Ok(Some(files))
 }
 
+/// Paths of files added, modified, or renamed (destination side) since the
+/// saved snapshot of the current generation, for read-only prioritization
+/// such as the `locate --live` fallback.  A rename with identical content
+/// appears as a new path, so the set equals `added ∪ modified ∪ renamed.to`
+/// without recomputing rename pairs.  Strictly read-only; a legacy cache
+/// without a generation or snapshot (or any read error) yields an empty set.
+pub(crate) fn changed_paths_since_snapshot(
+    conn: &Connection,
+    project_path: &str,
+    scan: &ProjectScan,
+) -> HashSet<String> {
+    let compute = || -> Result<HashSet<String>, String> {
+        let Some(generation) = cache::get_cache_generation(conn, project_path)? else {
+            return Ok(HashSet::new());
+        };
+        let Some(previous) = load_snapshot(conn, project_path, generation.generation)? else {
+            return Ok(HashSet::new());
+        };
+        let old: HashMap<&str, &FileEntry> = previous
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        Ok(scan
+            .files
+            .iter()
+            .filter(|file| match old.get(file.path.as_str()) {
+                None => true,
+                Some(before) => before.content_hash != file.content_hash,
+            })
+            .map(|file| file.path.clone())
+            .collect())
+    };
+    compute().unwrap_or_default()
+}
+
 fn diff_files(previous: &[FileEntry], current: &[FileEntry]) -> FileChanges {
     let old: HashMap<&str, &FileEntry> = previous
         .iter()

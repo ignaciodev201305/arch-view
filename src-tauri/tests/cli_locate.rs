@@ -747,15 +747,20 @@ fn cli_locate_live_fallback_is_opt_in_and_read_only() {
     );
     let before = fs::read(&db).unwrap();
 
-    // Gate: sin --live el símbolo es invisible (no mapeado).
+    // Gate: sin --live el símbolo es invisible (no mapeado) y los campos de
+    // cobertura del escaneo vivo no se serializan.
     let cached = run_cli_json(
         &db,
         &["locate", "sincronizar", &project_str, "--format", "json"],
     );
     assert_eq!(cached["totalMatches"], 0);
     assert_eq!(cached["liveFallback"], false);
+    assert!(cached["liveScanTruncated"].is_null());
+    assert!(cached["liveFilesScanned"].is_null());
+    assert!(cached["liveFilesSkipped"].is_null());
 
-    // Con --live aparece marcado live/verified.
+    // Con --live aparece marcado live/verified y la cobertura del escaneo
+    // se reporta completa (proyecto chico: sin truncado).
     let live = run_cli_json(
         &db,
         &[
@@ -768,6 +773,9 @@ fn cli_locate_live_fallback_is_opt_in_and_read_only() {
         ],
     );
     assert_eq!(live["liveFallback"], true);
+    assert_eq!(live["liveScanTruncated"], false);
+    assert!(live["liveFilesScanned"].as_i64().unwrap() >= 1);
+    assert_eq!(live["liveFilesSkipped"], 0);
     let found = live["results"]
         .as_array()
         .unwrap()
@@ -792,5 +800,96 @@ fn cli_locate_live_fallback_is_opt_in_and_read_only() {
     assert!(!misplaced.status.success());
 
     // El fallback jamás escribe la base.
+    assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
+}
+
+/// Escaneo vivo completo a través de la CLI real: un archivo nuevo en
+/// posición alfabética tardía (`z_new_results.py`) se encuentra por el tier
+/// de cambiados aunque 210 archivos con afinidad de ruta (`a_test_*`)
+/// ordenen antes; el tope de archivos trunca el escaneo y el informe lo
+/// declara en `liveScanTruncated`/`liveFilesScanned`/`liveFilesSkipped`,
+/// en `warning` y en el markdown, sin escribir la base.
+#[test]
+fn cli_locate_live_prioritizes_changed_files_and_reports_truncation() {
+    let (_dir, project, db, project_str) = setup_project();
+    // Archivos con afinidad de ruta creados ANTES de la caché inicial: el
+    // snapshot los registra como sin cambios (tier 2, no cambiados).
+    const CROWD: usize = 210;
+    for index in 0..CROWD {
+        write_file(
+            &project.join(format!("a_test_{index:03}.py")),
+            &format!("def caso_{index:03}():\n    return {index}\n"),
+        );
+    }
+    create_initial_cache(&db, &project_str);
+    // Archivo nuevo en posición alfabética tardía: solo existe en vivo.
+    write_file(
+        &project.join("z_new_results.py"),
+        "def results_aggregate():\n    return []\n",
+    );
+    let before = fs::read(&db).unwrap();
+
+    // Sin --live: sin campos de cobertura y el símbolo nuevo sigue
+    // invisible (no mapeado).
+    let cached = run_cli_json(
+        &db,
+        &["locate", "test", "results", &project_str, "--format", "json"],
+    );
+    assert!(cached["liveScanTruncated"].is_null());
+    assert!(cached["liveFilesScanned"].is_null());
+    assert!(cached["liveFilesSkipped"].is_null());
+    assert!(cached["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["id"] != "results_aggregate"));
+
+    // Con --live el tier de cambiados lo lee antes que los CROWD a_test_*.
+    let live = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "test",
+            "results",
+            &project_str,
+            "--format",
+            "json",
+            "--live",
+        ],
+    );
+    let found = live["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "results_aggregate")
+        .unwrap_or_else(|| panic!("falta results_aggregate: {live}"));
+    assert_eq!(found["source"], "live");
+    assert_eq!(found["verification"], "verified");
+    assert_eq!(found["path"], "z_new_results.py");
+    assert_eq!(live["liveScanTruncated"], true);
+    assert_eq!(live["liveFilesScanned"], 200);
+    assert!(live["liveFilesSkipped"].as_i64().unwrap() > 0);
+    assert!(
+        live["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Búsqueda en vivo truncada"),
+        "{live}"
+    );
+
+    // El markdown avisa el truncado con los contadores.
+    let markdown = run_cli(
+        &db,
+        &["locate", "test", "results", &project_str, "--live"],
+        None,
+    );
+    let text = String::from_utf8(markdown.stdout).unwrap();
+    assert!(
+        text.contains("Búsqueda en vivo: truncada por los topes de alcance"),
+        "{text}"
+    );
+    assert!(text.contains("no son exhaustivos"), "{text}");
+
+    // La consulta priorizada jamás escribe la base.
     assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
 }

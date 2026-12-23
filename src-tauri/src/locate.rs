@@ -705,6 +705,27 @@ const MAX_LIVE_FALLBACK_FILES: usize = 200;
 /// Tope de bytes totales leídos por el fallback vivo.
 const MAX_LIVE_FALLBACK_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Cobertura del escaneo vivo: qué parte de la cola de candidatos alcanzó
+/// a leer el fallback acotado.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LiveScanStats {
+    /// El escaneo cortó por tope de archivos o bytes sin leer toda la cola.
+    truncated: bool,
+    /// Archivos candidatos leídos con éxito.
+    files_scanned: usize,
+    /// Archivos candidatos que quedaron sin leer al alcanzar un tope.
+    files_skipped: usize,
+}
+
+/// Cantidad de tokens de la consulta presentes en la ruta plegada.
+fn path_token_matches(folded_path: &str, query: &Query) -> usize {
+    query
+        .tokens
+        .iter()
+        .filter(|token| folded_path.contains(token.as_str()))
+        .count()
+}
+
 /// Lee un archivo del escaneo vigente con la misma lectura confinada del
 /// índice y, si es candidato de la consulta, considera sus símbolos en
 /// memoria. Devuelve los bytes consumidos (`None` si no se pudo leer).
@@ -763,28 +784,42 @@ fn consider_live_file(
 /// archivos y bytes totales y extrae símbolos en memoria rankeándolos con la
 /// misma lógica de candidatos. Nunca escribe la DB; si el escaneo no puede
 /// correr, no aporta resultados sin fallar la consulta.
+///
+/// La cola de lectura prioriza en 3 tiers, sin duplicados:
+///
+/// 1. Archivos cambiados/nuevos (`added`/`modified`/`renamed.to`) respecto
+///    al snapshot guardado: son la razón por la que la caché está desfasada.
+/// 2. Resto de archivos con al menos 1 token de la consulta en la ruta,
+///    ordenados por cantidad de tokens coincidentes y luego por ruta.
+/// 3. Resto de archivos extraíbles, con filtro por contenido.
+///
+/// Devuelve la cobertura del escaneo para que el informe pueda avisar que
+/// los resultados no son exhaustivos cuando un tope cortó la lectura.
 fn consider_live_symbols(
     conn: &Connection,
     project_path: &str,
     query: &Query,
     seen: &mut std::collections::HashSet<String>,
     mut consider: impl FnMut(Option<Candidate>),
-) {
+) -> LiveScanStats {
     let scan = match crate::cache_maintenance::scan_project(conn, project_path) {
         Ok(scan) => scan,
-        Err(_) => return,
+        Err(_) => return LiveScanStats::default(),
     };
     let Ok(canonical_root) = std::fs::canonicalize(std::path::Path::new(project_path)) else {
-        return;
+        return LiveScanStats::default();
     };
     let Some(root) = crate::files::ConfinedRoot::new(&canonical_root) else {
-        return;
+        return LiveScanStats::default();
     };
     let managed_dirs = cache::effective_managed_data_dirs();
     let max_file_bytes = symbol_index::MAX_SYMBOL_FILE_BYTES;
-    // Los archivos extraíbles con la ruta candidata van primero: la
-    // coincidencia por ruta es gratis y la de contenido exige leer.
-    let mut path_matches: Vec<&crate::models::FileEntry> = Vec::new();
+    // Cambiados respecto al snapshot guardado (vacío en caché legacy sin
+    // snapshot): definen el tier 1 de la cola de lectura.
+    let changed_paths =
+        crate::cache_maintenance::changed_paths_since_snapshot(conn, project_path, &scan);
+    let mut changed: Vec<(usize, &crate::models::FileEntry)> = Vec::new();
+    let mut path_matches: Vec<(usize, &crate::models::FileEntry)> = Vec::new();
     let mut others: Vec<&crate::models::FileEntry> = Vec::new();
     for file in &scan.files {
         if symbol_index::language_for_path(&file.path).is_none()
@@ -793,26 +828,39 @@ fn consider_live_symbols(
             continue;
         }
         let folded_path = fold(&file.path);
-        if query
-            .tokens
-            .iter()
-            .any(|token| folded_path.contains(token.as_str()))
-        {
-            path_matches.push(file);
+        let tokens_in_path = path_token_matches(&folded_path, query);
+        if changed_paths.contains(&file.path) {
+            changed.push((tokens_in_path, file));
+        } else if tokens_in_path > 0 {
+            path_matches.push((tokens_in_path, file));
         } else {
             others.push(file);
         }
     }
-    let mut read_files = 0usize;
+    // Dentro de cada tier gana la afinidad de ruta (más tokens de la
+    // consulta en la ruta) y luego el orden alfabético, determinista.
+    let by_affinity_then_path = |a: &(usize, &crate::models::FileEntry),
+                                 b: &(usize, &crate::models::FileEntry)| {
+        b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path))
+    };
+    changed.sort_by(by_affinity_then_path);
+    path_matches.sort_by(by_affinity_then_path);
+    // El resto conserva el orden del escaneo (alfabético por ruta).
+    let queue: Vec<(bool, &crate::models::FileEntry)> = changed
+        .into_iter()
+        .map(|(_, file)| (false, file))
+        .chain(path_matches.into_iter().map(|(_, file)| (false, file)))
+        .chain(others.into_iter().map(|file| (true, file)))
+        .collect();
+    let total_candidates = queue.len();
+    let mut stats = LiveScanStats::default();
     let mut read_bytes = 0u64;
-    for (require_content_match, file) in path_matches
-        .iter()
-        .map(|file| (false, *file))
-        .chain(others.iter().map(|file| (true, *file)))
-    {
-        if read_files >= MAX_LIVE_FALLBACK_FILES
+    for (index, (require_content_match, file)) in queue.into_iter().enumerate() {
+        if stats.files_scanned >= MAX_LIVE_FALLBACK_FILES
             || read_bytes >= MAX_LIVE_FALLBACK_TOTAL_BYTES
         {
+            stats.truncated = true;
+            stats.files_skipped = total_candidates - index;
             break;
         }
         if let Some(consumed) = consider_live_file(
@@ -826,10 +874,11 @@ fn consider_live_symbols(
             seen,
             &mut consider,
         ) {
-            read_files += 1;
+            stats.files_scanned += 1;
             read_bytes += consumed;
         }
     }
+    stats
 }
 
 // ---------------------------------------------------------------------------
@@ -854,6 +903,16 @@ struct LocateReport {
     changed_files: usize,
     /// Si se buscó además en el código actual (fallback ópt-in).
     live_fallback: bool,
+    /// Si el escaneo vivo cortó por tope sin leer toda la cola; solo se
+    /// serializa con `live_fallback`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_scan_truncated: Option<bool>,
+    /// Archivos leídos por el escaneo vivo; solo con `live_fallback`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_files_scanned: Option<usize>,
+    /// Archivos candidatos omitidos por los topes; solo con `live_fallback`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_files_skipped: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
     results: Vec<LocateResult>,
@@ -877,6 +936,11 @@ struct LocateReport {
 /// - `live_fallback`: busca además símbolos en el código actual con un
 ///   alcance acotado (escaneo vigente, candidatos por ruta o contenido,
 ///   topes explícitos de archivos y bytes). Ópt-in: por defecto false.
+///   La lectura prioriza los archivos cambiados desde el snapshot y la
+///   afinidad de ruta con la consulta; con `live_fallback` el informe
+///   incluye `liveScanTruncated`, `liveFilesScanned` y `liveFilesSkipped`,
+///   y cuando el escaneo corta por tope `warning` deja claro que los
+///   resultados no son exhaustivos.
 ///
 /// Devuelve `Err` solo ante entradas inválidas o un proyecto sin caché; cero
 /// coincidencias es un informe válido («no mapeado», no «no existe»). Una
@@ -944,9 +1008,17 @@ pub fn locate(
             }
         })?;
     }
-    if live_fallback {
-        consider_live_symbols(conn, &path, &query, &mut seen_symbol_keys, &mut consider);
-    }
+    let live_stats = if live_fallback {
+        Some(consider_live_symbols(
+            conn,
+            &path,
+            &query,
+            &mut seen_symbol_keys,
+            &mut consider,
+        ))
+    } else {
+        None
+    };
     candidates.sort_unstable_by(rank);
     let truncated = total > limit;
     let mut results: Vec<LocateResult> = candidates
@@ -957,6 +1029,22 @@ pub fn locate(
     // La verificación solo toca los resultados ya truncados: costo ≤ limit.
     verify_returned_symbols(&path, &mut results);
     let freshness = crate::arch_query::cache_freshness(conn, &path);
+    // El escaneo vivo cortado por tope no es un error, pero el informe debe
+    // dejar claro que los resultados del fallback no son exhaustivos.
+    let live_warning = live_stats
+        .filter(|stats| stats.truncated)
+        .map(|stats| {
+            format!(
+                "⚠️ Búsqueda en vivo truncada: el escaneo --live cortó por tope ({} archivos leídos, {} omitidos); los resultados no son exhaustivos. Refina la consulta o actualiza la caché ($arch-view-cache).",
+                stats.files_scanned, stats.files_skipped
+            )
+        });
+    let warning = match (freshness.warning.clone(), live_warning) {
+        (Some(freshness), Some(live)) => Some(format!("{freshness}\n{live}")),
+        (Some(freshness), None) => Some(freshness),
+        (None, Some(live)) => Some(live),
+        (None, None) => None,
+    };
     let report = LocateReport {
         query: query.raw,
         project_path: path.clone(),
@@ -969,7 +1057,10 @@ pub fn locate(
         baseline_required: freshness.baseline_required,
         changed_files: freshness.changed_files,
         live_fallback,
-        warning: freshness.warning.clone(),
+        live_scan_truncated: live_stats.map(|stats| stats.truncated),
+        live_files_scanned: live_stats.map(|stats| stats.files_scanned),
+        live_files_skipped: live_stats.map(|stats| stats.files_skipped),
+        warning,
         results,
     };
     match format {
@@ -1016,6 +1107,13 @@ fn render_markdown(report: &LocateReport) -> String {
         lines.push(
             "- Búsqueda en vivo: activada (símbolos extraídos del código actual con alcance acotado)".into(),
         );
+    }
+    if report.live_scan_truncated == Some(true) {
+        lines.push(format!(
+            "- Búsqueda en vivo: truncada por los topes de alcance ({} archivos leídos, {} omitidos); los resultados no son exhaustivos",
+            report.live_files_scanned.unwrap_or(0),
+            report.live_files_skipped.unwrap_or(0),
+        ));
     }
     if let Some(warning) = &report.warning {
         lines.push(warning.clone());
@@ -1820,6 +1918,166 @@ mod tests {
             .unwrap_or_else(|| panic!("falta exportar_png: {report:?}"));
         assert_eq!(found.source, "live");
         assert_eq!(found.verification, "verified");
+        let _ = dir;
+    }
+
+    // --- Cobertura y priorización del escaneo vivo ---------------------------
+
+    /// Muchos archivos candidatos con la ruta afin superan el tope de
+    /// archivos del escaneo vivo: el informe debe declarar el truncado con
+    /// los contadores exactos y avisar en `warning` y markdown.
+    #[test]
+    fn locate_live_reports_scan_truncation_by_file_cap() {
+        let (dir, conn, path) = seed();
+        let project = std::path::Path::new(&path);
+        const EXTRA: usize = MAX_LIVE_FALLBACK_FILES + 10;
+        for index in 0..EXTRA {
+            write(
+                &project.join(format!("a_test_{index:03}.py")),
+                &format!("def caso_{index:03}():\n    return {index}\n"),
+            );
+        }
+        let db = dir.path().join("cache.db");
+        let before = std::fs::read(&db).unwrap();
+
+        let report = report_with_live(&conn, &path, "test", true);
+        assert_eq!(report.live_scan_truncated, Some(true));
+        assert_eq!(report.live_files_scanned, Some(MAX_LIVE_FALLBACK_FILES));
+        // Cola completa: los EXTRA archivos con afinidad más los 3 del
+        // fixture; sin leer quedan los que el tope dejó fuera.
+        let queue_left = EXTRA + 3 - MAX_LIVE_FALLBACK_FILES;
+        assert_eq!(report.live_files_skipped, Some(queue_left));
+        assert!(report.live_files_skipped.is_some_and(|skipped| skipped > 0));
+        assert!(
+            report
+                .warning
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Búsqueda en vivo truncada"),
+            "el warning debe declarar el truncado: {:?}",
+            report.warning
+        );
+        assert!(
+            report
+                .warning
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no son exhaustivos"),
+            "{:?}",
+            report.warning
+        );
+
+        // El markdown avisa el truncado con los contadores.
+        let markdown = locate(&conn, &path, "test", "markdown", 10, true).unwrap();
+        assert!(
+            markdown.contains("Búsqueda en vivo: truncada por los topes de alcance"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains(&format!(
+                "({MAX_LIVE_FALLBACK_FILES} archivos leídos, {queue_left} omitidos)"
+            )),
+            "{markdown}"
+        );
+
+        // El escaneo truncado jamás escribe la base.
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let _ = dir;
+    }
+
+    /// El tope de bytes totales también trunca el escaneo y se reporta igual.
+    #[test]
+    fn locate_live_reports_scan_truncation_by_byte_cap() {
+        let (dir, conn, path) = seed();
+        let project = std::path::Path::new(&path);
+        let file_bytes = symbol_index::MAX_SYMBOL_FILE_BYTES as usize;
+        // Cada archivo mide exactamente el tope por archivo: cuatro lecturas
+        // agotan el tope total de bytes y el quinto queda sin leer.
+        let padding = format!("// {}\n", "x".repeat(file_bytes - 4));
+        for index in 1..=5 {
+            write(&project.join(format!("big_{index:02}.rs")), &padding);
+        }
+        let report = report_with_live(&conn, &path, "big", true);
+        assert_eq!(report.live_scan_truncated, Some(true));
+        // Cuatro archivos de 1 MiB agotan los 4 MiB de lectura total.
+        assert_eq!(report.live_files_scanned, Some(4));
+        assert_eq!(report.live_files_skipped, Some(4));
+        assert!(report
+            .warning
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Búsqueda en vivo truncada"));
+        let _ = dir;
+    }
+
+    /// El tier de cambiados lee primero un archivo nuevo en posición
+    /// alfabética tardía aunque 210 archivos con afinidad de ruta (`a_test_*`)
+    /// ordenen antes; sin `--live` los campos de cobertura no se serializan.
+    #[test]
+    fn locate_live_prioritizes_changed_files_over_path_order() {
+        let (dir, conn, path) = seed();
+        let project = std::path::Path::new(&path);
+        const CROWD: usize = MAX_LIVE_FALLBACK_FILES + 10;
+        for index in 0..CROWD {
+            write(
+                &project.join(format!("a_test_{index:03}.py")),
+                &format!("def caso_{index:03}():\n    return {index}\n"),
+            );
+        }
+        // Snapshot de línea base con todos los archivos actuales: los
+        // `a_test_*` quedan sin cambios y solo lo nuevo es tier 1.
+        let snapshot = crate::scanner::compute_tree_hash_and_scan(&project).unwrap();
+        for file in &snapshot.files {
+            conn.execute(
+                "INSERT OR REPLACE INTO cache_snapshots \
+                 (project_path,generation,path,size,mtime_ns,content_hash) \
+                 VALUES (?1,1,?2,?3,?4,?5)",
+                params![path, file.path, file.size as i64, file.mtime_ns, file.content_hash],
+            )
+            .unwrap();
+        }
+        // Archivo nuevo en posición alfabética tardía: solo existe en vivo.
+        write(
+            &project.join("z_new_results.py"),
+            "def results_aggregate():\n    return []\n",
+        );
+        let db = dir.path().join("cache.db");
+        let before = std::fs::read(&db).unwrap();
+
+        // Sin --live: sin campos de cobertura en el JSON y el símbolo
+        // nuevo sigue invisible (no mapeado).
+        let gate = report_with_live(&conn, &path, "test results", false);
+        assert_eq!(gate.total_matches, 0);
+        assert_eq!(gate.live_scan_truncated, None);
+        assert_eq!(gate.live_files_scanned, None);
+        assert_eq!(gate.live_files_skipped, None);
+        let gate_json = locate(&conn, &path, "test results", "json", 10, false).unwrap();
+        let gate_value: serde_json::Value = serde_json::from_str(&gate_json).unwrap();
+        assert!(gate_value.get("liveScanTruncated").is_none());
+        assert!(gate_value.get("liveFilesScanned").is_none());
+        assert!(gate_value.get("liveFilesSkipped").is_none());
+
+        // Con --live: el diff del snapshot cuenta solo el archivo nuevo y el
+        // escaneo lo lee antes que los CROWD `a_test_*` con afinidad.
+        let live = report_with_live(&conn, &path, "test results", true);
+        assert_eq!(live.changed_files, 1);
+        let found = live
+            .results
+            .iter()
+            .find(|r| r.id.as_deref() == Some("results_aggregate"))
+            .unwrap_or_else(|| panic!("falta results_aggregate: {live:?}"));
+        assert_eq!(found.source, "live");
+        assert_eq!(found.verification, "verified");
+        assert!(found.verification_reason.is_none());
+        assert_eq!(found.path.as_deref(), Some("z_new_results.py"));
+        assert_eq!(found.line, Some(1));
+        // Los a_test_* consumen el resto del tope: el escaneo se trunca.
+        assert_eq!(live.live_scan_truncated, Some(true));
+        assert_eq!(live.live_files_scanned, Some(MAX_LIVE_FALLBACK_FILES));
+        assert!(live.live_files_skipped.is_some_and(|skipped| skipped > 0));
+
+        // La consulta priorizada jamás escribe la base.
+        assert_eq!(std::fs::read(&db).unwrap(), before);
         let _ = dir;
     }
 }

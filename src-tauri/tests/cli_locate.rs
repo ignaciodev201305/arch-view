@@ -395,6 +395,21 @@ fn cli_locate_works_without_symbol_tables_and_shows_suggestion() {
     let markdown = run_cli(&db, &["locate", "api", &project_str], None);
     let text = String::from_utf8(markdown.stdout).unwrap();
     assert!(text.contains("Índice de símbolos: no disponible"), "{text}");
+    // Sin tablas, una consulta que solo existía como símbolo no da error:
+    // devuelve cero coincidencias (no mapeado, no inexistente).
+    let before = fs::read(&db).unwrap();
+    let symbolless = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "ResumenPanel",
+            &project_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(symbolless["totalMatches"], 0);
+    assert!(symbolless["results"].as_array().unwrap().is_empty());
     // Y la consulta no recrea las tablas: se comprueba con una conexión
     // directa, sin `init_db_for_maintenance` (que ejecutaría ensure_schema).
     {
@@ -408,6 +423,7 @@ fn cli_locate_works_without_symbol_tables_and_shows_suggestion() {
             .unwrap();
         assert_eq!(exists, 0);
     }
+    assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
 }
 
 #[test]
@@ -435,4 +451,117 @@ fn locate_without_path_keeps_the_entire_query() {
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["query"], args.join(" "));
     }
+}
+
+// --- Tests dorados del desacople cache/DB -----------------------------------
+//
+// `locate` siempre sirve desde la caché y nunca escribe la base: estos tests
+// fijan ese contrato antes de añadir frescura estructurada y verificación.
+
+/// Caché fresca con coincidencia: resultados normales, sin aviso y con la
+/// base idéntica tras la consulta.
+#[test]
+fn cli_locate_fresh_cache_hit_keeps_db_untouched() {
+    let (_dir, _project, db, project_str) = setup_project();
+    create_initial_cache(&db, &project_str);
+    let before = fs::read(&db).unwrap();
+    let report = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "guardar_imagen",
+            &project_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(report["symbolIndexAvailable"], true);
+    assert!(
+        report["warning"].is_null(),
+        "caché fresca: sin aviso de desactualización, {report}"
+    );
+    assert!(report["results"].as_array().unwrap().iter().any(|r| r["id"]
+        == "guardar_imagen"
+        && r["path"] == "src/api.rs"
+        && r["line"] == 4));
+    assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
+}
+
+/// Archivo modificado tras cachear: un símbolo nuevo solo en vivo es
+/// invisible para `locate` (no mapeado) y el símbolo viejo sigue devolviendo
+/// la línea cacheada. La consulta no repara nada por sí sola.
+#[test]
+fn cli_locate_stale_edits_stay_invisible_until_cache_update() {
+    let (_dir, project, db, project_str) = setup_project();
+    create_initial_cache(&db, &project_str);
+    // En vivo: un símbolo nuevo y el viejo movido de línea.
+    write_file(
+        &project.join("src/api.rs"),
+        "// comentario nuevo\n\npub fn exportar_png() -> String {\n    String::new()\n}\n\n#[tauri::command]\npub fn guardar_imagen(ruta: String) -> String {\n    ruta\n}\n",
+    );
+    let before = fs::read(&db).unwrap();
+    let live_only = run_cli_json(
+        &db,
+        &["locate", "exportar_png", &project_str, "--format", "json"],
+    );
+    assert_eq!(
+        live_only["totalMatches"], 0,
+        "un símbolo solo en vivo no puede verse desde la caché: {live_only}"
+    );
+    assert!(live_only["results"].as_array().unwrap().is_empty());
+    // El viejo sigue en la posición cacheada (línea 4), no en la viva (10).
+    let stale = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "guardar_imagen",
+            &project_str,
+            "--format",
+            "json",
+        ],
+    );
+    let symbol = stale["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "guardar_imagen")
+        .expect("el símbolo cacheado sigue visible");
+    assert_eq!(symbol["line"], 4);
+    assert_eq!(
+        stale["warning"].as_str().unwrap_or_default(),
+        "⚠️ Caché desactualizada: el código cambió desde la última generación; usa $arch-view-cache para revisarla incrementalmente."
+    );
+    assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
+}
+
+/// Archivo borrado tras cachear: `locate` sigue respondiendo desde la caché
+/// (el símbolo sigue listado) y avisa que la caché está desactualizada.
+#[test]
+fn cli_locate_deleted_file_still_served_from_cache() {
+    let (_dir, project, db, project_str) = setup_project();
+    create_initial_cache(&db, &project_str);
+    fs::remove_file(project.join("src/herramientas.py")).unwrap();
+    let before = fs::read(&db).unwrap();
+    let report = run_cli_json(
+        &db,
+        &[
+            "locate",
+            "procesar",
+            "pedido",
+            &project_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        report["results"].as_array().unwrap().iter().any(|r| r["id"]
+            == "procesar"
+            && r["path"] == "src/herramientas.py"),
+        "el símbolo del archivo borrado sigue en la caché: {report}"
+    );
+    assert!(report["warning"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Caché desactualizada"));
+    assert_eq!(fs::read(&db).unwrap(), before, "locate no debe escribir la DB");
 }

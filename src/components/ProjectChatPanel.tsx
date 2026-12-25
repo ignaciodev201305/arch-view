@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { z } from "zod";
 import {
   Activity,
   Brain,
@@ -49,10 +50,76 @@ interface ProjectChatPanelProps {
   onOpenFile: (path: string, line?: number) => void;
 }
 
-function parseTrace(traceJson: string | null): TurnTrace | null {
+const toolCallTraceSchema = z.object({
+  name: z.string(),
+  args: z.record(z.unknown()),
+  durationMs: z.number(),
+  ok: z.boolean(),
+  summary: z.string(),
+});
+
+const harnessAttemptTraceSchema = z.object({
+  phase: z.enum(["investigation", "synthesis", "recovery", "fallback"]),
+  requestIndex: z.number(),
+  round: z.number(),
+  httpStatus: z.number().nullable(),
+  finishReason: z.enum(["stop", "length", "tool_calls", "content_filter", "unknown"]),
+  hasText: z.boolean(),
+  toolCallsRequested: z.number(),
+  toolCallsExecuted: z.number(),
+  durationMs: z.number(),
+  promptTokens: z.number().nullable(),
+  completionTokens: z.number().nullable(),
+  contentShape: z
+    .enum(["string_text", "string_empty", "array", "reasoning_only", "unknown"])
+    .optional(),
+  reasoningPresent: z.boolean().optional(),
+  contentLength: z.number().optional(),
+  model: z.string().optional(),
+  provider: z.enum(["mistral", "openrouter"]).nullable().optional(),
+});
+
+const turnTraceSchema = z.object({
+  model: z.string(),
+  rounds: z.number(),
+  durationMs: z.number(),
+  toolCalls: z.array(toolCallTraceSchema),
+  filesRead: z.array(z.string()),
+  redactedCount: z.number(),
+  promptTokens: z.number(),
+  completionTokens: z.number(),
+  totalTokens: z.number(),
+  usedFallback: z.boolean(),
+  attempts: z.array(harnessAttemptTraceSchema).optional(),
+  outcome: z
+    .enum([
+      "answered",
+      "answered_partial",
+      "recovered",
+      "empty_response",
+      "empty_after_recovery",
+      "rounds_exhausted",
+      "protocol_error",
+      "http_error",
+      "blocked",
+      "cancelled",
+      "timeout",
+    ])
+    .optional(),
+  closeCause: z.string().optional(),
+  recoveryCount: z.number().optional(),
+});
+
+/**
+ * Valida estrictamente el JSON de una traza persistida. Devuelve null si el
+ * payload no cumple la forma TurnTrace, evitando crashes en el render de React.
+ */
+export function parseTrace(traceJson: string | null): TurnTrace | null {
   if (!traceJson) return null;
   try {
-    return JSON.parse(traceJson) as TurnTrace;
+    const parsed: unknown = JSON.parse(traceJson);
+    const result = turnTraceSchema.safeParse(parsed);
+    return result.success ? (result.data as TurnTrace) : null;
   } catch {
     return null;
   }
@@ -147,9 +214,11 @@ function LinkedText({
 
 function TraceDrawer({
   trace,
+  knownSet,
   onOpenFile,
 }: {
   trace: TurnTrace;
+  knownSet: Set<string>;
   onOpenFile: (path: string) => void;
 }) {
   const { t } = useI18n();
@@ -249,16 +318,25 @@ function TraceDrawer({
 
           {trace.filesRead.length > 0 && (
             <div className="flex flex-wrap gap-1">
-              {trace.filesRead.map((file) => (
-                <button
-                  key={file}
-                  type="button"
-                  onClick={() => onOpenFile(file)}
-                  className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 hover:border-indigo-500/40 hover:text-indigo-300"
-                >
-                  {file}
-                </button>
-              ))}
+              {trace.filesRead.map((file) =>
+                knownSet.has(file) ? (
+                  <button
+                    key={file}
+                    type="button"
+                    onClick={() => onOpenFile(file)}
+                    className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 hover:border-indigo-500/40 hover:text-indigo-300"
+                  >
+                    {file}
+                  </button>
+                ) : (
+                  <span
+                    key={file}
+                    className="rounded border border-zinc-800/50 bg-zinc-950/50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500"
+                  >
+                    {file}
+                  </span>
+                ),
+              )}
             </div>
           )}
         </div>
@@ -603,7 +681,7 @@ export default function ProjectChatPanel({
                     knownSet={knownSet}
                     onOpenFile={onOpenFile}
                   />
-                  {trace && <TraceDrawer trace={trace} onOpenFile={onOpenFile} />}
+                  {trace && <TraceDrawer trace={trace} knownSet={knownSet} onOpenFile={onOpenFile} />}
                 </>
               )}
             </div>
@@ -629,7 +707,7 @@ export default function ProjectChatPanel({
             )}
             {failureTrace && (
               <div className="mt-1.5">
-                <TraceDrawer trace={failureTrace} onOpenFile={onOpenFile} />
+                <TraceDrawer trace={failureTrace} knownSet={knownSet} onOpenFile={onOpenFile} />
               </div>
             )}
           </div>

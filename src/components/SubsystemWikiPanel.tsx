@@ -49,8 +49,17 @@ function renderInline(text: string): React.ReactNode[] {
   });
 }
 
+const MAX_WIKI_LINES = 2000;
+const MAX_WIKI_CHARS = 120_000;
+
 function WikiMarkdown({ markdown }: { markdown: string }) {
-  const lines = markdown.split(/\r?\n/);
+  const truncated =
+    markdown.length > MAX_WIKI_CHARS ||
+    markdown.split(/\r?\n/).length > MAX_WIKI_LINES;
+  const capped = truncated
+    ? markdown.slice(0, MAX_WIKI_CHARS).split(/\r?\n/).slice(0, MAX_WIKI_LINES).join("\n")
+    : markdown;
+  const lines = capped.split(/\r?\n/);
   const blocks: React.ReactNode[] = [];
   let listItems: string[] = [];
 
@@ -102,6 +111,17 @@ function WikiMarkdown({ markdown }: { markdown: string }) {
     }
   });
   flushList(lines.length);
+
+  if (truncated) {
+    blocks.push(
+      <p
+        key="truncation-notice"
+        className="rounded-md border border-amber-500/20 bg-amber-500/5 px-2.5 py-1.5 text-[11px] text-amber-300"
+      >
+        Content truncated: exceeded safe rendering limits.
+      </p>,
+    );
+  }
 
   return <div className="space-y-2">{blocks}</div>;
 }

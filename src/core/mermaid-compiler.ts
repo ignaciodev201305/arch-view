@@ -1,6 +1,18 @@
 import type { ArchitectureGraph, DiagramNode, DiagramEdge } from '../types';
 
 /**
+ * Sanitiza un identificador para uso en Mermaid: allowlist estricto [a-zA-Z0-9_],
+ * debe comenzar con letra y nunca puede quedar vacío. Previene inyección de
+ * directivas Mermaid (%%{init}%%, saltos de línea, rompedores de comillas, etc.)
+ * a través de IDs crudos de nodos, grupos o edges.
+ */
+export function sanitizeMermaidId(id: string): string {
+  const sanitized = id.replace(/[^a-zA-Z0-9_]/g, '_');
+  if (sanitized.length === 0) return 'n_unnamed';
+  return /^[a-zA-Z]/.test(sanitized) ? sanitized : `n_${sanitized}`;
+}
+
+/**
  * Sanitiza labels para cadenas entre comillas dobles en Mermaid con htmlLabels: false.
  * Con htmlLabels: false, Mermaid no decodifica entidades HTML (como &#40;), por lo que
  * los paréntesis/corchetes dentro de "..." se mantienen literales y solo se reemplazan
@@ -24,13 +36,31 @@ function fileBasename(path: string): string {
   return name.length > 26 ? `${name.slice(0, 23)}...` : name;
 }
 
+function createIdResolver() {
+  const rawToSafe = new Map<string, string>();
+  const used = new Set<string>();
+  return (rawId: string): string => {
+    const existing = rawToSafe.get(rawId);
+    if (existing !== undefined) return existing;
+    const base = sanitizeMermaidId(rawId);
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate)) {
+      candidate = `${base}_${suffix++}`;
+    }
+    rawToSafe.set(rawId, candidate);
+    used.add(candidate);
+    return candidate;
+  };
+}
+
 /**
  * Genera la definición de un nodo según su shape.
  * Si el nodo tiene path, añade una segunda línea con el basename del archivo
  * (con htmlLabels: false Mermaid renderiza el salto de línea real como línea nueva).
  */
-function compileNode(node: DiagramNode): string {
-  const id = `node_${node.id}`;
+function compileNode(node: DiagramNode, resolveNodeId: (id: string) => string): string {
+  const id = `node_${resolveNodeId(node.id)}`;
   let label = escapeMermaidLabel(node.label);
   if (node.path) {
     label = `${label}\n${escapeMermaidLabel(fileBasename(node.path))}`;
@@ -57,9 +87,9 @@ function compileNode(node: DiagramNode): string {
 /**
  * Genera la definición de un edge
  */
-function compileEdge(edge: DiagramEdge): string {
-  const fromId = `node_${edge.from}`;
-  const toId = `node_${edge.to}`;
+function compileEdge(edge: DiagramEdge, resolveNodeId: (id: string) => string): string {
+  const fromId = `node_${resolveNodeId(edge.from)}`;
+  const toId = `node_${resolveNodeId(edge.to)}`;
   const label = edge.label ? `|"${escapeMermaidLabel(edge.label)}"|` : '';
   const style = edge.style === 'dashed' ? '-.->' : '-->';
   return `  ${fromId} ${style} ${label} ${toId}`;
@@ -104,6 +134,8 @@ function compileClassDefs(groups: Array<{ id: string; label: string }>): string[
  */
 export function compileGraphToMermaid(graph: ArchitectureGraph): string {
   const lines: string[] = [];
+  const resolveGroupId = createIdResolver();
+  const resolveNodeId = createIdResolver();
 
   // Header
   lines.push('flowchart TD');
@@ -113,11 +145,13 @@ export function compileGraphToMermaid(graph: ArchitectureGraph): string {
   const groupMap = new Map<string, { id: string; label: string }>();
   for (const group of graph.groups) {
     groupMap.set(group.id, group);
+    resolveGroupId(group.id);
   }
 
   // Agrupar nodos por groupId
   const nodesByGroup = new Map<string | null, DiagramNode[]>();
   for (const node of graph.nodes) {
+    resolveNodeId(node.id);
     const key = node.groupId;
     const arr = nodesByGroup.get(key) || [];
     arr.push(node);
@@ -128,19 +162,19 @@ export function compileGraphToMermaid(graph: ArchitectureGraph): string {
   for (const [groupId, nodes] of nodesByGroup.entries()) {
     if (groupId && groupMap.has(groupId)) {
       const group = groupMap.get(groupId)!;
-      const subgraphId = `group_${group.id}`;
+      const subgraphId = `group_${resolveGroupId(group.id)}`;
       const subgraphLabel = escapeMermaidLabel(group.label);
       lines.push(`  subgraph ${subgraphId}["${subgraphLabel}"]`);
       lines.push(`    direction TB`);
       for (const node of nodes) {
-        lines.push(`    ${compileNode(node)}`);
+        lines.push(`    ${compileNode(node, resolveNodeId)}`);
       }
       lines.push('  end');
       lines.push('');
     } else {
       // Nodos sin grupo (o grupo inexistente - ya validado)
       for (const node of nodes) {
-        lines.push(`  ${compileNode(node)}`);
+        lines.push(`  ${compileNode(node, resolveNodeId)}`);
       }
       lines.push('');
     }
@@ -148,7 +182,7 @@ export function compileGraphToMermaid(graph: ArchitectureGraph): string {
 
   // Edges
   for (const edge of graph.edges) {
-    lines.push(`  ${compileEdge(edge)}`);
+    lines.push(`  ${compileEdge(edge, resolveNodeId)}`);
   }
   lines.push('');
 
@@ -157,7 +191,7 @@ export function compileGraphToMermaid(graph: ArchitectureGraph): string {
     if (groupId && groupMap.has(groupId)) {
       const tone = `tone${Array.from(groupMap.keys()).indexOf(groupId) % 10}`;
       for (const node of nodes) {
-        lines.push(`  class node_${node.id} ${tone};`);
+        lines.push(`  class node_${resolveNodeId(node.id)} ${tone};`);
       }
     }
   }
@@ -172,7 +206,8 @@ export function compileGraphToMermaid(graph: ArchitectureGraph): string {
   // Usamos un comentario Mermaid para marcar nodos clicables
   lines.push('  %% Clickable nodes: node_<id> for frontend interception');
   for (const node of graph.nodes) {
-    lines.push(`  click node_${node.id} callback "${node.id}"`);
+    const safeId = resolveNodeId(node.id);
+    lines.push(`  click node_${safeId} callback "${safeId}"`);
   }
 
   return lines.join('\n');

@@ -585,7 +585,8 @@ export default function DiagramCanvas({
     clone.insertBefore(bg, clone.firstChild);
 
     const maxPixels = 16_000_000;
-    const scale = Math.max(1, Math.min(3, Math.sqrt(maxPixels / Math.max(1, width * height))));
+    const maxDimension = 8192;
+    const scale = Math.min(3, Math.sqrt(maxPixels / Math.max(1, width * height)));
     const serialized = new XMLSerializer().serializeToString(clone);
     const blob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -597,8 +598,8 @@ export default function DiagramCanvas({
         img.src = url;
       });
       const canvas = document.createElement("canvas");
-      canvas.width = Math.round(width * scale);
-      canvas.height = Math.round(height * scale);
+      canvas.width = Math.max(1, Math.min(maxDimension, Math.round(width * scale)));
+      canvas.height = Math.max(1, Math.min(maxDimension, Math.round(height * scale)));
       const ctx = canvas.getContext("2d");
       if (!ctx) throw new Error(t("canvas.canvasUnavailable"));
       ctx.fillStyle = "#09090b";

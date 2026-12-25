@@ -27,6 +27,7 @@ import {
 } from "../core/graph-quality";
 import { SelectionTracker, type SelectionToken } from "./selection-guard";
 import {
+  ArchitectureGraphSchema,
   buildArchitectureSystemPrompt,
   buildAuditPreview,
   buildExcerpts,
@@ -51,6 +52,7 @@ import {
   providerDisplayName,
   redactSecrets,
   resolveModelForProvider,
+  SequenceDiagramSchema,
   selectCandidatePathsForIndex,
   selectFilesForContext,
   selectFilesForFlow,
@@ -202,6 +204,39 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
+/**
+ * Carga un grafo cacheado validando su estructura con el schema Zod antes de
+ * renderizarlo o compilarlo. Devuelve null si el JSON está corrupto o no
+ * cumple el schema, para que la fila cacheada se ignore limpiamente en vez de
+ * usarse en crudo. Tras validar, se conservan los metadatos extra persistidos
+ * (quality) que el schema no declara.
+ */
+function parseCachedGraph(json: string): ArchitectureGraph | null {
+  try {
+    const raw: unknown = JSON.parse(json);
+    const result = ArchitectureGraphSchema.safeParse(raw);
+    if (!result.success) return null;
+    const quality = (raw as { quality?: ArchitectureGraph["quality"] }).quality;
+    return quality === undefined ? result.data : { ...result.data, quality };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Carga un diagrama de secuencia cacheado con la misma validación estricta
+ * que parseCachedGraph: null ante JSON corrupto o estructura inválida.
+ */
+function parseCachedSequence(json: string): SequenceDiagram | null {
+  try {
+    const raw: unknown = JSON.parse(json);
+    const result = SequenceDiagramSchema.safeParse(raw);
+    return result.success ? result.data : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface UseDiagramOptions {
   /** Idioma de salida de la IA; si falta, se usa el del `I18nProvider` o `'es'`. */
   locale?: Locale;
@@ -293,7 +328,8 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
 
   const applyCached = useCallback(async (item: CachedDiagram, scan: ProjectScan | null, token: SelectionToken) => {
     try {
-      const parsed = JSON.parse(item.graphJson) as ArchitectureGraph;
+      const parsed = parseCachedGraph(item.graphJson);
+      if (!parsed) throw new Error("Cached graph failed schema validation");
       const display = scan ? await withLocalConnections(parsed, scan) : parsed;
       if (!isCurrent(token)) return;
       setGraph(display);
@@ -662,7 +698,19 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
           return;
         }
       } else {
-        prepared = await prepare();
+        // Fail closed: sin un snapshot aprobado no se envía nada al proveedor.
+        // Se prepara el contexto y se abre la auditoría para que el usuario
+        // revise y apruebe el payload exacto antes del envío.
+        preparedRef.current = null;
+        await prepare();
+        if (controller.signal.aborted || !isCurrent(token)) return;
+        setError(
+          "Revisa y confirma la vista previa antes de enviar el payload al proveedor."
+        );
+        setStatus(cached ? "ready" : "idle");
+        setStageDetail("");
+        setAuditOpen(true);
+        return;
       }
       if (controller.signal.aborted || !isCurrent(token)) return;
 
@@ -802,9 +850,14 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
   }, [cached, isCurrent, prepare]);
 
   const regenerate = useCallback(async (overrideInstructions?: string) => {
+    if (overrideInstructions !== undefined) {
+      instructionsRef.current = overrideInstructions;
+    }
+    // Nunca se envía directo al proveedor: se invalida el snapshot previo y
+    // se abre la auditoría para aprobar el payload exacto antes del envío.
     preparedRef.current = null;
-    await confirmGenerate(overrideInstructions);
-  }, [confirmGenerate]);
+    await openAudit();
+  }, [openAudit]);
 
   const saveInstructionsAndRegenerate = useCallback(
     async (instructions: string) => {
@@ -819,9 +872,9 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       });
       if (!isCurrent(token)) return;
       preparedRef.current = null;
-      await confirmGenerate(instructions);
+      await openAudit();
     },
-    [confirmGenerate, isCurrent, selectedProject],
+    [isCurrent, openAudit, selectedProject],
   );
 
   const openSubsystem = useCallback(
@@ -854,7 +907,8 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         if (!isCurrent(token)) return;
         if (cachedWiki) {
           try {
-            const subGraph = JSON.parse(cachedWiki.graphJson) as ArchitectureGraph;
+            const subGraph = parseCachedGraph(cachedWiki.graphJson);
+            if (!subGraph) throw new Error("Cached subsystem graph failed schema validation");
             setActiveSubsystem({
               groupId,
               groupLabel,
@@ -865,7 +919,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
             });
             return;
           } catch {
-            // Si el JSON cacheado está corrupto, regenera.
+            // Si el JSON cacheado está corrupto o no valida, regenera.
           }
         }
       }
@@ -903,7 +957,9 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
           }
           return false;
         });
-        const focusPaths = [...new Set([...groupNodePaths, ...neighborPaths])].slice(0, 16);
+        const focusPaths = [...new Set([...groupNodePaths, ...neighborPaths])]
+          .filter((p) => !isNoise(p) && !isSensitive(p))
+          .slice(0, 16);
         const filesToRead = focusPaths.length > 0 ? focusPaths : selectCandidatePathsForIndex(scanResult.files).slice(0, 12);
 
         const files = await invoke<Record<string, string>>("read_project_files", {
@@ -1027,7 +1083,8 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         if (!isCurrent(token)) return;
         if (cachedWiki) {
           try {
-            const subGraph = JSON.parse(cachedWiki.graphJson) as ArchitectureGraph;
+            const subGraph = parseCachedGraph(cachedWiki.graphJson);
+            if (!subGraph) throw new Error("Cached path wiki graph failed schema validation");
             setActivePathWiki({
               groupId,
               groupLabel,
@@ -1038,7 +1095,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
             });
             return;
           } catch {
-            // Si el JSON cacheado está corrupto, regenera.
+            // Si el JSON cacheado está corrupto o no valida, regenera.
           }
         }
       }
@@ -1156,7 +1213,8 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
       }).catch(() => null);
       if (!record || !isCurrent(token)) return;
       try {
-        const sequence = JSON.parse(record.sequenceJson) as SequenceDiagram;
+        const sequence = parseCachedSequence(record.sequenceJson);
+        if (!sequence) throw new Error("Cached sequence failed schema validation");
         const currentScan = scanRef.current;
         setActiveSubsystem(null);
         setActivePathWiki(null);
@@ -1203,7 +1261,8 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
         if (!isCurrent(token)) return;
         if (existing) {
           try {
-            const sequence = JSON.parse(existing.sequenceJson) as SequenceDiagram;
+            const sequence = parseCachedSequence(existing.sequenceJson);
+            if (!sequence) throw new Error("Cached sequence failed schema validation");
             setActiveSubsystem(null);
             setActivePathWiki(null);
             setActiveSequence({
@@ -1214,7 +1273,7 @@ export function useDiagram(options?: UseDiagramOptions): UseDiagramResult {
             });
             return;
           } catch {
-            // Si el JSON cacheado está corrupto, regenera.
+            // Si el JSON cacheado está corrupto o no valida, regenera.
           }
         }
       }

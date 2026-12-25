@@ -2,7 +2,7 @@ import type { FileEntry } from '../types';
 import { architectureIndex } from './graph-quality';
 import { buildSourceIndex } from './source-index';
 import { buildExcerpts } from './source-excerpt';
-import { selectFilesForContext } from './scoring';
+import { isNoise, isSensitive, selectFilesForContext } from './scoring';
 
 /**
  * Alcance por prefijo de ruta para el detalle LLM bajo demanda (drill-down
@@ -72,7 +72,12 @@ export async function buildPathScopeContext(params: {
   if (!prefix || scoped.length === 0) return null;
 
   const scopedPaths = scoped.map((f) => f.path).sort();
-  const focusPaths = scopedPaths.slice(0, MAX_FOCUS_FILES);
+  // Los archivos sensibles (p. ej. config/prod.env, secrets/settings.ini,
+  // certs/server.crt) y el ruido nunca entran en focusPaths ni, por tanto, en
+  // sourceFilesText: mismo filtro que selectFilesForContext.
+  const focusPaths = scopedPaths
+    .filter((p) => !isNoise(p) && !isSensitive(p))
+    .slice(0, MAX_FOCUS_FILES);
   const contents = await params.read(focusPaths);
   const files = Object.fromEntries(
     focusPaths.filter((p) => typeof contents[p] === 'string').map((p) => [p, contents[p]]),
@@ -90,6 +95,8 @@ export async function buildPathScopeContext(params: {
     focusPaths,
     treeText: selection.treeText,
     sourceFilesText: excerpts.sourceFilesText,
-    knownPaths: new Set(scopedPaths),
+    // knownPaths también excluye sensibles: el modelo no debe poder
+    // referenciarlas como rutas válidas del subgrafo.
+    knownPaths: new Set(scopedPaths.filter((p) => !isSensitive(p))),
   };
 }

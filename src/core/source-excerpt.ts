@@ -280,7 +280,8 @@ function extractWindow(
  * Reemplaza por [REDACTED_SECRET] patrones reales:
  * - Bloques PEM (-----BEGIN ... PRIVATE KEY-----...-----END ...-----)
  * - Prefijos de tokens (sk-..., ghp_..., gho_..., AKIA[0-9A-Z]{16}, xox[baprs]-..., Bearer <token_largo>)
- * - Asignaciones de secretos (api_key, apikey, secret, password, passwd, token, private_key seguidos de = o : con string literal ≥ 12 chars)
+ * - Asignaciones de secretos (api_key, apikey, secret, password, passwd, token, private_key, credential, dsn, connection_string, etc. seguidos de = o : con string literal ≥ 6 chars, omitiendo placeholders obvios)
+ * - Credenciales en URLs de conexión (scheme://user:pass@host) y cabeceras de autenticación (Authorization, X-API-Key, etc.)
  */
 /**
  * Sustitución que conserva los saltos de línea del fragmento reemplazado, para
@@ -297,6 +298,49 @@ function preservingLineBreaks(match: string, replacement: string): string {
  */
 export function countRedactionMarkers(text: string): number {
   return text.split('[REDACTED_SECRET]').length - 1;
+}
+
+/**
+ * Valores que no son secretos reales aunque acompañen a una clave sensible:
+ * booleanos/nulos, marcadores de ejemplo y referencias a variables de entorno.
+ */
+const SECRET_PLACEHOLDER_VALUES = new Set([
+  'true',
+  'false',
+  'null',
+  'none',
+  'empty',
+  'undefined',
+  'example',
+  'changeme',
+  'change-me',
+  'placeholder',
+  'todo',
+  'fixme',
+  'dummy',
+  'sample',
+]);
+
+/** ¿El valor es un placeholder obvio y no un secreto real? */
+function isPlaceholderSecretValue(rawValue: string): boolean {
+  const value = rawValue.trim().toLowerCase();
+  if (!value) return true;
+  // Ya redactado: evita dobles redacciones y doble conteo al reprocesar texto.
+  if (value.includes('redacted')) return true;
+  if (SECRET_PLACEHOLDER_VALUES.has(value)) return true;
+  if (value.startsWith('your_') || value.startsWith('your-')) return true;
+  if (
+    value.startsWith('process.env') ||
+    value.startsWith('import.meta.env') ||
+    value.startsWith('os.environ') ||
+    value.startsWith('env.')
+  ) {
+    return true;
+  }
+  // Plantillas tipo <token>, <api-key>, ${VALUE}
+  if (value.startsWith('<') && value.endsWith('>')) return true;
+  if (value.startsWith('${') && value.endsWith('}')) return true;
+  return false;
 }
 
 export function redactSecrets(text: string): { text: string; redactedCount: number } {
@@ -318,41 +362,79 @@ export function redactSecrets(text: string): { text: string; redactedCount: numb
     return preservingLineBreaks(match, '[REDACTED_SECRET]');
   });
 
-  // 2. Prefijos de tokens conocidos
+  // 2. Prefijos de tokens conocidos. Sin \b inicial/final: un token embebido en
+  // un identificador (p. ej. delete_ghp_...) también debe redactarse.
   // sk-... (OpenAI, Anthropic, etc.)
-  const skTokenRegex = /\bsk-[a-zA-Z0-9-_]{20,}\b/g;
+  const skTokenRegex = /sk-[a-zA-Z0-9-_]{20,}/g;
   result = result.replace(skTokenRegex, () => {
     redactedCount++;
     return '[REDACTED_SECRET]';
   });
 
   // GitHub classic & fine-grained PATs
-  const ghTokenRegex = /\b(?:gh[poausr]_[a-zA-Z0-9]{36,}|github_pat_[a-zA-Z0-9_]{20,})\b/g;
+  const ghTokenRegex = /(?:gh[poausr]_[a-zA-Z0-9]{36,}|github_pat_[a-zA-Z0-9_]{20,})/g;
   result = result.replace(ghTokenRegex, () => {
     redactedCount++;
     return '[REDACTED_SECRET]';
   });
 
   // AKIA[0-9A-Z]{16} (AWS Access Key ID)
-  const awsKeyIdRegex = /\bAKIA[0-9A-Z]{16}\b/g;
+  const awsKeyIdRegex = /AKIA[0-9A-Z]{16}/g;
   result = result.replace(awsKeyIdRegex, () => {
     redactedCount++;
     return '[REDACTED_SECRET]';
   });
 
   // xox[baprs]-... (Slack tokens)
-  const slackTokenRegex = /\bxox[baprs]-[a-zA-Z0-9-]{10,}\b/g;
+  const slackTokenRegex = /xox[baprs]-[a-zA-Z0-9-]{10,}/g;
   result = result.replace(slackTokenRegex, () => {
     redactedCount++;
     return '[REDACTED_SECRET]';
   });
 
   // JWT tokens (eyJ... . eyJ... . sig)
-  const jwtRegex = /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+  const jwtRegex = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
   result = result.replace(jwtRegex, () => {
     redactedCount++;
     return '[REDACTED_SECRET]';
   });
+
+  // 2b. Credenciales embebidas en URLs de conexión (postgres://user:pass@host/db,
+  // redis://:pass@host, mongodb+srv://user:pass@host, amqp://, mysql://,
+  // http(s)://user:pass@host), con o sin comillas y con cualquier nombre de variable.
+  // Se conserva el esquema y el host; solo se sustituye el userinfo (usuario:password).
+  const urlCredentialsRegex = /\b([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^\s/:@]*):([^\s/@]+)@/g;
+  result = result.replace(urlCredentialsRegex, (match, scheme: string) => {
+    redactedCount++;
+    return preservingLineBreaks(match, `${scheme}://[REDACTED_SECRET]@`);
+  });
+
+  // 2c. Cabeceras Authorization / Proxy-Authorization con cualquier esquema
+  // (Basic, Token, Digest, AWS4-HMAC-SHA256, Bearer, etc.). Se conserva el
+  // nombre de la cabecera y el esquema; se sustituye toda la credencial
+  // (hasta fin de línea, para cubrir esquemas con varios parámetros).
+  const authHeaderRegex =
+    /\b((?:proxy-)?authorization)(\s*[:=]\s*)["']?(bearer|basic|token|digest|apikey|api-key|aws4-hmac-sha256|hawk|oauth|ntlm|negotiate)\s+([^\r\n]+)/gi;
+  result = result.replace(
+    authHeaderRegex,
+    (match, header: string, separator: string, scheme: string, credential: string) => {
+      if (isPlaceholderSecretValue(credential)) return match;
+      redactedCount++;
+      return preservingLineBreaks(match, `${header}${separator}${scheme} [REDACTED_SECRET]`);
+    }
+  );
+
+  // 2d. Cabeceras comunes de credenciales (X-API-Key, X-Auth-Token, etc.).
+  const apiKeyHeaderRegex =
+    /\b(x-api-key|x-auth-token|x-api-secret|x-access-token|x-amz-security-token)(\s*[:=]\s*)["']?([^\r\n"']{4,})["']?/gi;
+  result = result.replace(
+    apiKeyHeaderRegex,
+    (match, header: string, separator: string, credential: string) => {
+      if (isPlaceholderSecretValue(credential)) return match;
+      redactedCount++;
+      return preservingLineBreaks(match, `${header}${separator}[REDACTED_SECRET]`);
+    }
+  );
 
   // Bearer <token_largo> (Authorization headers)
   const bearerRegex = /\bBearer\s+[a-zA-Z0-9\-._~+/]+=*\b/g;
@@ -363,27 +445,31 @@ export function redactSecrets(text: string): { text: string; redactedCount: numb
 
   // 3. Asignaciones de secretos (incluye claves JSON entrecomilladas y nombres compuestos como db_password, aws_secret_access_key, refresh_token)
   const secretKeyCore =
-    '(?:[a-zA-Z0-9_-]*[_-])?(?:api[_-]?key|apikey|secret(?:[_-]?access[_-]?key)?|password|passwd|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|token)';
+    '(?:[a-zA-Z0-9_-]*[_-])?(?:api[_-]?key|apikey|secret(?:[_-]?access[_-]?key)?|password|passwd|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|signing[_-]?key|encryption[_-]?key|access[_-]?key|credentials?|creds|dsn|conn[_-]?str|connection[_-]?string|token)';
 
   // Ambas asignaciones exigen `:` o `=`; sin esos caracteres no hay coincidencia
   // posible y se evita el coste cuadrático del patrón sobre líneas muy largas.
+  // El valor mínimo baja de 12 a 6 caracteres para cubrir contraseñas cortas
+  // reales, pero se omiten placeholders obvios (true, none, example, process.env...).
   if (result.includes(':') || result.includes('=')) {
-    // key = "value", "key": "value", 'key': 'value' (valor >= 12 chars)
+    // key = "value", "key": "value", 'key': 'value' (valor >= 6 chars)
     const assignmentRegex = new RegExp(
-      `(["']?)(${secretKeyCore})\\1\\s*[:=]\\s*["']([^"']{12,})["']`,
+      `(["']?)(${secretKeyCore})\\1\\s*[:=]\\s*["']([^"']{6,})["']`,
       'gi'
     );
-    result = result.replace(assignmentRegex, (match, quote, key) => {
+    result = result.replace(assignmentRegex, (match, quote, key, value: string) => {
+      if (isPlaceholderSecretValue(value)) return match;
       redactedCount++;
       return preservingLineBreaks(match, `${quote}${key}${quote}: "[REDACTED_SECRET]"`);
     });
 
-    // Asignaciones sin comillas: DATABASE_PASSWORD=hunter2secret123 (valor >= 12 chars)
+    // Asignaciones sin comillas: DATABASE_PASSWORD=hunter2secret123 (valor >= 6 chars)
     const bareAssignmentRegex = new RegExp(
-      `\\b(${secretKeyCore})\\s*[:=]\\s*([a-zA-Z0-9\\-._~+/]{12,})\\b`,
+      `\\b(${secretKeyCore})\\s*[:=]\\s*([a-zA-Z0-9\\-._~+/]{6,})\\b`,
       'gi'
     );
-    result = result.replace(bareAssignmentRegex, (match, key) => {
+    result = result.replace(bareAssignmentRegex, (match, key, value: string) => {
+      if (isPlaceholderSecretValue(value)) return match;
       redactedCount++;
       return preservingLineBreaks(match, `${key}: [REDACTED_SECRET]`);
     });

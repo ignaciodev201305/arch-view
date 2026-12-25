@@ -1,9 +1,8 @@
-#[cfg(test)]
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ignore::{ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -13,6 +12,13 @@ use crate::files::ConfinedRoot;
 use crate::models::{CacheStatus, CodeSearchHit, FileEntry, ProjectScan, ProjectSummary};
 
 const README_MAX_BYTES: u64 = 750 * 1024;
+const MAX_HASH_BYTES_PER_FILE: u64 = 16 * 1024 * 1024;
+const MAX_SCAN_DURATION: Duration = Duration::from_secs(30);
+const SEARCH_MAX_FILES_SCANNED: usize = 5_000;
+const SEARCH_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const SEARCH_MAX_DURATION: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const HARDLINK_SCAN_MAX_ENTRIES: usize = 25_000;
 
 const IGNORED_SEGMENTS: [&str; 11] = [
     ".git",
@@ -53,7 +59,13 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
     let segs = segments(rel_path);
     for seg in &segs {
         let lower = seg.to_lowercase();
-        if lower == ".env" || lower.starts_with(".env.") {
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || lower.ends_with(".env")
+            || lower.contains("secret")
+            || lower.contains("credential")
+            || lower.contains("password")
+        {
             return true;
         }
     }
@@ -65,9 +77,6 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
         || lower == ".pypirc"
         || lower == ".netrc"
         || lower == "kubeconfig"
-        || lower.contains("secret")
-        || lower.contains("credential")
-        || lower.contains("password")
         || (lower.contains("private") && lower.contains("key"))
         || lower.starts_with("id_rsa")
         || lower.starts_with("id_ed25519")
@@ -75,7 +84,17 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
     {
         return true;
     }
-    for ext in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"] {
+    for ext in [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".crt",
+        ".cer",
+        ".der",
+    ] {
         if lower.ends_with(ext) {
             return true;
         }
@@ -165,6 +184,76 @@ fn mtime_ns(metadata: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// Recopila `(dev, ino)` de archivos excluidos (sensibles, en segmentos
+/// ignorados, gitignored o en directorios gestionados) que tengan múltiples
+/// enlaces duros (`nlink > 1`). Solo se invoca perezosamente cuando se encuentra
+/// un archivo candidato con `nlink > 1`, evitando costo en proyectos normales.
+#[cfg(unix)]
+pub(crate) fn collect_excluded_hardlink_identities(
+    canonical_root: &Path,
+    managed_dirs: &[PathBuf],
+) -> HashSet<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut excluded = HashSet::new();
+    let mut visited = 0usize;
+    let walker = WalkBuilder::new(canonical_root)
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .parents(false)
+        .follow_links(false)
+        .build();
+
+    for entry in walker.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        visited += 1;
+        if visited > HARDLINK_SCAN_MAX_ENTRIES {
+            break;
+        }
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.nlink() <= 1 {
+            continue;
+        }
+        let path = entry.path();
+        let is_excluded = crate::cache::path_is_in_managed_dirs(path, managed_dirs)
+            || is_excluded_resolved_path(canonical_root, path);
+        if is_excluded {
+            excluded.insert((meta.dev(), meta.ino()));
+        }
+    }
+    excluded
+}
+
+#[cfg(unix)]
+pub(crate) fn is_hardlink_to_excluded(
+    metadata: &std::fs::Metadata,
+    canonical_root: &Path,
+    managed_dirs: &[PathBuf],
+    cache: &mut Option<HashSet<(u64, u64)>>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if metadata.nlink() <= 1 {
+        return false;
+    }
+    let set = cache
+        .get_or_insert_with(|| collect_excluded_hardlink_identities(canonical_root, managed_dirs));
+    set.contains(&(metadata.dev(), metadata.ino()))
+}
+
 /// Hashes the opened, confined file rather than trusting a path reopened later.
 /// No source bytes are returned or persisted; only the digest enters a snapshot.
 pub fn hash_confined_file(
@@ -174,14 +263,26 @@ pub fn hash_confined_file(
 ) -> Option<String> {
     let mut file =
         crate::files::open_confined_file(canonical_root, canonical, managed_dirs, u64::MAX)?;
+    let size = file.metadata().ok()?.len();
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).ok()?;
+    let mut remaining = MAX_HASH_BYTES_PER_FILE;
+    let mut truncated = false;
+    while remaining > 0 {
+        let to_read = (buffer.len() as u64).min(remaining) as usize;
+        let count = file.read(&mut buffer[..to_read]).ok()?;
         if count == 0 {
             break;
         }
         hasher.update(&buffer[..count]);
+        remaining = remaining.saturating_sub(count as u64);
+    }
+    if size > MAX_HASH_BYTES_PER_FILE {
+        truncated = true;
+    }
+    if truncated {
+        hasher.update(b"\0archview:truncated:");
+        hasher.update(size.to_le_bytes());
     }
     Some(hex::encode(hasher.finalize()))
 }
@@ -191,13 +292,13 @@ pub fn hash_confined_file(
 /// ventana TOCTOU) y calcula el SHA-256 sobre el mismo descriptor. El caller
 /// ya aplicó las reglas de exclusión y `.gitignore` sobre el destino resuelto,
 /// por eso se usa `open_confined_file_prechecked_with_metadata`.
-/// Devuelve `(content_hash, size, mtime_ns)`.
+/// Devuelve `(content_hash, size, mtime_ns, metadata)`.
 fn hash_confined_file_with_metadata(
     root: &ConfinedRoot,
     canonical: &Path,
     managed_dirs: &[PathBuf],
     buffer: &mut [u8],
-) -> Option<(String, u64, i64)> {
+) -> Option<(String, u64, i64, std::fs::Metadata)> {
     let (mut file, metadata) = crate::files::open_confined_file_prechecked_with_metadata(
         root,
         canonical,
@@ -207,14 +308,21 @@ fn hash_confined_file_with_metadata(
     let size = metadata.len();
     let mtime = mtime_ns(&metadata);
     let mut hasher = Sha256::new();
-    loop {
-        let count = file.read(buffer).ok()?;
+    let mut remaining = MAX_HASH_BYTES_PER_FILE;
+    while remaining > 0 {
+        let to_read = (buffer.len() as u64).min(remaining) as usize;
+        let count = file.read(&mut buffer[..to_read]).ok()?;
         if count == 0 {
             break;
         }
         hasher.update(&buffer[..count]);
+        remaining = remaining.saturating_sub(count as u64);
     }
-    Some((hex::encode(hasher.finalize()), size, mtime))
+    if size > MAX_HASH_BYTES_PER_FILE {
+        hasher.update(b"\0archview:truncated:");
+        hasher.update(size.to_le_bytes());
+    }
+    Some((hex::encode(hasher.finalize()), size, mtime, metadata))
 }
 
 fn compute_tree_hash(entries: &[FileEntry]) -> String {
@@ -291,6 +399,8 @@ pub fn compute_tree_hash_and_scan(project_path: &Path) -> Result<ProjectScan, St
 #[derive(Default)]
 struct ScanAccumulator {
     entries: Vec<FileEntry>,
+    #[cfg(unix)]
+    multi_link_identities: Vec<(String, u64, u64)>,
     excluded_sensitive_count: usize,
     total_files_scanned: usize,
 }
@@ -301,6 +411,7 @@ struct ScanContext<'a> {
     project_path: &'a Path,
     canonical_root: &'a Path,
     managed_dirs: &'a [PathBuf],
+    started_at: Instant,
     output: &'a Mutex<ScanAccumulator>,
 }
 
@@ -322,6 +433,9 @@ struct WorkerState<'a> {
 
 impl ParallelVisitor for WorkerState<'_> {
     fn visit(&mut self, entry: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
+        if self.context.started_at.elapsed() >= MAX_SCAN_DURATION {
+            return WalkState::Quit;
+        }
         if let Ok(entry) = entry {
             self.process_entry(&entry);
         }
@@ -381,7 +495,7 @@ impl WorkerState<'_> {
             self.local.excluded_sensitive_count += 1;
             return;
         }
-        let Some((content_hash, size, mtime)) = hash_confined_file_with_metadata(
+        let Some((content_hash, size, mtime, metadata)) = hash_confined_file_with_metadata(
             self.context.root,
             &canonical,
             self.context.managed_dirs,
@@ -389,6 +503,17 @@ impl WorkerState<'_> {
         ) else {
             return;
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() > 1 {
+                self.local
+                    .multi_link_identities
+                    .push((rel.clone(), metadata.dev(), metadata.ino()));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = metadata;
         self.local.entries.push(FileEntry {
             path: rel,
             size,
@@ -404,6 +529,10 @@ impl Drop for WorkerState<'_> {
     fn drop(&mut self) {
         if let Ok(mut output) = self.context.output.lock() {
             output.entries.append(&mut self.local.entries);
+            #[cfg(unix)]
+            output
+                .multi_link_identities
+                .append(&mut self.local.multi_link_identities);
             output.excluded_sensitive_count += self.local.excluded_sensitive_count;
             output.total_files_scanned += self.local.total_files_scanned;
         }
@@ -484,21 +613,41 @@ fn compute_scan_with_exclusions_impl(
         });
 
     let output = Mutex::new(ScanAccumulator::default());
+    let started_at = Instant::now();
     builder.build_parallel().visit(&mut ScanContext {
         root: &root,
         project_path,
         canonical_root: &canonical_root,
         managed_dirs,
+        started_at,
         output: &output,
     });
 
     let ScanAccumulator {
         entries: mut included,
-        excluded_sensitive_count,
+        #[cfg(unix)]
+        multi_link_identities,
+        mut excluded_sensitive_count,
         total_files_scanned,
     } = output
         .into_inner()
         .map_err(|_| "lock envenenado".to_string())?;
+    #[cfg(unix)]
+    if !multi_link_identities.is_empty() {
+        let excluded_ids = collect_excluded_hardlink_identities(&canonical_root, managed_dirs);
+        if !excluded_ids.is_empty() {
+            let blocked_paths: HashSet<String> = multi_link_identities
+                .into_iter()
+                .filter(|(_, dev, ino)| excluded_ids.contains(&(*dev, *ino)))
+                .map(|(path, _, _)| path)
+                .collect();
+            if !blocked_paths.is_empty() {
+                let before = included.len();
+                included.retain(|entry| !blocked_paths.contains(&entry.path));
+                excluded_sensitive_count += before.saturating_sub(included.len());
+            }
+        }
+    }
     included.sort_by(|a, b| a.path.cmp(&b.path));
     included.dedup_by(|a, b| a.path == b.path);
     // Keep tree_hash byte-for-byte compatible with existing caches. New
@@ -942,8 +1091,17 @@ pub fn search_project_code_with_exclusions(
         });
 
     let mut hits: Vec<CodeSearchHit> = Vec::new();
+    let started_at = Instant::now();
+    let mut files_scanned: usize = 0;
+    let mut bytes_scanned: u64 = 0;
+    #[cfg(unix)]
+    let mut excluded_hardlinks: Option<HashSet<(u64, u64)>> = None;
     for result in builder.build() {
-        if hits.len() >= limit {
+        if hits.len() >= limit
+            || files_scanned >= SEARCH_MAX_FILES_SCANNED
+            || bytes_scanned >= SEARCH_MAX_TOTAL_BYTES
+            || started_at.elapsed() >= SEARCH_MAX_DURATION
+        {
             break;
         }
         let entry = match result {
@@ -983,15 +1141,31 @@ pub fn search_project_code_with_exclusions(
         if crate::cache::path_is_in_managed_dirs(&canonical, managed_dirs) {
             continue;
         }
-        let Some(bytes) = crate::files::open_confined_file_prechecked(
+        let Some((file, metadata)) = crate::files::open_confined_file_prechecked_with_metadata(
             &confined_root,
             &canonical,
             managed_dirs,
             SEARCH_MAX_FILE_BYTES,
-        )
-        .and_then(|f| crate::files::read_confined_from_open_file(f, SEARCH_MAX_FILE_BYTES)) else {
+        ) else {
             continue;
         };
+        #[cfg(unix)]
+        if is_hardlink_to_excluded(
+            &metadata,
+            &canonical_root,
+            managed_dirs,
+            &mut excluded_hardlinks,
+        ) {
+            continue;
+        }
+        #[cfg(not(unix))]
+        let _ = metadata;
+        let Some(bytes) = crate::files::read_confined_from_open_file(file, SEARCH_MAX_FILE_BYTES)
+        else {
+            continue;
+        };
+        files_scanned += 1;
+        bytes_scanned = bytes_scanned.saturating_add(bytes.len() as u64);
         if bytes.contains(&0) {
             continue;
         }

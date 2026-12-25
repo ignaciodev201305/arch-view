@@ -587,6 +587,12 @@ export async function generateArchitectureGraph(params: {
   throw new Error(`${message}. ${failures.join(' · ')}`);
 }
 
+/** Tope de caracteres del markdown de la mini-wiki (schema y validación local). */
+export const MAX_WIKI_MARKDOWN_CHARS = 100_000;
+
+/** Tope de la respuesta fallida embebida en el prompt de reparación. */
+const MAX_WIKI_REPAIR_RESPONSE_CHARS = 16_000;
+
 /**
  * Construye el JSON Schema para la mini-wiki de un subsistema ({ markdown, graph })
  */
@@ -598,7 +604,7 @@ export function buildSubsystemWikiJsonSchema(): object {
     schema: {
       type: 'object',
       properties: {
-        markdown: { type: 'string' },
+        markdown: { type: 'string', maxLength: MAX_WIKI_MARKDOWN_CHARS },
         graph: graphSchema,
       },
       required: ['markdown', 'graph'],
@@ -695,7 +701,7 @@ export function buildSubsystemWikiUserPrompt(params: {
  * Parsea y valida la respuesta { markdown, graph } de la mini-wiki.
  * El graph pasa por el mismo validateAndCleanGraph (limpieza de rutas) que el grafo principal.
  */
-function parseSubsystemWiki(
+export function parseSubsystemWiki(
   raw: unknown,
   knownPaths: Set<string>,
   locale: Locale = 'es'
@@ -717,6 +723,13 @@ function parseSubsystemWiki(
   let markdown = '';
   if (typeof record.markdown === 'string' && record.markdown.trim().length > 0) {
     markdown = record.markdown.trim();
+    if (markdown.length > MAX_WIKI_MARKDOWN_CHARS) {
+      errors.push(
+        locale === 'en'
+          ? `markdown: exceeds the maximum of ${MAX_WIKI_MARKDOWN_CHARS} characters (got ${markdown.length})`
+          : `markdown: supera el máximo de ${MAX_WIKI_MARKDOWN_CHARS} caracteres (tiene ${markdown.length})`
+      );
+    }
   } else {
     errors.push(
       locale === 'en'
@@ -735,6 +748,16 @@ function parseSubsystemWiki(
   }
 
   return { ok: true, markdown, graph: graphResult.graph };
+}
+
+/**
+ * Serializa la respuesta fallida para el prompt de reparación con un tope
+ * estricto: una respuesta malformada enorme no se reenvía verbo a verbo.
+ */
+function boundedFailedResponsePreview(value: unknown): string {
+  const text = JSON.stringify(value, null, 2) ?? '';
+  if (text.length <= MAX_WIKI_REPAIR_RESPONSE_CHARS) return text;
+  return `${text.slice(0, MAX_WIKI_REPAIR_RESPONSE_CHARS)}\n... (truncated, ${text.length} chars total)`;
 }
 
 /**
@@ -814,8 +837,8 @@ export async function generateSubsystemWiki(params: {
 
       const repairPrompt =
         locale === 'en'
-          ? `${userPrompt}\n\n=== PREVIOUS FAILED ATTEMPT ===\n${JSON.stringify(lastResponse, null, 2)}\n\n=== VALIDATION ERRORS ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nFix the errors and return ONLY the valid JSON { markdown, graph }, with markdown and graph text in English.`
-          : `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${JSON.stringify(lastResponse, null, 2)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido { markdown, graph }.`;
+          ? `${userPrompt}\n\n=== PREVIOUS FAILED ATTEMPT ===\n${boundedFailedResponsePreview(lastResponse)}\n\n=== VALIDATION ERRORS ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nFix the errors and return ONLY the valid JSON { markdown, graph }, with markdown and graph text in English.`
+          : `${userPrompt}\n\n=== INTENTO ANTERIOR FALLIDO ===\n${boundedFailedResponsePreview(lastResponse)}\n\n=== ERRORES DE VALIDACIÓN ===\n${lastErrors.map((e) => `- ${e}`).join('\n')}\n\nCorrige los errores y devuelve SOLO el JSON válido { markdown, graph }.`;
 
       const repairResponse = await callMistralApi(apiKey, model, systemPrompt, repairPrompt, jsonSchema, signal, provider);
 

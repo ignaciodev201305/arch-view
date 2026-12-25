@@ -10,6 +10,55 @@ const MAX_READ_LINES = 150;
 const MAX_READ_CHARS = 8000;
 const MAX_SEARCH_RESULTS = 25;
 
+/** Topes para los argumentos crudos persistidos en trazas de error. */
+const MAX_TRACE_ARG_STRING_CHARS = 512;
+const MAX_TRACE_ARGS_TOTAL_CHARS = 2048;
+const MAX_TRACE_ARGS_DEPTH = 4;
+
+/**
+ * Sanitiza los argumentos crudos suministrados por el modelo antes de persistirlos
+ * en una traza de error: redacta secretos en los strings (recursivamente) y
+ * trunca cada string a 512 chars con un total de 2048 chars, para que las
+ * trazas de error nunca guarden secretos crudos en SQLite.
+ */
+function sanitizeTraceArgs(rawArgs: Record<string, unknown>): Record<string, unknown> {
+  let budget = MAX_TRACE_ARGS_TOTAL_CHARS;
+  const sanitize = (value: unknown, depth: number): unknown => {
+    if (typeof value === 'string') {
+      const { text } = redactSecrets(value);
+      const capped = text.slice(0, Math.min(MAX_TRACE_ARG_STRING_CHARS, Math.max(0, budget)));
+      budget -= capped.length;
+      return capped;
+    }
+    if (value === null || typeof value !== 'object') {
+      return value;
+    }
+    if (depth >= MAX_TRACE_ARGS_DEPTH) {
+      return '[TRUNCATED]';
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitize(item, depth + 1));
+    }
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, sanitize(item, depth + 1)])
+    );
+  };
+  return sanitize(rawArgs, 0) as Record<string, unknown>;
+}
+
+/** Tope para strings suministrados por el modelo ecoados en mensajes de error. */
+const MAX_ERROR_ECHO_CHARS = 512;
+
+/**
+ * Redacta secretos y trunca un string suministrado por el modelo antes de
+ * ecoarlo en la salida de error: la salida también se persiste en el
+ * historial del chat, no solo trace.args.
+ */
+function safeEcho(value: string): string {
+  const { text } = redactSecrets(value);
+  return text.length > MAX_ERROR_ECHO_CHARS ? text.slice(0, MAX_ERROR_ECHO_CHARS) : text;
+}
+
 /**
  * Esquemas OpenAI de las herramientas locales de solo lectura expuestas al modelo.
  */
@@ -144,7 +193,7 @@ export async function executeHarnessTool(
           output: JSON.stringify({ error: 'El parámetro query es obligatorio.' }),
           trace: {
             name,
-            args: rawArgs,
+            args: sanitizeTraceArgs(rawArgs),
             durationMs: Math.round(performance.now() - startedAt),
             ok: false,
             summary: 'query vacío',
@@ -187,11 +236,11 @@ export async function executeHarnessTool(
       if (!path || !knownSet.has(path)) {
         return {
           output: JSON.stringify({
-            error: `Ruta no encontrada en el proyecto: "${path}". Usa una ruta exacta del árbol o de search_code.`,
+            error: `Ruta no encontrada en el proyecto: "${safeEcho(path)}". Usa una ruta exacta del árbol o de search_code.`,
           }),
           trace: {
             name,
-            args: rawArgs,
+            args: sanitizeTraceArgs(rawArgs),
             durationMs: Math.round(performance.now() - startedAt),
             ok: false,
             summary: 'ruta fuera del proyecto',
@@ -203,7 +252,7 @@ export async function executeHarnessTool(
       const content = await executors.readFile(path);
       if (content === null) {
         return {
-          output: JSON.stringify({ error: `No se pudo leer "${path}" (binario, sensible o demasiado grande).` }),
+          output: JSON.stringify({ error: `No se pudo leer "${safeEcho(path)}" (binario, sensible o demasiado grande).` }),
           trace: {
             name,
             args: { path },
@@ -287,10 +336,10 @@ export async function executeHarnessTool(
     }
 
     return {
-      output: JSON.stringify({ error: `Herramienta desconocida: ${name}` }),
+      output: JSON.stringify({ error: `Herramienta desconocida: ${safeEcho(name)}` }),
       trace: {
-        name,
-        args: rawArgs,
+        name: safeEcho(name),
+        args: sanitizeTraceArgs(rawArgs),
         durationMs: Math.round(performance.now() - startedAt),
         ok: false,
         summary: 'herramienta desconocida',
@@ -300,13 +349,13 @@ export async function executeHarnessTool(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return {
-      output: JSON.stringify({ error: message }),
+      output: JSON.stringify({ error: safeEcho(message) }),
       trace: {
-        name,
-        args: rawArgs,
+        name: safeEcho(name),
+        args: sanitizeTraceArgs(rawArgs),
         durationMs: Math.round(performance.now() - startedAt),
         ok: false,
-        summary: message.slice(0, 80),
+        summary: safeEcho(message).slice(0, 80),
       },
       redactedCount: 0,
     };

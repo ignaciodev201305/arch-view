@@ -387,6 +387,9 @@ fn extract_rust(content: &str) -> Vec<Symbol> {
     let mut pending_attrs: Vec<String> = Vec::new();
 
     for (index, raw_line) in content.lines().enumerate() {
+        if symbols.len() >= MAX_SYMBOLS_PER_FILE {
+            break;
+        }
         let line_number = index + 1;
         let chars = state.clean_line(raw_line);
         let trimmed: String = chars.iter().collect::<String>().trim().to_string();
@@ -397,19 +400,39 @@ fn extract_rust(content: &str) -> Vec<Symbol> {
         if is_attr_line {
             pending_attrs.push(trimmed.clone());
         }
+        let mut same_line_tauri_cmd = false;
         let mut i = 0;
-        while i < chars.len() {
+        while i < chars.len() && symbols.len() < MAX_SYMBOLS_PER_FILE {
             match chars[i] {
+                '#' if chars.get(i + 1) == Some(&'[') => {
+                    let mut end = i + 2;
+                    let limit = (i + 2 + 256).min(chars.len());
+                    while end < limit && chars[end] != ']' {
+                        end += 1;
+                    }
+                    let attr_slice: String = chars[i..end.min(chars.len())].iter().collect();
+                    if is_tauri_command_attr(&attr_slice) {
+                        same_line_tauri_cmd = true;
+                    }
+                    i = if end < chars.len() && chars[end] == ']' {
+                        end + 1
+                    } else {
+                        i + 1
+                    };
+                }
                 '{' => {
                     blocks.push(pending_block.take().unwrap_or(RustBlock::Other));
+                    same_line_tauri_cmd = false;
                     i += 1;
                 }
                 '}' => {
                     blocks.pop();
+                    same_line_tauri_cmd = false;
                     i += 1;
                 }
                 ';' => {
                     pending_block = None;
+                    same_line_tauri_cmd = false;
                     i += 1;
                 }
                 _ if is_word_boundary(&chars, i) => {
@@ -425,15 +448,10 @@ fn extract_rust(content: &str) -> Vec<Symbol> {
                             skip_whitespace(&chars, &mut i);
                             if let Some(name) = read_identifier(&chars, &mut i) {
                                 if !name.is_empty() {
-                                    let prefix: String = chars[..start]
-                                        .iter()
-                                        .collect::<String>()
-                                        .trim()
-                                        .to_string();
-                                    let is_command = pending_attrs
-                                        .iter()
-                                        .any(|attr| is_tauri_command_attr(attr))
-                                        || is_tauri_command_attr(&prefix);
+                                    let is_command = same_line_tauri_cmd
+                                        || pending_attrs
+                                            .iter()
+                                            .any(|attr| is_tauri_command_attr(attr));
                                     let kind = if is_command {
                                         "command"
                                     } else if blocks.last() == Some(&RustBlock::Impl) {
@@ -446,6 +464,7 @@ fn extract_rust(content: &str) -> Vec<Symbol> {
                             }
                             pending_block = Some(RustBlock::Other);
                             pending_attrs.clear();
+                            same_line_tauri_cmd = false;
                         }
                         "impl" => {
                             pending_block = Some(RustBlock::Impl);
@@ -545,6 +564,9 @@ fn extract_ts_js(content: &str, language: &str) -> Vec<Symbol> {
     let mut pending_block: Option<TsBlock> = None;
 
     for (index, raw_line) in content.lines().enumerate() {
+        if symbols.len() >= MAX_SYMBOLS_PER_FILE {
+            break;
+        }
         let line_number = index + 1;
         let chars = state.clean_line(raw_line);
         let trimmed: String = chars.iter().collect::<String>().trim().to_string();
@@ -552,7 +574,7 @@ fn extract_ts_js(content: &str, language: &str) -> Vec<Symbol> {
             continue;
         }
         let mut i = 0;
-        while i < chars.len() {
+        while i < chars.len() && symbols.len() < MAX_SYMBOLS_PER_FILE {
             match chars[i] {
                 '{' => {
                     blocks.push(pending_block.take().unwrap_or(TsBlock::Other));
@@ -611,12 +633,8 @@ fn extract_ts_js(content: &str, language: &str) -> Vec<Symbol> {
                         "type" => {
                             skip_whitespace(&chars, &mut i);
                             if let Some(name) = read_identifier(&chars, &mut i) {
-                                let rest: String = chars[i..]
-                                    .iter()
-                                    .collect::<String>()
-                                    .trim_start()
-                                    .to_string();
-                                if rest.starts_with('=') {
+                                skip_whitespace(&chars, &mut i);
+                                if chars.get(i) == Some(&'=') {
                                     push_symbol(&mut symbols, line_number, name, "type", language);
                                 }
                             }
@@ -1060,5 +1078,24 @@ fn save_png_file() {}"#,
         assert!(ts
             .iter()
             .any(|s| s.name == "exportPng" && s.kind == "function"));
+    }
+
+    #[test]
+    fn single_line_rust_and_ts_extraction_is_linear() {
+        use std::time::Instant;
+
+        let rust_line = "fn a(){} ".repeat(12_000);
+        let t0 = Instant::now();
+        let rust_syms = extract_symbols("src/lib.rs", &rust_line);
+        let rust_ms = t0.elapsed().as_millis();
+        assert_eq!(rust_syms.len(), MAX_SYMBOLS_PER_FILE);
+        assert!(rust_ms < 2_000, "extract_rust took {rust_ms}ms");
+
+        let ts_line = "type A = number; ".repeat(12_000);
+        let t1 = Instant::now();
+        let ts_syms = extract_symbols("src/types.ts", &ts_line);
+        let ts_ms = t1.elapsed().as_millis();
+        assert_eq!(ts_syms.len(), MAX_SYMBOLS_PER_FILE);
+        assert!(ts_ms < 2_000, "extract_ts_js took {ts_ms}ms");
     }
 }

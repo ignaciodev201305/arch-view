@@ -37,14 +37,38 @@ export interface SourceIndexResult {
   relations: DetectedRelation[];
 }
 
-/** Línea 1-based de un índice dentro del contenido. */
-function lineOf(content: string, index: number): number {
-  let line = 1;
-  const end = Math.min(index, content.length);
-  for (let i = 0; i < end; i++) {
-    if (content[i] === '\n') line++;
+/**
+ * Tabla de offsets de `\n` de un contenido, cacheada por string. Evita el
+ * re-escaneo desde la posición 0 en cada consulta (antes O(K*N) cuadrático).
+ * La cache es un Map con tope: las strings no pueden ser clave de WeakMap.
+ */
+const LINE_INDEX_CACHE_LIMIT = 256;
+const lineIndexCache = new Map<string, number[]>();
+
+function lineOffsets(content: string): number[] {
+  const cached = lineIndexCache.get(content);
+  if (cached) return cached;
+  const offsets: number[] = [];
+  for (let i = 0; i < content.length; i++) {
+    if (content.charCodeAt(i) === 10) offsets.push(i);
   }
-  return line;
+  if (lineIndexCache.size >= LINE_INDEX_CACHE_LIMIT) lineIndexCache.clear();
+  lineIndexCache.set(content, offsets);
+  return offsets;
+}
+
+/** Línea 1-based de un índice dentro del contenido (búsqueda binaria O(log N)). */
+export function lineOf(content: string, index: number): number {
+  const offsets = lineOffsets(content);
+  const end = Math.min(Math.max(index, 0), content.length);
+  let lo = 0;
+  let hi = offsets.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid] < end) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo + 1;
 }
 
 /** Normaliza un path del proyecto: colapsa `.` y `..` (sin salir de la raíz). */
@@ -145,6 +169,50 @@ function pickBySuffix(allPaths: Set<string>, suffix: string, importerPath: strin
   const matches = findBySuffix(allPaths, suffix, importerPath);
   return matches.length > 0 ? matches[0] : null;
 }
+
+/**
+ * Índice perezoso de `allPaths` por sufijo de directorio: la clave es un
+ * sufijo de segmentos (`com/example` para `com/example` y `x/com/example`)
+ * y el valor los paths cuyo directorio termina en ese sufijo. Evita
+ * recorridos lineales de `allPaths` por cada directiva wildcard/fallback.
+ */
+const byDirSuffix = new WeakMap<Set<string>, Map<string, string[]>>();
+
+function dirSuffixIndex(allPaths: Set<string>): Map<string, string[]> {
+  let index = byDirSuffix.get(allPaths);
+  if (!index) {
+    index = new Map();
+    for (const p of allPaths) {
+      const segs = dirOf(p).split('/').filter(Boolean);
+      if (segs.length === 0) {
+        const arr = index.get('') ?? [];
+        arr.push(p);
+        index.set('', arr);
+        continue;
+      }
+      for (let i = 0; i < segs.length; i++) {
+        const key = segs.slice(i).join('/');
+        const arr = index.get(key) ?? [];
+        arr.push(p);
+        index.set(key, arr);
+      }
+    }
+    for (const arr of index.values()) arr.sort();
+    byDirSuffix.set(allPaths, index);
+  }
+  return index;
+}
+
+/**
+ * Paths con extensión `ext` cuyo directorio es `dirSuffix` o termina en
+ * `/${dirSuffix}` (equivalente al filtro por sufijo sobre `allPaths`).
+ */
+function findByDirSuffix(allPaths: Set<string>, dirSuffix: string, ext: string): string[] {
+  return (dirSuffixIndex(allPaths).get(dirSuffix) ?? []).filter((p) => p.endsWith(ext));
+}
+
+/** Tope de destinos emitidos por directiva wildcard/fallback (anti-explosión). */
+const MAX_WILDCARD_TARGETS = 64;
 
 /**
  * Elige el mejor directorio cuando varios terminan con el mismo sufijo
@@ -766,14 +834,30 @@ function buildRustIndex(files: Record<string, string>): RustIndex {
   return { crateNameToSrcDirs, externalNames };
 }
 
-/** ¿El contenido define un ítem con alguno de estos nombres? */
+/**
+ * ¿El contenido define un ítem con alguno de estos nombres?
+ * Cacheado por (contenido, nombre): `resolveCall` lo invoca por cada
+ * llamada cualificada que resuelve al mismo archivo destino.
+ */
+const rustItemCache = new Map<string, Map<string, boolean>>();
+
 function rustItemDefined(fileContent: string, names: string[]): boolean {
+  let perContent = rustItemCache.get(fileContent);
+  if (!perContent) {
+    if (rustItemCache.size >= 128) rustItemCache.clear();
+    perContent = new Map();
+    rustItemCache.set(fileContent, perContent);
+  }
   return names.some((name) => {
+    const cached = perContent.get(name);
+    if (cached !== undefined) return cached;
     const item = new RegExp(
       `(?:\\b(?:fn|struct|enum|trait|const|static|type|mod|union)\\s+${name}\\b` +
       `|\\bimpl(?:\\s*<[^>]*>)?\\s+${name}\\b|\\b${name}\\s*::\\s*new\\s*\\()`
     );
-    return item.test(fileContent);
+    const result = item.test(fileContent);
+    perContent.set(name, result);
+    return result;
   });
 }
 
@@ -793,10 +877,11 @@ function extractRustModules(
   const reexportTargets = new Set<string>();
   const push = (to: string | null, type: Reference['type'], index?: number): void => {
     if (!to || to === filePath) return;
+    const line = index !== undefined ? lineOf(content, index) : undefined;
     if (type === 'reexport') {
       // Un `pub use` aporta su propia relación aunque `mod` o un `use`
       // previo ya apuntaran al mismo archivo; deduplica por destino+línea.
-      const key = `${to}\0${index !== undefined ? lineOf(content, index) : ''}`;
+      const key = `${to}\0${line ?? ''}`;
       if (seenReexport.has(key)) return;
       seenReexport.add(key);
       reexportTargets.add(to);
@@ -807,7 +892,7 @@ function extractRustModules(
       seenPlain.add(to);
     }
     const ref: Reference = { from: filePath, to, type };
-    if (index !== undefined) ref.line = lineOf(content, index);
+    if (line !== undefined) ref.line = line;
     refs.push(ref);
   };
 
@@ -1012,6 +1097,8 @@ interface GoIndex {
   moduleName: string | null;
   moduleDir: string;
   filesByDir: Map<string, string[]>;
+  /** Sufijo de segmentos de directorio → dirs de `filesByDir` que terminan en él. */
+  dirsBySuffix: Map<string, string[]>;
 }
 
 function buildGoIndex(files: Record<string, string>, allPaths: Set<string>): GoIndex {
@@ -1037,7 +1124,33 @@ function buildGoIndex(files: Record<string, string>, allPaths: Set<string>): GoI
   }
   for (const arr of filesByDir.values()) arr.sort();
 
-  return { moduleName, moduleDir, filesByDir };
+  // Sufijos de directorio precalculados (acotados a los últimos 8 segmentos
+  // más la ruta completa) para evitar crecimiento O(D²) en árboles profundos.
+  const MAX_GO_SUFFIX_DEPTH = 8;
+  const dirsBySuffix = new Map<string, string[]>();
+  const addSuffix = (key: string, dir: string) => {
+    const arr = dirsBySuffix.get(key);
+    if (arr) {
+      if (arr[arr.length - 1] !== dir) arr.push(dir);
+    } else {
+      dirsBySuffix.set(key, [dir]);
+    }
+  };
+  for (const d of filesByDir.keys()) {
+    const segs = d.split('/').filter(Boolean);
+    if (segs.length === 0) continue;
+    if (segs.length > MAX_GO_SUFFIX_DEPTH) {
+      addSuffix(d, d);
+    }
+    const start = Math.max(0, segs.length - MAX_GO_SUFFIX_DEPTH);
+    let suffix = '';
+    for (let i = segs.length - 1; i >= start; i--) {
+      suffix = suffix ? `${segs[i]}/${suffix}` : segs[i];
+      addSuffix(suffix, d);
+    }
+  }
+
+  return { moduleName, moduleDir, filesByDir, dirsBySuffix };
 }
 
 /**
@@ -1072,10 +1185,14 @@ function resolveGoPackageDir(imp: string, filePath: string, index: GoIndex): str
   // Sin go.mod: buscar por sufijo de directorio, del más largo al más corto
   const segments = imp.split('/').filter(Boolean);
   const hasDotFirst = segments.length > 0 && segments[0].includes('.');
-  const dirs = [...index.filesByDir.keys()];
-  for (let len = segments.length; len >= 1; len--) {
+  if (segments.length > 8) {
+    const exact = index.dirsBySuffix.get(segments.join('/')) ?? [];
+    if (exact.length > 0) return pickBestDir(exact, filePath);
+  }
+  const maxLen = Math.min(segments.length, 8);
+  for (let len = maxLen; len >= 1; len--) {
     const suffix = segments.slice(segments.length - len).join('/');
-    const matched = dirs.filter((d) => d === suffix || d.endsWith('/' + suffix));
+    const matched = index.dirsBySuffix.get(suffix) ?? [];
     if (matched.length === 0) continue;
     // Un sufijo de un solo segmento sobre una ruta con dominio es demasiado
     // débil: probablemente un paquete externo (github.com/x/uuid ≠ ./uuid)
@@ -1201,15 +1318,14 @@ function extractJavaImports(content: string, filePath: string, allPaths: Set<str
     if (isWildcard && !isStatic) {
       // import paquete.* → todos los .java directamente en ese paquete
       const pkgPath = dotted.replace(/\./g, '/');
-      const targets: string[] = [];
-      for (const p of allPaths) {
-        if (!p.endsWith('.java')) continue;
-        const d = dirOf(p);
-        if (d === pkgPath || d.endsWith('/' + pkgPath)) targets.push(p);
-      }
-      targets.sort();
+      const line = lineOf(content, match.index);
+      const targets = findByDirSuffix(allPaths, pkgPath, '.java');
+      let emitted = 0;
       for (const t of targets) {
-        if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import', line: lineOf(content, match.index) });
+        if (t === filePath) continue;
+        if (emitted >= MAX_WILDCARD_TARGETS) break;
+        refs.push({ from: filePath, to: t, type: 'import', line });
+        emitted++;
       }
       continue;
     }
@@ -1335,25 +1451,24 @@ function extractCSharpImports(content: string, filePath: string, allPaths: Set<s
     }
 
     // using de namespace: archivos locales que declaran ese namespace
+    const line = lineOf(content, match.index);
     const nsFiles = index.namespaceFiles.get(dotted);
     if (nsFiles && nsFiles.length > 0) {
       for (const t of nsFiles) {
-        if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import', line: lineOf(content, match.index) });
+        if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import', line });
       }
       continue;
     }
 
     // Fallback por convención: Namespace → carpeta con ese sufijo de path
     const dirSuffix = dotted.replace(/\./g, '/');
-    const targets: string[] = [];
-    for (const p of allPaths) {
-      if (!p.endsWith('.cs')) continue;
-      const d = dirOf(p);
-      if (d === dirSuffix || d.endsWith('/' + dirSuffix)) targets.push(p);
-    }
-    targets.sort();
+    const targets = findByDirSuffix(allPaths, dirSuffix, '.cs');
+    let emitted = 0;
     for (const t of targets) {
-      if (t !== filePath) refs.push({ from: filePath, to: t, type: 'import', line: lineOf(content, match.index) });
+      if (t === filePath) continue;
+      if (emitted >= MAX_WILDCARD_TARGETS) break;
+      refs.push({ from: filePath, to: t, type: 'import', line });
+      emitted++;
     }
   }
   return refs;
@@ -1374,15 +1489,34 @@ function tomlStringValue(line: string, key: string): string | null {
 
 const SPAWN_TOML_SECTIONS = new Set(['project.scripts', 'project.gui-scripts', 'tool.poetry.scripts']);
 
-/** ¿`attr` está definido o importado en el módulo Python (líneas lógicas)? */
+/**
+ * ¿`attr` está definido o importado en el módulo Python (líneas lógicas)?
+ * Cacheado por (contenido, attr): se invoca por cada entrada de scripts de
+ * pyproject y no debe reparsear el módulo destino en cada llamada.
+ */
+const pythonAttrCache = new Map<string, { searchable: string; results: Map<string, boolean> }>();
+
 function pythonAttrDefined(content: string, attr: string): boolean {
-  const searchable = pythonLogicalLines(content).map((l) => l.text).join('\n');
-  return (
+  let entry = pythonAttrCache.get(content);
+  if (!entry) {
+    if (pythonAttrCache.size >= 128) pythonAttrCache.clear();
+    entry = {
+      searchable: pythonLogicalLines(content).map((l) => l.text).join('\n'),
+      results: new Map(),
+    };
+    pythonAttrCache.set(content, entry);
+  }
+  const cached = entry.results.get(attr);
+  if (cached !== undefined) return cached;
+  const searchable = entry.searchable;
+  const result = (
     new RegExp(`(?:^|\\n)\\s*(?:async\\s+)?(?:def|class)\\s+${attr}\\b`).test(searchable) ||
     new RegExp(`(?:^|\\n)\\s*${attr}\\s*(?::[^=\\n]+)?=(?!=)`).test(searchable) ||
     new RegExp(`(?:^|\\n)\\s*from\\s+[\\w.]+\\s+import\\s+[^\\n]*\\b${attr}\\b`).test(searchable) ||
     new RegExp(`\\bimport\\s+[^\\n]*\\bas\\s+${attr}\\b`).test(searchable)
   );
+  entry.results.set(attr, result);
+  return result;
 }
 
 /**

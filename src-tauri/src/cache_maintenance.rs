@@ -1489,12 +1489,18 @@ fn artifact_info(
     }
 }
 
+const MAX_ARTIFACT_DIFF_JSON_BYTES: usize = 512 * 1024;
+const MAX_ARTIFACT_DIFF_ITEMS: usize = 200;
+
 fn flow_impact(
     sequence_json: &str,
     paths: &BTreeSet<String>,
     known_paths: &HashSet<&str>,
     components: &BTreeMap<String, String>,
 ) -> (bool, bool) {
+    if sequence_json.len() > MAX_ARTIFACT_DIFF_JSON_BYTES {
+        return (true, true);
+    }
     let Ok(sequence) = serde_json::from_str::<Value>(sequence_json) else {
         return (true, true);
     };
@@ -1504,6 +1510,9 @@ fn flow_impact(
     let Some(steps) = sequence.get("steps").and_then(Value::as_array) else {
         return (true, true);
     };
+    if participants.len() > 64 || steps.len() > 200 {
+        return (true, true);
+    }
     let evidence = participants
         .iter()
         .filter_map(|item| item.get("path").and_then(Value::as_str))
@@ -1576,28 +1585,35 @@ fn artifact_diff(
     };
     let mut wikis = Vec::new();
     if table_exists(conn, "subsystem_wikis")? {
-        for group_id in cache::list_subsystem_wikis(conn, project_path)? {
+        for group_id in cache::list_subsystem_wikis(conn, project_path)?
+            .into_iter()
+            .take(MAX_ARTIFACT_DIFF_ITEMS)
+        {
             if let Some(wiki) = cache::get_subsystem_wiki(conn, project_path, &group_id)? {
-                let (affected, missing) = parse_graph_json(&wiki.graph_json)
-                    .map(|wiki_graph| {
-                        let evidence = wiki_graph
-                            .nodes
-                            .iter()
-                            .filter_map(|node| node.path.as_deref())
-                            .chain(
-                                wiki_graph
-                                    .edges
-                                    .iter()
-                                    .filter_map(|edge| edge.evidence_path.as_deref()),
-                            );
-                        let (changed, missing) = evidence_impact(evidence, &paths, &known_paths);
-                        let affected_nodes = wiki_graph
-                            .nodes
-                            .iter()
-                            .any(|node| impact.components.contains_key(&node.id));
-                        (changed || affected_nodes, missing)
-                    })
-                    .unwrap_or((true, true));
+                let (affected, missing) = if wiki.graph_json.len() > MAX_ARTIFACT_DIFF_JSON_BYTES {
+                    (true, true)
+                } else {
+                    parse_graph_json(&wiki.graph_json)
+                        .map(|wiki_graph| {
+                            let evidence = wiki_graph
+                                .nodes
+                                .iter()
+                                .filter_map(|node| node.path.as_deref())
+                                .chain(
+                                    wiki_graph
+                                        .edges
+                                        .iter()
+                                        .filter_map(|edge| edge.evidence_path.as_deref()),
+                                );
+                            let (changed, missing) = evidence_impact(evidence, &paths, &known_paths);
+                            let affected_nodes = wiki_graph
+                                .nodes
+                                .iter()
+                                .any(|node| impact.components.contains_key(&node.id));
+                            (changed || affected_nodes, missing)
+                        })
+                        .unwrap_or((true, true))
+                };
                 let missing_group = !graph.groups.iter().any(|group| group.id == group_id);
                 let invalidated = wiki.invalidated
                     || missing
@@ -1620,7 +1636,10 @@ fn artifact_diff(
     }
     let mut flows = Vec::new();
     if table_exists(conn, "sequence_flows")? {
-        for flow in cache::list_sequence_flows(conn, project_path)? {
+        for flow in cache::list_sequence_flows(conn, project_path)?
+            .into_iter()
+            .take(MAX_ARTIFACT_DIFF_ITEMS)
+        {
             let (affected, missing) = flow_impact(
                 &flow.sequence_json,
                 &paths,

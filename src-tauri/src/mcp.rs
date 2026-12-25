@@ -12,6 +12,17 @@ use serde_json::{json, Value};
 ///
 /// Devuelve `None` para líneas vacías y para notificaciones (sin `id`).
 pub fn handle_message(conn: &rusqlite::Connection, line: &str) -> Option<String> {
+    handle_message_scoped(conn, line, None)
+}
+
+/// Variante con alcance opcional a un único proyecto (`allowed_project`).
+/// Cuando se fija, `list_projects` solo muestra ese proyecto y las consultas
+/// sobre otros proyectos se rechazan.
+pub fn handle_message_scoped(
+    conn: &rusqlite::Connection,
+    line: &str,
+    allowed_project: Option<&str>,
+) -> Option<String> {
     if line.trim().is_empty() {
         return None;
     }
@@ -57,7 +68,7 @@ pub fn handle_message(conn: &rusqlite::Connection, line: &str) -> Option<String>
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools_list() }),
-        "tools/call" => match call_tool(conn, request_obj.get("params")) {
+        "tools/call" => match call_tool_scoped(conn, request_obj.get("params"), allowed_project) {
             Ok(result) => result,
             Err(ToolCallError::UnknownTool(name)) => {
                 return Some(error_response(
@@ -84,11 +95,22 @@ pub fn handle_message(conn: &rusqlite::Connection, line: &str) -> Option<String>
 ///
 /// Cada respuesta va seguida de `\n` y se vacía el búfer antes de seguir.
 pub fn run_stdio(conn: &rusqlite::Connection) -> Result<(), String> {
+    run_stdio_scoped(conn, None)
+}
+
+/// Sirve MCP sobre stdio confinando opcionalmente la sesión a un único proyecto.
+/// Nota de confianza: el pipe stdio pertenece al mismo usuario del SO que lanza
+/// el proceso; usar `--project` (o `ARCHVIEW_MCP_PROJECT`) evita exponer otros
+/// proyectos presentes en la caché local.
+pub fn run_stdio_scoped(
+    conn: &rusqlite::Connection,
+    allowed_project: Option<&str>,
+) -> Result<(), String> {
     let reader = std::io::stdin().lock();
     let mut writer = std::io::stdout().lock();
     for line in reader.lines() {
         let line = line.map_err(|err| format!("error leyendo de stdin: {err}"))?;
-        if let Some(response) = handle_message(conn, &line) {
+        if let Some(response) = handle_message_scoped(conn, &line, allowed_project) {
             writer
                 .write_all(response.as_bytes())
                 .map_err(|err| format!("error escribiendo en stdout: {err}"))?;
@@ -370,7 +392,34 @@ fn map_tool_result(result: Result<String, String>) -> Result<Value, ToolCallErro
     })
 }
 
-fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Value, ToolCallError> {
+fn enforce_project_scope(
+    conn: &rusqlite::Connection,
+    requested_path: &str,
+    allowed_project: Option<&str>,
+) -> Result<(), ToolCallError> {
+    let Some(scope) = allowed_project else {
+        return Ok(());
+    };
+    let allowed_key = crate::arch_query::project(conn, scope)
+        .map_err(|e| ToolCallError::Failed(format!("proyecto permitido no disponible: {e}")))?;
+    let requested_key = crate::arch_query::project(conn, requested_path).map_err(|_| {
+        ToolCallError::Failed(format!(
+            "proyecto fuera del alcance de esta sesión MCP: {requested_path}"
+        ))
+    })?;
+    if requested_key != allowed_key {
+        return Err(ToolCallError::Failed(format!(
+            "acceso denegado: la sesión MCP está restringida a {allowed_key}"
+        )));
+    }
+    Ok(())
+}
+
+fn call_tool_scoped(
+    conn: &rusqlite::Connection,
+    params: Option<&Value>,
+    allowed_project: Option<&str>,
+) -> Result<Value, ToolCallError> {
     let params = params.ok_or_else(|| {
         ToolCallError::Failed("tools/call: faltan los params de la llamada".to_string())
     })?;
@@ -390,9 +439,27 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
     }
 
     match name {
-        "list_projects" => map_tool_result(crate::arch_query::list_projects(conn)),
+        "list_projects" => {
+            if let Some(scope) = allowed_project {
+                let allowed_key = crate::arch_query::project(conn, scope).map_err(|e| {
+                    ToolCallError::Failed(format!("proyecto permitido no disponible: {e}"))
+                })?;
+                let all =
+                    crate::arch_query::list_projects(conn).map_err(ToolCallError::Failed)?;
+                let filtered: Vec<&str> = all
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with('#') || line.contains(&format!("`{allowed_key}`"))
+                    })
+                    .collect();
+                Ok(tool_text_result(&filtered.join("\n"), false))
+            } else {
+                map_tool_result(crate::arch_query::list_projects(conn))
+            }
+        }
         "get_architecture_map" => {
             let project_path = required_str(arguments, name, "project_path")?;
+            enforce_project_scope(conn, project_path, allowed_project)?;
             let format = optional_format(arguments, name, "format", "markdown")?;
             map_tool_result(crate::arch_query::get_architecture_map(
                 conn,
@@ -402,6 +469,7 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
         }
         "get_component_context" => {
             let project_path = required_str(arguments, name, "project_path")?;
+            enforce_project_scope(conn, project_path, allowed_project)?;
             let query = required_str(arguments, name, "query")?;
             map_tool_result(crate::arch_query::get_component_context(
                 conn,
@@ -411,6 +479,7 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
         }
         "arch_locate" => {
             let project_path = required_str(arguments, name, "project_path")?;
+            enforce_project_scope(conn, project_path, allowed_project)?;
             let query = required_str(arguments, name, "query")?;
             let format = optional_format(arguments, name, "format", "markdown")?;
             let limit = optional_usize(arguments, name, "limit")?
@@ -428,6 +497,7 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
         }
         "get_subsystem_wiki" => {
             let project_path = required_str(arguments, name, "project_path")?;
+            enforce_project_scope(conn, project_path, allowed_project)?;
             let group_id = optional_str(arguments, name, "group_id")?;
             map_tool_result(crate::arch_query::get_subsystem_wiki(
                 conn,
@@ -437,6 +507,7 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
         }
         "get_sequence_flows" => {
             let project_path = required_str(arguments, name, "project_path")?;
+            enforce_project_scope(conn, project_path, allowed_project)?;
             let flow_key = optional_str(arguments, name, "flow_key")?;
             let format = optional_format(arguments, name, "format", "markdown")?;
             map_tool_result(crate::arch_query::get_sequence_flows(
@@ -448,6 +519,7 @@ fn call_tool(conn: &rusqlite::Connection, params: Option<&Value>) -> Result<Valu
         }
         "arch_health" => {
             let project_path = required_str(arguments, name, "project_path")?;
+            enforce_project_scope(conn, project_path, allowed_project)?;
             let format = optional_format(arguments, name, "format", "markdown")?;
             match optional_usize(arguments, name, "god_threshold")? {
                 Some(threshold) => {

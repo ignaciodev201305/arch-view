@@ -73,23 +73,90 @@ fn provider_endpoint(provider: &str) -> &'static str {
     }
 }
 
+const MAX_CHAT_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CHAT_MAX_TOKENS: u64 = 32_768;
+const MAX_MODELS_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PNG_BASE64_BYTES: usize = 24 * 1024 * 1024;
+const MAX_PNG_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
+fn build_http_agent(read_secs: u64, total_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(read_secs))
+        .timeout(std::time::Duration::from_secs(total_secs))
+        .build()
+}
+
+fn read_bounded_json(resp: ureq::Response, max_bytes: u64) -> Result<serde_json::Value, String> {
+    use std::io::Read;
+    let limit = max_bytes.saturating_add(1);
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Error leyendo respuesta JSON: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "La respuesta del proveedor supera el límite permitido de {max_bytes} bytes"
+        ));
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("JSON inválido del proveedor: {e}"))
+}
+
 #[tauri::command]
 async fn mistral_chat(
     body: serde_json::Value,
     provider: Option<String>,
     state: State<'_, DbState>,
 ) -> Result<serde_json::Value, String> {
+    // Validar forma y tamaño del payload antes de adjuntar la credencial.
+    let obj = body
+        .as_object()
+        .ok_or_else(|| "El cuerpo de la solicitud debe ser un objeto JSON".to_string())?;
+    let serialized_len = serde_json::to_vec(&body)
+        .map_err(|e| format!("Payload JSON inválido: {e}"))?
+        .len();
+    if serialized_len > MAX_CHAT_BODY_BYTES {
+        return Err(format!(
+            "El cuerpo de la solicitud supera el límite de {MAX_CHAT_BODY_BYTES} bytes"
+        ));
+    }
+    let req_model = obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .ok_or_else(|| "La solicitud debe especificar un modelo válido".to_string())?;
+    if let Some(max_tok) = obj.get("max_tokens").and_then(|v| v.as_u64()) {
+        if max_tok == 0 || max_tok > MAX_CHAT_MAX_TOKENS {
+            return Err(format!(
+                "max_tokens fuera de rango permitido (1..={MAX_CHAT_MAX_TOKENS})"
+            ));
+        }
+    }
+
     // El proveedor explícito de la solicitud aprobada manda y se usa su clave
     // (secret_path_for_provider). Solo sin proveedor se lee la configuración,
     // por compatibilidad con llamantes internos que aún no lo pasan.
+    let (configured_provider, configured_model) = {
+        let conn = state.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let cfg = cache::get_config(&conn, &state.secret_path)?;
+        (cfg.provider, cfg.model)
+    };
     let provider = match provider.as_deref().map(str::trim) {
         Some(p) if !p.is_empty() => resolve_provider(Some(p), "mistral")?,
-        _ => {
-            let conn = state.conn.lock().map_err(|e| format!("db lock: {e}"))?;
-            let configured = cache::get_config(&conn, &state.secret_path)?.provider;
-            resolve_provider(None, &configured)?
-        }
+        _ => resolve_provider(None, &configured_provider)?,
     };
+    if normalize_configured_provider(&configured_provider) == provider
+        && !configured_model.trim().is_empty()
+        && req_model != configured_model.trim()
+    {
+        return Err(format!(
+            "El modelo solicitado ({req_model}) no coincide con el modelo configurado ({})",
+            configured_model.trim()
+        ));
+    }
+
     let secret_path = cache::secret_path_for_provider(&state.secret_path, &provider);
     let key = cache::read_api_key(&secret_path)?
         .ok_or_else(|| format!("Falta la API key de {provider}. Configúrala en Ajustes."))?;
@@ -101,8 +168,10 @@ async fn mistral_chat(
     let endpoint = provider_endpoint(&provider);
 
     tauri::async_runtime::spawn_blocking(move || {
+        let agent = build_http_agent(60, 120);
         let auth = format!("Bearer {trimmed}");
-        let mut req = ureq::post(endpoint)
+        let mut req = agent
+            .post(endpoint)
             .set("Authorization", &auth)
             .set("Content-Type", "application/json");
         if provider == "openrouter" {
@@ -134,6 +203,8 @@ async fn mistral_chat(
 /// Windows y POSIX por igual, y el diálogo lo provee el SO en cada caso.
 fn write_png_file(path: &str, contents_base64: &str) -> Result<(), String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::io::Write;
+
     let target = std::path::Path::new(path);
     let is_png = target
         .extension()
@@ -147,14 +218,45 @@ fn write_png_file(path: &str, contents_base64: &str) -> Result<(), String> {
             return Err(format!("La carpeta elegida no existe: {}", parent.display()));
         }
     }
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err("No se permite sobrescribir un enlace simbólico al guardar PNG".to_string());
+        }
+    }
+    let trimmed = contents_base64.trim();
+    if trimmed.len() > MAX_PNG_BASE64_BYTES {
+        return Err(format!(
+            "El contenido PNG excede el límite permitido ({MAX_PNG_BASE64_BYTES} bytes base64)"
+        ));
+    }
     let bytes = STANDARD
-        .decode(contents_base64.trim())
+        .decode(trimmed)
         .map_err(|e| format!("El contenido PNG no es base64 válido: {e}"))?;
+    if bytes.len() > MAX_PNG_DECODED_BYTES {
+        return Err(format!(
+            "El archivo PNG decodificado excede el límite permitido ({MAX_PNG_DECODED_BYTES} bytes)"
+        ));
+    }
     const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     if !bytes.starts_with(&PNG_SIGNATURE) {
         return Err("El contenido elegido no es un PNG válido".to_string());
     }
-    std::fs::write(target, &bytes)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000); // O_NOFOLLOW
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    let mut file = opts
+        .open(target)
+        .map_err(|e| format!("No se pudo escribir el PNG en {}: {e}", target.display()))?;
+    file.write_all(&bytes)
         .map_err(|e| format!("No se pudo escribir el PNG en {}: {e}", target.display()))
 }
 
@@ -173,8 +275,10 @@ async fn list_provider_models(
     let trimmed_key = key.trim().to_string();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let agent = build_http_agent(20, 30);
         if provider == "openrouter" {
-            let mut req = ureq::get("https://openrouter.ai/api/v1/models")
+            let mut req = agent
+                .get("https://openrouter.ai/api/v1/models")
                 .set("HTTP-Referer", "https://diagram-projects.local")
                 .set("X-Title", "Diagram Projects");
             if !trimmed_key.is_empty() {
@@ -183,14 +287,14 @@ async fn list_provider_models(
             let resp = req
                 .call()
                 .map_err(|e| format!("No se pudieron cargar modelos de OpenRouter: {e}"))?;
-            let json: serde_json::Value = resp
-                .into_json()
+            let json = read_bounded_json(resp, MAX_MODELS_RESPONSE_BYTES)
                 .map_err(|e| format!("Respuesta inválida de OpenRouter: {e}"))?;
             let mut ids: Vec<String> = json
                 .get("data")
                 .and_then(|d| d.as_array())
                 .map(|arr| {
                     arr.iter()
+                        .take(5_000)
                         .filter(|m| {
                             let out = m
                                 .get("architecture")
@@ -217,18 +321,19 @@ async fn list_provider_models(
                 "mistral-small-latest".to_string(),
             ]);
         }
-        let resp = ureq::get("https://api.mistral.ai/v1/models")
+        let resp = agent
+            .get("https://api.mistral.ai/v1/models")
             .set("Authorization", &format!("Bearer {trimmed_key}"))
             .call()
             .map_err(|e| format!("No se pudieron cargar modelos de Mistral: {e}"))?;
-        let json: serde_json::Value = resp
-            .into_json()
+        let json = read_bounded_json(resp, MAX_MODELS_RESPONSE_BYTES)
             .map_err(|e| format!("Respuesta inválida de Mistral: {e}"))?;
         let mut ids: Vec<String> = json
             .get("data")
             .and_then(|d| d.as_array())
             .map(|arr| {
                 arr.iter()
+                    .take(5_000)
                     .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(String::from))
                     .collect()
             })

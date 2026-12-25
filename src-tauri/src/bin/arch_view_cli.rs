@@ -174,6 +174,7 @@ fn run() -> Result<(), String> {
     let mut god_threshold = None;
     let mut limit = None;
     let mut live = false;
+    let mut mcp_project: Option<String> = None;
     while let Some(arg) = args.next() {
         if arg == "--format" {
             if format.is_some() {
@@ -209,6 +210,11 @@ fn run() -> Result<(), String> {
                 return Err("--live solo puede indicarse una vez".into());
             }
             live = true;
+        } else if arg == "--project" {
+            if mcp_project.is_some() {
+                return Err("--project solo puede indicarse una vez".into());
+            }
+            mcp_project = Some(args.next().ok_or("falta el valor de --project")?);
         } else if arg.starts_with('-') {
             return Err(format!("opción desconocida: {arg}"));
         } else {
@@ -226,6 +232,9 @@ fn run() -> Result<(), String> {
     }
     if live && cmd != "locate" {
         return Err("--live solo se admite en locate".into());
+    }
+    if mcp_project.is_some() && cmd != "mcp" {
+        return Err("--project solo se admite en mcp".into());
     }
     if cmd == "locate" {
         return run_locate(
@@ -267,7 +276,14 @@ fn run() -> Result<(), String> {
             }
             None => arch_query::get_arch_health(&conn, path, fmt)?,
         },
-        "mcp" => return mcp::run_stdio(&conn),
+        "mcp" => {
+            let scoped = mcp_project.or_else(|| {
+                std::env::var("ARCHVIEW_MCP_PROJECT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            return mcp::run_stdio_scoped(&conn, scoped.as_deref());
+        }
         _ => unreachable!(),
     };
     if matches!(cmd.as_str(), "map" | "component" | "wiki" | "flows") {

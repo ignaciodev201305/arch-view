@@ -365,22 +365,30 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), String> {
 
 /// Opens a writable cache without migrating rows or tables.
 pub fn open_writable_cache(path: &Path) -> Result<Connection, String> {
-    #[cfg(unix)]
-    let new_file = path != Path::new(":memory:") && !path.exists();
     if path != Path::new(":memory:") {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("no se pudo crear {}: {e}", parent.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
             }
         }
     }
     let conn = Connection::open(path)
         .map_err(|e| format!("no se pudo abrir la base de datos {}: {e}", path.display()))?;
     #[cfg(unix)]
-    if new_file {
+    if path != Path::new(":memory:") {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            format!(
+                "no se pudieron fijar permisos 0600 en {}: {e}",
+                path.display()
+            )
+        })?;
     }
     let _ = conn.execute_batch("PRAGMA secure_delete = ON;");
     conn.busy_timeout(Duration::from_secs(10))
@@ -764,7 +772,116 @@ pub fn get_subsystem_wiki(
     Ok(Some(wiki))
 }
 
+const MAX_WIKI_MARKDOWN_BYTES: usize = 256 * 1024;
+const MAX_STORED_GRAPH_JSON_BYTES: usize = 512 * 1024;
+const MAX_STORED_SEQUENCE_JSON_BYTES: usize = 512 * 1024;
+const MAX_STORED_MERMAID_BYTES: usize = 256 * 1024;
+
+fn is_safe_graph_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && id.len() <= 96
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn validate_stored_wiki_payload(item: &SubsystemWiki) -> Result<(), String> {
+    if item.markdown.len() > MAX_WIKI_MARKDOWN_BYTES {
+        return Err(format!(
+            "markdown de wiki excede el límite de {MAX_WIKI_MARKDOWN_BYTES} bytes"
+        ));
+    }
+    if item.graph_json.len() > MAX_STORED_GRAPH_JSON_BYTES {
+        return Err(format!(
+            "graph_json de wiki excede el límite de {MAX_STORED_GRAPH_JSON_BYTES} bytes"
+        ));
+    }
+    if item.mermaid_code.len() > MAX_STORED_MERMAID_BYTES {
+        return Err(format!(
+            "mermaid_code de wiki excede el límite de {MAX_STORED_MERMAID_BYTES} bytes"
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(&item.graph_json)
+        .map_err(|e| format!("graph_json de wiki no es JSON válido: {e}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err("graph_json de wiki debe ser un objeto JSON".to_string());
+    };
+    if let Some(groups) = obj.get("groups").and_then(|v| v.as_array()) {
+        if groups.len() > 50 {
+            return Err("graph_json de wiki excede el límite de grupos (50)".to_string());
+        }
+        for g in groups {
+            if let Some(id) = g.get("id").and_then(|v| v.as_str()) {
+                if !is_safe_graph_id(id) {
+                    return Err(format!("id de grupo inválido en graph_json de wiki: {id}"));
+                }
+            }
+        }
+    }
+    if let Some(nodes) = obj.get("nodes").and_then(|v| v.as_array()) {
+        if nodes.len() > 200 {
+            return Err("graph_json de wiki excede el límite de nodos (200)".to_string());
+        }
+        for n in nodes {
+            if let Some(id) = n.get("id").and_then(|v| v.as_str()) {
+                if !is_safe_graph_id(id) {
+                    return Err(format!("id de nodo inválido en graph_json de wiki: {id}"));
+                }
+            }
+        }
+    }
+    if let Some(edges) = obj.get("edges").and_then(|v| v.as_array()) {
+        if edges.len() > 400 {
+            return Err("graph_json de wiki excede el límite de aristas (400)".to_string());
+        }
+        for e in edges {
+            for field in ["from", "to"] {
+                if let Some(id) = e.get(field).and_then(|v| v.as_str()) {
+                    if !is_safe_graph_id(id) {
+                        return Err(format!(
+                            "id de arista ({field}) inválido en graph_json de wiki: {id}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_stored_sequence_payload(item: &SequenceFlowRecord) -> Result<(), String> {
+    if item.sequence_json.len() > MAX_STORED_SEQUENCE_JSON_BYTES {
+        return Err(format!(
+            "sequence_json excede el límite de {MAX_STORED_SEQUENCE_JSON_BYTES} bytes"
+        ));
+    }
+    if item.mermaid_code.len() > MAX_STORED_MERMAID_BYTES {
+        return Err(format!(
+            "mermaid_code de secuencia excede el límite de {MAX_STORED_MERMAID_BYTES} bytes"
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_str(&item.sequence_json)
+        .map_err(|e| format!("sequence_json no es JSON válido: {e}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err("sequence_json debe ser un objeto JSON".to_string());
+    };
+    if let Some(participants) = obj.get("participants").and_then(|v| v.as_array()) {
+        if participants.len() > 64 {
+            return Err("sequence_json excede el límite de participantes (64)".to_string());
+        }
+    }
+    if let Some(steps) = obj.get("steps").and_then(|v| v.as_array()) {
+        if steps.len() > 200 {
+            return Err("sequence_json excede el límite de pasos (200)".to_string());
+        }
+    }
+    Ok(())
+}
+
 pub fn put_subsystem_wiki(conn: &Connection, item: &SubsystemWiki) -> Result<(), String> {
+    validate_stored_wiki_payload(item)?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|e| format!("error iniciando guardado de wiki: {e}"))?;
     tx.execute(
@@ -913,6 +1030,7 @@ pub fn get_sequence_flow(
 }
 
 pub fn put_sequence_flow(conn: &Connection, item: &SequenceFlowRecord) -> Result<(), String> {
+    validate_stored_sequence_payload(item)?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|e| format!("error iniciando guardado de flujo: {e}"))?;
     tx.execute(

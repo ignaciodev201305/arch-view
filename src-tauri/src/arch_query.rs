@@ -125,23 +125,32 @@ pub(crate) fn normalize(path: &Path) -> Result<PathBuf, String> {
 pub(crate) fn project(conn: &Connection, path: &str) -> Result<String, String> {
     let requested = normalize(Path::new(path))?;
     let mut stmt = conn
-        .prepare("SELECT project_path FROM diagrams_cache")
+        .prepare("SELECT project_path FROM diagrams_cache ORDER BY project_path ASC")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
-    let mut best: Option<(usize, String)> = None;
+    let mut best: Option<(usize, bool, String)> = None;
     for row in rows {
         let stored = row.map_err(|e| e.to_string())?;
         let candidate = normalize(Path::new(&stored))?;
         if requested.starts_with(&candidate) {
             let length = candidate.components().count();
-            if best.as_ref().is_none_or(|(n, _)| length > *n) {
-                best = Some((length, stored));
+            let exact_raw = stored == path;
+            let replace = match &best {
+                None => true,
+                Some((best_len, best_exact, best_stored)) => {
+                    length > *best_len
+                        || (length == *best_len && exact_raw && !*best_exact)
+                        || (length == *best_len && exact_raw == *best_exact && stored < *best_stored)
+                }
+            };
+            if replace {
+                best = Some((length, exact_raw, stored));
             }
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, _, p)| p)
         .ok_or_else(|| format!("no hay un proyecto cacheado para {}", requested.display()))
 }
 
@@ -222,37 +231,49 @@ fn node_name<'a>(graph: &'a Graph, id: &'a str) -> &'a str {
         .map(|n| n.label.as_str())
         .unwrap_or(id)
 }
+fn sanitize_md_inline(value: &str) -> String {
+    value.replace(['\r', '\n'], " ").replace('`', "'")
+}
+
 fn evidence(path: &Option<String>) -> String {
     path.as_ref()
         .filter(|p| !p.is_empty())
-        .map(|p| format!(" [`{p}`]"))
+        .map(|p| format!(" [`{}`]", sanitize_md_inline(p)))
         .unwrap_or_default()
 }
 fn graph_details(graph: &Graph) -> String {
     let mut lines = vec!["## Grupos".to_string()];
     for g in &graph.groups {
-        lines.push(format!("- {} (`{}`)", g.label, g.id));
+        lines.push(format!(
+            "- {} (`{}`)",
+            sanitize_md_inline(&g.label),
+            sanitize_md_inline(&g.id)
+        ));
     }
     lines.push("\n## Componentes".into());
     for n in &graph.nodes {
-        let group = n.group_id.as_deref().unwrap_or("sin grupo");
+        let group = sanitize_md_inline(n.group_id.as_deref().unwrap_or("sin grupo"));
         let path = n
             .path
             .as_ref()
-            .map(|p| format!(" — `{p}`"))
+            .map(|p| format!(" — `{}`", sanitize_md_inline(p)))
             .unwrap_or_default();
         lines.push(format!(
             "- {} (`{}`; {}){}: {}",
-            n.label, n.id, group, path, n.summary
+            sanitize_md_inline(&n.label),
+            sanitize_md_inline(&n.id),
+            group,
+            path,
+            sanitize_md_inline(&n.summary)
         ));
     }
     lines.push("\n## Conexiones".into());
     for e in &graph.edges {
         lines.push(format!(
             "- {} → {}: {}{}",
-            node_name(graph, &e.from),
-            node_name(graph, &e.to),
-            e.label,
+            sanitize_md_inline(node_name(graph, &e.from)),
+            sanitize_md_inline(node_name(graph, &e.to)),
+            sanitize_md_inline(&e.label),
             evidence(&e.evidence_path)
         ));
     }
@@ -293,8 +314,8 @@ pub fn get_architecture_map(
         "json" => Ok(d.graph_json),
         "" | "markdown" => Ok(format!(
             "# Arquitectura: `{}`\n\n{}\n\n{}",
-            d.project_path,
-            d.explanation,
+            sanitize_md_inline(&d.project_path),
+            sanitize_md_inline(&d.explanation),
             graph_details(&parse_graph(&d.graph_json)?)
         )),
         _ => Err(format!("formato de mapa desconocido: {format}")),

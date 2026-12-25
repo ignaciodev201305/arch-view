@@ -133,7 +133,14 @@ impl ConfinedRoot {
         ))]
         let file = open_by_path_checked(canonical)?;
         #[cfg(not(unix))]
-        let file = File::open(canonical).ok()?;
+        let file = {
+            let f = File::open(canonical).ok()?;
+            #[cfg(target_os = "windows")]
+            if !verify_windows_handle_confined(&f, canonical_root, managed_dirs, check_exclusions) {
+                return None;
+            }
+            f
+        };
 
         let metadata = file.metadata().ok()?;
         #[cfg(unix)]
@@ -388,6 +395,55 @@ fn open_by_path_checked(canonical: &Path) -> Option<File> {
     Some(file)
 }
 
+#[cfg(target_os = "windows")]
+fn verify_windows_handle_confined(
+    file: &File,
+    canonical_root: &Path,
+    managed_dirs: &[PathBuf],
+    check_exclusions: bool,
+) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    let handle = file.as_raw_handle();
+    let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+    if needed == 0 || needed > 32_768 {
+        return false;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe {
+        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+    };
+    if written == 0 || written as usize >= buf.len() {
+        return false;
+    }
+    buf.truncate(written as usize);
+    let final_os = std::ffi::OsString::from_wide(&buf);
+    let final_path = PathBuf::from(final_os);
+    if final_path == canonical_root || !final_path.starts_with(canonical_root) {
+        return false;
+    }
+    if crate::cache::path_is_in_managed_dirs(&final_path, managed_dirs) {
+        return false;
+    }
+    if check_exclusions && is_excluded_resolved_path(canonical_root, &final_path) {
+        return false;
+    }
+    true
+}
+
 /// Abre `canonical` confinado a `canonical_root`, valida que sea un archivo
 /// regular de tamaño <= `max_bytes` sobre el descriptor abierto y lo devuelve
 /// listo para leer sin reabrir por nombre. Mantiene la comprobación completa
@@ -472,8 +528,16 @@ pub fn read_project_files_impl_with_exclusions(
     let canonical_root = project_path
         .canonicalize()
         .map_err(|e| format!("no se pudo resolver {}: {e}", project_path.display()))?;
+    let confined_root = ConfinedRoot::new(&canonical_root).ok_or_else(|| {
+        format!(
+            "no se pudo abrir la raíz confinada: {}",
+            canonical_root.display()
+        )
+    })?;
 
     let mut result: HashMap<String, String> = HashMap::new();
+    #[cfg(unix)]
+    let mut excluded_hardlinks: Option<std::collections::HashSet<(u64, u64)>> = None;
     for rel in relative_paths {
         if is_sensitive_path(rel) {
             continue;
@@ -482,12 +546,26 @@ pub fn read_project_files_impl_with_exclusions(
         else {
             continue;
         };
-        let Some(bytes) = read_confined_file(
-            &canonical_root,
+        let Some((file, metadata)) = confined_root.open_file_with_metadata(
             &canonical,
             managed_dirs,
             MAX_FILE_BYTES as u64,
+            true,
         ) else {
+            continue;
+        };
+        #[cfg(unix)]
+        if crate::scanner::is_hardlink_to_excluded(
+            &metadata,
+            &canonical_root,
+            managed_dirs,
+            &mut excluded_hardlinks,
+        ) {
+            continue;
+        }
+        #[cfg(not(unix))]
+        let _ = metadata;
+        let Some(bytes) = read_confined_from_open_file(file, MAX_FILE_BYTES as u64) else {
             continue;
         };
         if bytes.contains(&0) {
@@ -886,7 +964,41 @@ fn open_document_windows(canonical: &Path) -> Result<(), String> {
     checked
 }
 
+/// Allowlist estricta de extensiones de código/texto plano para el fallback al
+/// manejador del sistema operativo (`xdg-open`/`open`/`ShellExecuteW`). Nunca
+/// delega ejecutables, scripts ni accesos directos (`.exe`, `.bat`, `.sh`,
+/// `.lnk`, `.desktop`, `.app`, `.ps1`, etc.) al manejador por defecto del SO.
+pub(crate) fn is_safe_fallback_document(canonical: &Path) -> bool {
+    const ALLOWED_EXTS: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "cs", "c", "h", "cpp",
+        "cc", "cxx", "hpp", "hh", "rb", "php", "swift", "kt", "kts", "scala", "lua", "sql", "json",
+        "jsonc", "toml", "yaml", "yml", "xml", "html", "htm", "css", "scss", "sass", "less", "md",
+        "markdown", "txt", "rst", "adoc", "ini", "cfg", "conf", "graphql", "gql", "proto", "vue",
+        "svelte", "astro", "prisma", "tf", "tfvars", "hcl", "dockerfile", "lock", "csv", "tsv",
+        "svg", "gitignore", "editorconfig", "dockerignore",
+    ];
+    let Some(ext) = canonical.extension().and_then(|e| e.to_str()) else {
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        return matches!(
+            name.as_str(),
+            "readme" | "license" | "makefile" | "dockerfile" | "cargo.lock" | "cmakelists.txt"
+        );
+    };
+    let lower = ext.to_ascii_lowercase();
+    ALLOWED_EXTS.contains(&lower.as_str())
+}
+
 fn spawn_fallback(canonical: &Path) -> Result<(), String> {
+    if !is_safe_fallback_document(canonical) {
+        return Err(format!(
+            "tipo de archivo no permitido para el fallback del sistema ({}); configurá un editor de texto en Ajustes",
+            canonical.display()
+        ));
+    }
     #[cfg(target_os = "windows")]
     {
         open_document_windows(canonical)

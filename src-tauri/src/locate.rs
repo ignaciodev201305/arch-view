@@ -589,8 +589,8 @@ fn check_live_line(
     let Some(canonical) = canonical_root.join(rel_path).canonicalize().ok() else {
         return LiveCheck::MissingFile;
     };
-    let Some(handle) =
-        crate::files::open_confined_file_prechecked(root, &canonical, managed_dirs, max_bytes)
+    let Some((handle, metadata)) =
+        root.open_file_with_metadata(&canonical, managed_dirs, max_bytes, true)
     else {
         // La ruta canonicaliza (existe bajo la raíz) pero la apertura
         // confinada la rechaza (supera el tope, excluida o sin acceso):
@@ -599,6 +599,22 @@ fn check_live_line(
             "no se pudo abrir `{rel_path}` bajo la raíz del proyecto para verificar la línea {line}"
         ));
     };
+    #[cfg(unix)]
+    {
+        let mut excluded_hardlinks = None;
+        if crate::scanner::is_hardlink_to_excluded(
+            &metadata,
+            canonical_root,
+            managed_dirs,
+            &mut excluded_hardlinks,
+        ) {
+            return LiveCheck::Unverified(format!(
+                "no se pudo abrir `{rel_path}` bajo la raíz del proyecto para verificar la línea {line}"
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
     let Some(bytes) = crate::files::read_confined_from_open_file(handle, max_bytes) else {
         return LiveCheck::Unverified(format!(
             "no se pudo leer `{rel_path}` para verificar la línea {line}"
@@ -743,11 +759,25 @@ fn consider_live_file(
     let Some(canonical) = canonical_root.join(&file.path).canonicalize().ok() else {
         return None;
     };
-    let Some(handle) =
-        crate::files::open_confined_file_prechecked(root, &canonical, managed_dirs, max_file_bytes)
+    let Some((handle, metadata)) =
+        root.open_file_with_metadata(&canonical, managed_dirs, max_file_bytes, true)
     else {
         return None;
     };
+    #[cfg(unix)]
+    {
+        let mut excluded_hardlinks = None;
+        if crate::scanner::is_hardlink_to_excluded(
+            &metadata,
+            canonical_root,
+            managed_dirs,
+            &mut excluded_hardlinks,
+        ) {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
     let Some(bytes) = crate::files::read_confined_from_open_file(handle, max_file_bytes) else {
         return None;
     };
@@ -1143,44 +1173,49 @@ fn render_markdown(report: &LocateReport) -> String {
         }
         return lines.join("\n");
     }
+    let sanitize_inline = |s: &str| -> String {
+        s.replace(['\r', '\n'], " ").replace('`', "'")
+    };
     for (index, result) in report.results.iter().enumerate() {
         lines.push(String::new());
         match result.result_type.as_str() {
             "component" => {
-                let id = result.id.as_deref().unwrap_or_default();
+                let id = sanitize_inline(result.id.as_deref().unwrap_or_default());
+                let title = sanitize_inline(&result.title);
                 lines.push(format!(
                     "## {}. Componente: {} (`{}`) — {} pts",
                     index + 1,
-                    result.title,
+                    title,
                     id,
                     result.score
                 ));
                 if let Some(label) = &result.group_label {
-                    let group_id = result.group_id.as_deref().unwrap_or_default();
-                    lines.push(format!("- Grupo: {label} (`{group_id}`)"));
+                    let group_id = sanitize_inline(result.group_id.as_deref().unwrap_or_default());
+                    lines.push(format!("- Grupo: {} (`{group_id}`)", sanitize_inline(label)));
                 }
                 if let Some(path) = &result.path {
-                    lines.push(format!("- Ruta: `{path}`"));
+                    lines.push(format!("- Ruta: `{}`", sanitize_inline(path)));
                 }
             }
             "symbol" => {
-                let kind = result.kind.as_deref().unwrap_or("símbolo");
-                let language = result.language.as_deref().unwrap_or_default();
+                let kind = sanitize_inline(result.kind.as_deref().unwrap_or("símbolo"));
+                let language = sanitize_inline(result.language.as_deref().unwrap_or_default());
+                let title = sanitize_inline(&result.title);
                 lines.push(format!(
                     "## {}. Símbolo: `{}` — {} ({}) — {} pts",
                     index + 1,
-                    result.title,
+                    title,
                     kind,
                     language,
                     result.score
                 ));
                 if let Some(path) = &result.path {
                     let line = result.line.map(|l| l.to_string()).unwrap_or_default();
-                    lines.push(format!("- Ruta: `{path}:{line}`"));
+                    lines.push(format!("- Ruta: `{}:{line}`", sanitize_inline(path)));
                 }
-                lines.push(format!("- Verificación: {}", result.verification));
+                lines.push(format!("- Verificación: {}", sanitize_inline(&result.verification)));
                 if let Some(reason) = &result.verification_reason {
-                    lines.push(format!("  - {reason}"));
+                    lines.push(format!("  - {}", sanitize_inline(reason)));
                 }
             }
             "group" => {
